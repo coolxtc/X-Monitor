@@ -614,11 +614,11 @@ impl Aggregator {
 }
 
 impl Snapshot {
-    // 状态栏文本：固定以「● 」开头，● 的亮灭闪烁由 main 的闪烁定时器按 sys_cpu 驱动
+    // 状态栏文本：不含圆点（● 由 objc::setup_status_dot 创建的独立 CALayer 绘制，走 CA 呼吸动画）
     pub fn title(&self) -> String {
         let lang = self.settings.lang;
         if !self.has_cpu {
-            return format!("● {}", tr(lang, Msg::Sampling));
+            return tr(lang, Msg::Sampling).to_string();
         }
         // 状态栏轮播：只轮播 CPU≥10% 的 app（低占用不值得显示）；
         // 若全部低于 10%，固定显示最高的一个
@@ -633,8 +633,8 @@ impl Snapshot {
         }
         let idx = self.title_idx.min(top.len().saturating_sub(1));
         match top.get(idx) {
-            Some(a) => format!("● {} {:.0}%", truncate(&a.name, 10), a.cpu),
-            None => "● 0%".to_string(),
+            Some(a) => format!("{} {:.0}%", truncate(&a.name, 10), a.cpu),
+            None => "0%".to_string(),
         }
     }
 
@@ -1125,15 +1125,15 @@ mod tests {
             sample_app("C", 80.0, 0, 1, 0, 0),
         ]);
         snap.title_idx = 0;
-        assert_eq!(snap.title(), "● C 80%");
+        assert_eq!(snap.title(), "C 80%");
         snap.title_idx = 1;
-        assert_eq!(snap.title(), "● A 50%");
+        assert_eq!(snap.title(), "A 50%");
         snap.title_idx = 2;
-        assert_eq!(snap.title(), "● B 20%");
+        assert_eq!(snap.title(), "B 20%");
         snap.has_cpu = false;
-        assert_eq!(snap.title(), "● 采集中…");
+        assert_eq!(snap.title(), "采集中…");
         snap.settings.lang = Lang::En;
-        assert_eq!(snap.title(), "● Sampling…");
+        assert_eq!(snap.title(), "Sampling…");
     }
 
     #[test]
@@ -1143,6 +1143,6 @@ mod tests {
             sample_app("B", 7.0, 0, 1, 0, 0),
         ]);
         snap.title_idx = 2;
-        assert_eq!(snap.title(), "● B 7%"); // 仅 1 项时索引钳到 0
+        assert_eq!(snap.title(), "B 7%"); // 仅 1 项时索引钳到 0
     }
 }

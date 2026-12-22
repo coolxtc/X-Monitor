@@ -10,7 +10,7 @@
 
 ## 功能
 
-- **状态栏标题**：固定宽度（144pt），轮播不同应用名时宽度不变，菜单栏不跳动。轮播 CPU ≥ 10% 的前 3 个应用（应用名 + CPU%）；全部低于 10% 时固定显示最高的一个。开头的 `●` 按整机 CPU 使用率闪烁（负载越高闪得越快）：口径与 RunCat 相同（`host_statistics(HOST_CPU_LOAD_INFO)` 差分 + 同款帧间隔曲线），低负载慢闪（约 0.4 Hz），满负载快闪（最高约 8 Hz）。`●` 表示整机负载，不对应某个应用。界面默认英文，可在设置中切换为简体中文。
+- **状态栏标题**：固定宽度（144pt），轮播不同应用名时宽度不变，菜单栏不跳动。轮播 CPU ≥ 10% 的前 3 个应用（应用名 + CPU%）；全部低于 10% 时固定显示最高的一个。开头的 `●` 按整机 CPU 使用率做呼吸式渐变（透明度在 1.0 与 0.15 之间平滑淡入淡出），负载越高呼吸越快：口径与 RunCat 相同（`host_statistics(HOST_CPU_LOAD_INFO)` 差分），低负载约 3 秒一轮，满负载约 1 秒一轮。`●` 表示整机负载，不对应某个应用。界面默认英文，可在设置中切换为简体中文。
 - **应用排行**：按应用（含 Helper 进程）聚合 CPU、内存、进程数、网络、磁盘；默认按 CPU 降序，点击表头任意列切换排序列，再点同一列切换升/降序（箭头标示方向），排序偏好持久化到 `NSUserDefaults`。采样空闲时自动降频 5s → 10s。
 - **应用子菜单**：每个应用项的二级菜单列出 CPU 最高的 3 个子进程（进程名 + CPU%），以及「Quit <应用>」（向主进程发送 `SIGTERM`）。
 - **系统看板**：内存（压力、物理/已用/缓存/交换、App/联动/压缩）、电池（电量、电源、最大容量、循环次数、温度）、存储（使用率、已用/总量、进度条），口径对齐「活动监视器」。
@@ -76,7 +76,7 @@ defaults write com.echo.x-monitor XMonSortDir -string asc          # 排序方�
 ## 开发与自检
 
 ```bash
-cargo test                     # 43 个单元测试（解析、排序与偏好、配置解析、i18n、负载与闪烁节奏、渲染、FFI 结构体布局）
+cargo test                     # 43 个单元测试（解析、排序与偏好、配置解析、i18n、负载与呼吸节奏、渲染、FFI 结构体布局）
 cargo clippy --all-targets     # 静态检查（应 0 警告）
 
 # 打印一份菜单文本行，用于核对对齐与指标
@@ -104,7 +104,7 @@ CFRunLoopTimer（主线程，5s / 10s 自适应）
 |---|---|
 | `src/main.rs` | CFRunLoop 定时器、自适应降频、`AppState`（主线程 `thread_local`）、`--dump` / `--selftest` |
 | `src/sampler.rs` | 进程采样与按应用聚合、排序、`Row` 模型与文本渲染 |
-| `src/sysload.rs` | 整机 CPU 使用率（`host_statistics(HOST_CPU_LOAD_INFO)`，RunCat 同口径）与按负载计算的闪烁节奏 |
+| `src/sysload.rs` | 整机 CPU 使用率（`host_statistics(HOST_CPU_LOAD_INFO)`，RunCat 同口径）与按负载计算的呼吸周期 |
 | `src/netinfo.rs` | `nettop` 输出解析、后台缓存、按真实间隔计算网络速率 |
 | `src/battery.rs` | `ioreg` 输出解析、后台缓存 |
 | `src/meminfo.rs` | 内存统计与交换空间的纯 FFI 采集 |
@@ -123,7 +123,7 @@ CFRunLoopTimer（主线程，5s / 10s 自适应）
 - **内存管理**：每轮刷新、每个富文本标题各自包一层 `AutoreleasePool`，`alloc/new` 得到的 +1 对象用完即 `release`；等宽字体与两组 `NSParagraphStyle` 属性字典全局缓存，只构建一次。
 - **按需刷新**：通过 `NSMenuDelegate` 跟踪菜单展开状态，展开时随采样更新菜单项，关闭时跳过菜单重建（只更新状态栏标题），采样频率不变。
 - **固定状态栏宽度**：`layout::STATUS_WIDTH`（144pt）固定 `NSStatusItem` 长度，容纳最长的「● + 10 格应用名 + 三位数百分比」，轮播时菜单栏图标不跳动。
-- **负载闪烁圆点**：开头的 `●` 是独立富文本段，只切换透明度（亮/灭），占位宽度不变、文字不位移；专门的 run loop 定时器按 `sysload::blink_half_period` 重排下次触发时间，节奏与 RunCat 的帧间隔公式同构（`0.2 / clamp(usage/5, 1, 20)` 缩放 ×6 落到可感知的闪烁区间）。
+- **负载呼吸圆点**：`●` 是挂在状态栏按钮 `layer` 上的独立 `CALayer` 圆点（8pt），用 `CABasicAnimation` 对 `opacity` 做 `1.0 ↔ 0.15`、`autoreverses`、`easeInEaseOut`、无限循环动画，由 Core Animation 在渲染进程合成——主线程零动画开销（实测 `top` CPU ≈ 0.0%；而 25Hz 逐帧改写文本透明度会拉到 ~9%，因为每次 `setAttributedTitle` 都触发菜单栏项约 3.4ms 的重排）。`sysload::breath_period` 把整机 CPU 使用率映射到每轮 3.0 秒（≤5%）→ 1.0 秒（100%），每次采样同步动画时长；圆点按实测文本宽度定位在居中标题左侧。
 - **行下标映射**：菜单行数恒定（表头 1 + 应用槽位 14 + 看板固定行 + 操作行），`build` 与 `update` 用同一份 `Row` 序列，不依赖字符串匹配。
 - **配置与国际化**：配置（看板开关、语言、排序偏好）统一走 `NSUserDefaults`，界面默认英文，可在设置中切换简体中文（或 `XMonLang` 写入偏好）；切换语言或看板开关时按最新配置重建菜单，行数变化不影响下标映射。
 - **子应用归属父应用**：进程沿父进程链归属到最外层的用户应用；由某应用拉起的辅助进程及其独立子 app（如 WorkBuddy 与 WorkBuddy Computer Use）会合并到父应用统计。

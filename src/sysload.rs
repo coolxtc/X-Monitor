@@ -76,12 +76,16 @@ pub fn usage_from_ticks(prev: [u32; 4], cur: [u32; 4]) -> f64 {
     (value.clamp(0.0, 99.9) * 10.0).round() / 10.0
 }
 
-// 闪烁半周期（亮/灭各持续多少秒）。与 RunCat 的动画帧间隔同构：
-// RunCat 帧间隔 = 0.2 / clamp(usage/5, 1, 20)，这里 ×6 让周期落在可感知的闪烁区间：
-// 0~5% → 1.2s（2.4s 一个来回，慢闪），20% → 0.3s，60% → 0.1s，100% → 0.06s（8Hz 快闪）
-pub fn blink_half_period(usage: f64) -> f64 {
-    let steps = (usage / 5.0).clamp(1.0, 20.0);
-    1.2 / steps
+// 呼吸周期（秒，亮→灭→亮算一轮）：整机 CPU 0~5% 时为 3.0s，100% 时 1.0s，中间线性收窄。
+// 比 RunCat 的硬切闪烁慢很多倍：低频呼吸配合透明度渐变，人眼容易分辨快慢且不刺眼。
+pub const BREATH_PERIOD_SLOW: f64 = 3.0;
+pub const BREATH_PERIOD_FAST: f64 = 1.0;
+// ● 最暗时的透明度（呼吸谷底）：不完全消失，保留一点存在感
+pub const BREATH_MIN_ALPHA: f64 = 0.15;
+
+pub fn breath_period(usage: f64) -> f64 {
+    let t = ((usage - 5.0) / 95.0).clamp(0.0, 1.0);
+    BREATH_PERIOD_SLOW - (BREATH_PERIOD_SLOW - BREATH_PERIOD_FAST) * t
 }
 
 #[cfg(test)]
@@ -110,20 +114,20 @@ mod tests {
     }
 
     #[test]
-    fn blink_speed_grows_with_load() {
+    fn breath_period_shortens_with_load() {
         let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "got {}, want {}", got, want);
-        near(blink_half_period(0.0), 1.2);
-        near(blink_half_period(5.0), 1.2);
-        near(blink_half_period(20.0), 0.3);
-        near(blink_half_period(60.0), 0.1);
-        near(blink_half_period(100.0), 0.06);
+        near(breath_period(0.0), 3.0);
+        near(breath_period(5.0), 3.0);
+        near(breath_period(100.0), 1.0);
+        // 中点线性：52.5% → 约 2.0s
+        near(breath_period(52.5), 2.0);
         // 超出范围夹紧
-        near(blink_half_period(-10.0), 1.2);
-        near(blink_half_period(250.0), 0.06);
+        near(breath_period(-10.0), 3.0);
+        near(breath_period(250.0), 1.0);
         // 单调不增
-        let mut last = blink_half_period(0.0);
+        let mut last = breath_period(0.0);
         for i in 1..=100 {
-            let cur = blink_half_period(i as f64);
+            let cur = breath_period(i as f64);
             assert!(cur <= last);
             last = cur;
         }

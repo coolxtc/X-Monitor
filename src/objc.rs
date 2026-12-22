@@ -145,67 +145,163 @@ pub fn call_int_to_obj(receiver: Id, selector: Sel, value: i32) -> Id {
 extern "C" {
     static NSFontAttributeName: Id;
     static NSParagraphStyleAttributeName: Id;
-    static NSForegroundColorAttributeName: Id;
+    fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
 }
 
-// 状态栏标题：首字符「●」单独一段，按 on 控制透明度（亮/灭），占位宽度不变；
-// 文字沿用 button 当前字体，其余文字走系统默认前景色。
-pub fn set_status_title(button: Id, text: &str, on: bool) {
+// 状态栏圆点（●）几何（pt）：8x8 圆，紧贴文字左侧，随文本重新居中
+const DOT_SIZE: f64 = 8.0;
+const DOT_GAP: f64 = 5.0;
+const DOT_Y: f64 = 8.0; // 菜单栏项高 24pt，垂直居中
+
+// CALayer 对象（+1，进程生命周期内不释放）与当前呼吸周期
+static DOT_LAYER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static DOT_PERIOD: std::sync::Mutex<f64> = std::sync::Mutex::new(0.0);
+
+// 在状态栏按钮上安装独立 CALayer 圆点，呼吸透明度动画交给 Core Animation（渲染进程合成）。
+// 不能用文本改透明度做动画：实测每次 setTitle/setAttributedTitle 触发菜单栏项重排约 3.4ms，
+// 25Hz 会把本进程自身 CPU 拉到 ~9%（8 核机器）。
+pub fn setup_status_dot(button: Id) {
     let _pool = AutoreleasePool::new();
-    let mut chars = text.char_indices();
-    let (_, dot_ch) = match chars.next() {
-        Some(v) => v,
-        None => return,
+    unsafe {
+        let path = c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore".as_ptr();
+        dlopen(path, 1); // RTLD_LAZY
+    }
+    // 转为 layer-backed，button.layer 才非空
+    call1ll(button, sel("setWantsLayer:"), 1);
+    let parent = call0(button, sel("layer"));
+    if parent.is_null() {
+        return;
+    }
+    // 高度用常量 24pt：不调用返回 CGRect 的 -bounds/-frame（x86_64 上大结构体返回需
+    // objc_msgSend_stret，统一走 objc_msgSend 会 SIGSEGV）；圆点 x 在 set_status_text 里按文本宽度定位
+    let dot = call0(class("CALayer"), sel("new")); // +1
+    let frame = CGRect {
+        x: 4.0,
+        y: DOT_Y,
+        w: DOT_SIZE,
+        h: DOT_SIZE,
     };
-    let split = dot_ch.len_utf8();
+    msg_send!(unsafe extern "C" fn(Id, Sel, CGRect), dot, sel("setFrame:"), frame);
+    call1f(dot, sel("setCornerRadius:"), DOT_SIZE / 2.0);
+    call1(parent, sel("addSublayer:"), dot);
+    if DOT_LAYER.set(dot as usize).is_err() {
+        release(dot); // 重复初始化
+        return;
+    }
+    refresh_dot_color();
+    update_breath_period(crate::sysload::BREATH_PERIOD_SLOW);
+}
+
+// 圆点颜色取系统标签色（浅色菜单栏黑、深色菜单栏白；随系统外观变化，每次采样时刷新）
+pub fn refresh_dot_color() {
+    let Some(dot) = DOT_LAYER.get() else { return };
+    let _pool = AutoreleasePool::new();
+    let base = call0(class("NSColor"), sel("labelColor"));
+    let cg = call0(base, sel("CGColor"));
+    if !cg.is_null() {
+        call1(*dot as Id, sel("setBackgroundColor:"), cg);
+    }
+}
+
+// 设置呼吸周期（秒，一亮一灭为一轮）：duration 半程 + autoreverses 做无限往返，
+// 缓入缓出时序函数让两端自然停顿（呼吸感）。周期变化 <0.05s 不重建动画，避免相位跳变。
+pub fn update_breath_period(period: f64) {
+    let Some(dot) = DOT_LAYER.get() else { return };
+    let dot = *dot as Id;
+    let period = period.max(0.2);
+    {
+        let mut guard = DOT_PERIOD.lock().unwrap_or_else(|e| e.into_inner());
+        if (*guard - period).abs() < 0.05 {
+            return;
+        }
+        *guard = period;
+    }
+    let _pool = AutoreleasePool::new();
+    let key = str_to_ns("breath");
+    call1(dot, sel("removeAnimationForKey:"), key);
+    let anim = call1(
+        class("CABasicAnimation"),
+        sel("animationWithKeyPath:"),
+        str_to_ns("opacity"),
+    );
+    let from = call1f(class("NSNumber"), sel("numberWithDouble:"), 1.0);
+    let to = call1f(
+        class("NSNumber"),
+        sel("numberWithDouble:"),
+        crate::sysload::BREATH_MIN_ALPHA,
+    );
+    call1(anim, sel("setFromValue:"), from);
+    call1(anim, sel("setToValue:"), to);
+    call1f(anim, sel("setDuration:"), period / 2.0);
+    call1ll(anim, sel("setAutoreverses:"), 1);
+    let timing = call1(
+        class("CAMediaTimingFunction"),
+        sel("functionWithName:"),
+        str_to_ns("easeInEaseOut"),
+    );
+    if !timing.is_null() {
+        call1(anim, sel("setTimingFunction:"), timing);
+    }
+    msg_send!(
+        unsafe extern "C" fn(Id, Sel, f32) -> (),
+        anim,
+        sel("setRepeatCount:"),
+        f32::INFINITY
+    );
+    call2(dot, sel("addAnimation:forKey:"), anim, key);
+    // 直接操作 CALayer（非 NSView API）需手动提交事务，否则动画不会生效（实测不 flush 画面不动）
+    call0(class("CATransaction"), sel("flush"));
+}
+
+// 状态栏文字（不含圆点）：沿用 button 系统居中标题（高亮自动反色、无裁剪），
+// 量出文本排版宽后把 ● 圆点 layer 摆到文字左侧并整体居中。
+pub fn set_status_text(button: Id, text: &str) {
+    let _pool = AutoreleasePool::new();
     let font = call0(button, sel("font"));
     let font_key: Id = unsafe { NSFontAttributeName };
-    let color_key: Id = unsafe { NSForegroundColorAttributeName };
-
-    let text_dict = call0(class("NSMutableDictionary"), sel("new")); // +1
-    let dot_dict = call0(class("NSMutableDictionary"), sel("new")); // +1
+    let dict = call0(class("NSMutableDictionary"), sel("new")); // +1
     if !font.is_null() {
-        call2(text_dict, sel("setObject:forKey:"), font, font_key);
-        call2(dot_dict, sel("setObject:forKey:"), font, font_key);
+        call2(dict, sel("setObject:forKey:"), font, font_key);
     }
-    let base = call0(class("NSColor"), sel("labelColor"));
-    let dot_color = if on {
-        base
-    } else {
-        call1f(base, sel("colorWithAlphaComponent:"), 0.0)
-    };
-    call2(
-        dot_dict,
-        sel("setObject:forKey:"),
-        dot_color,
-        color_key,
-    );
-
-    let dot = call2(
+    let s = call2(
         call0(class("NSAttributedString"), sel("alloc")),
         sel("initWithString:attributes:"),
-        str_to_ns(&text[..split]),
-        dot_dict,
+        str_to_ns(text),
+        dict,
     ); // +1
-    let rest = call2(
-        call0(class("NSAttributedString"), sel("alloc")),
-        sel("initWithString:attributes:"),
-        str_to_ns(&text[split..]),
-        text_dict,
-    ); // +1
-    let result = call1(
-        call0(class("NSMutableAttributedString"), sel("alloc")),
-        sel("initWithAttributedString:"),
-        dot,
-    ); // +1
-    call1(result, sel("appendAttributedString:"), rest);
-    call1(button, sel("setAttributedTitle:"), result);
+    call1(button, sel("setAttributedTitle:"), s);
 
-    release(result);
-    release(rest);
-    release(dot);
-    release(dot_dict);
-    release(text_dict);
+    #[repr(C)]
+    struct CgSize {
+        w: f64,
+        h: f64,
+    }
+    let size: CgSize = msg_send!(unsafe extern "C" fn(Id, Sel) -> CgSize, s, sel("size"));
+    release(s);
+    release(dict);
+
+    if let Some(dot) = DOT_LAYER.get() {
+        // NSStatusBarButton 文本内容区相对整宽有约 5pt 左内边距（实测文字起点比 (W-textW)/2 偏左 5pt）
+        const TEXT_INSET: f64 = 5.0;
+        let total = size.w + DOT_GAP + DOT_SIZE;
+        let x = ((crate::layout::STATUS_WIDTH - total) / 2.0 - TEXT_INSET).max(4.0);
+        // 关掉隐式动画：文字是瞬时切换，圆点不能慢半拍滑过去
+        call0(class("CATransaction"), sel("begin"));
+        call1ll(class("CATransaction"), sel("setDisableActions:"), 1);
+        let frame = CGRect {
+            x,
+            y: DOT_Y,
+            w: DOT_SIZE,
+            h: DOT_SIZE,
+        };
+        msg_send!(
+            unsafe extern "C" fn(Id, Sel, CGRect),
+            *dot as Id,
+            sel("setFrame:"),
+            frame
+        );
+        call0(class("CATransaction"), sel("commit"));
+    }
 }
 
 // 给菜单项设置等宽字体 + 固定 tab stops（按像素定位列，中英混排也精确对齐）
@@ -389,21 +485,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn set_status_title_keeps_text_for_both_blink_states() {
+    fn set_status_text_keeps_text() {
         let _app = call0(class("NSApplication"), sel("sharedApplication"));
         let btn = call0(class("NSButton"), sel("new"));
-        set_status_title(btn, "● Safari 12%", true);
+        set_status_text(btn, "Safari 12%");
         let att = call0(btn, sel("attributedTitle"));
         assert_eq!(
             ns_to_string(call0(att, sel("string"))).as_deref(),
-            Some("● Safari 12%")
-        );
-        // 灭态只是透明度变化，字符串与占位不变，保证闪烁时文字不位移
-        set_status_title(btn, "● Safari 12%", false);
-        let att = call0(btn, sel("attributedTitle"));
-        assert_eq!(
-            ns_to_string(call0(att, sel("string"))).as_deref(),
-            Some("● Safari 12%")
+            Some("Safari 12%")
         );
         release(btn);
     }

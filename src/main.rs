@@ -15,7 +15,7 @@ mod sampler;
 mod storage;
 mod sysload;
 
-use objc::{call0, call1, call1ll, class, sel, str_to_ns, AutoreleasePool};
+use objc::{call0, call1, call1ll, class, sel, AutoreleasePool};
 use sampler::{Aggregator, Row};
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -51,8 +51,7 @@ struct AppState {
     last_snap: Option<sampler::Snapshot>, // 缓存最近一次采样，供点击排序立即重排
     status_item: usize,
     timer: usize,
-    blink_timer: usize, // 状态栏 ● 闪烁定时器（独立于采样节奏）
-    blink_on: bool,     // ● 当前亮/灭
+    last_title: String, // 当前状态栏文字（未变时跳过 setAttributedTitle）
     idle_ticks: u32, // 自适应降频：空闲连续计数（5s→10s）
     menu_open: bool, // 菜单是否展开：仅决定是否重建菜单项，不改变采样频率
 }
@@ -96,13 +95,11 @@ fn tick(state: &mut AppState) -> f64 {
         state.menu_builder.update(&snap);
         state.menu_builder.sync_settings(&snap.settings);
     }
+    let sys_cpu = snap.sys_cpu;
     // 缓存本次采样：点击表头排序时用它立即重排刷新
     state.last_snap = Some(snap);
 
-    let button = call0(item, sel("button"));
-    if !button.is_null() {
-        objc::set_status_title(button, &title, state.blink_on);
-    }
+    apply_status_text(state, &title, sys_cpu);
     total_cpu
 }
 
@@ -126,10 +123,8 @@ pub fn on_settings_changed() {
         let item = state.status_item as *mut c_void;
         call1(item, sel("setMenu:"), menu);
         objc::release(menu);
-        let button = call0(item, sel("button"));
-        if !button.is_null() {
-            objc::set_status_title(button, &title, state.blink_on);
-        }
+        let sys_cpu = snap.sys_cpu;
+        apply_status_text(state, &title, sys_cpu);
         schedule_next_fire(state, idle_interval(state));
     });
 }
@@ -195,42 +190,20 @@ unsafe extern "C" fn timer_callback(_timer: CFRunLoopTimerRef, _info: *mut c_voi
     });
 }
 
-// 状态栏 ● 闪烁：亮/灭交替，半周期由整机 CPU 使用率决定（负载越高闪得越快）
-fn blink_tick(state: &mut AppState) {
-    let (title, half) = match state.last_snap.as_ref() {
-        Some(snap) => (snap.title(), sysload::blink_half_period(snap.sys_cpu)),
-        None => {
-            // 首轮采样尚未完成：稍后重试
-            reschedule_blink(state, 0.25);
-            return;
-        }
-    };
-    state.blink_on = !state.blink_on;
+// 刷新状态栏：文字变化时设置文本（菜单栏项一次重排约 3.4ms，避免高频调用）；
+// 圆点呼吸由独立的 CALayer + Core Animation 动画驱动，这里只同步周期与颜色。
+fn apply_status_text(state: &mut AppState, title: &str, sys_cpu: f64) {
+    objc::refresh_dot_color();
+    objc::update_breath_period(sysload::breath_period(sys_cpu));
+    if state.last_title == title {
+        return;
+    }
     let button = call0(state.status_item as *mut c_void, sel("button"));
     if !button.is_null() {
-        objc::set_status_title(button, &title, state.blink_on);
+        objc::set_status_text(button, title);
+        state.last_title.clear();
+        state.last_title.push_str(title);
     }
-    reschedule_blink(state, half);
-}
-
-fn reschedule_blink(state: &AppState, interval: f64) {
-    if state.blink_timer != 0 {
-        unsafe {
-            CFRunLoopTimerSetNextFireDate(
-                state.blink_timer as CFRunLoopTimerRef,
-                CFAbsoluteTimeGetCurrent() + interval,
-            );
-        }
-    }
-}
-
-unsafe extern "C" fn blink_timer_callback(_timer: CFRunLoopTimerRef, _info: *mut c_void) {
-    let _pool = AutoreleasePool::new();
-    STATE.with(|cell| {
-        if let Some(state) = cell.borrow_mut().as_mut() {
-            blink_tick(state);
-        }
-    });
 }
 
 extern "C" {
@@ -289,7 +262,8 @@ fn main() {
         // 固定宽度：轮播不同应用名时状态栏项宽度不变，避免其他图标左右跳动
         let item = objc::call1f(bar, sel("statusItemWithLength:"), layout::STATUS_WIDTH);
         let button = call0(item, sel("button"));
-        call1(button, sel("setTitle:"), str_to_ns("▚ …"));
+        objc::setup_status_dot(button);
+        objc::set_status_text(button, "▚ …");
 
         STATE.with(|cell| {
             *cell.borrow_mut() = Some(AppState {
@@ -298,8 +272,7 @@ fn main() {
                 last_snap: None,
                 status_item: item as usize,
                 timer: 0,
-                blink_timer: 0,
-                blink_on: true,
+                last_title: String::new(),
                 idle_ticks: 0,
                 menu_open: false,
             });
@@ -314,25 +287,13 @@ fn main() {
             timer_callback,
             std::ptr::null_mut(),
         );
-        // 状态栏 ● 闪烁定时器：首次采样（1s）后启动，之后每次按负载重排下次触发时间
-        let blink_timer = CFRunLoopTimerCreate(
-            std::ptr::null(),
-            CFAbsoluteTimeGetCurrent() + 1.5,
-            0.5,
-            0,
-            0,
-            blink_timer_callback,
-            std::ptr::null_mut(),
-        );
         // CommonModes：菜单展开（tracking 模式）时 timer 仍触发
         STATE.with(|cell| {
             if let Some(s) = cell.borrow_mut().as_mut() {
                 s.timer = timer as usize;
-                s.blink_timer = blink_timer as usize;
             }
         });
         CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
-        CFRunLoopAddTimer(CFRunLoopGetMain(), blink_timer, kCFRunLoopCommonModes);
 
         call0(app, sel("run"));
     }
