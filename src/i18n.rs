@@ -36,7 +36,7 @@ pub enum Msg {
     // 应用区
     SystemBackground,
     UserAppsTotal,
-    TotalPerformance,
+    TotalLoad,
     // 看板标题
     MemorySection,
     BatterySection,
@@ -91,7 +91,7 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             ColDisk => "磁盘",
             SystemBackground => "系统/后台",
             UserAppsTotal => "用户应用合计",
-            TotalPerformance => "整机性能",
+            TotalLoad => "整机负载",
             MemorySection => "内存详情",
             BatterySection => "电池状态",
             StorageSection => "存储状态",
@@ -135,7 +135,7 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             ColDisk => "Disk",
             SystemBackground => "System/Background",
             UserAppsTotal => "User Apps Total",
-            TotalPerformance => "Overall System",
+            TotalLoad => "Overall Load",
             MemorySection => "Memory",
             BatterySection => "Battery",
             StorageSection => "Storage",

@@ -701,7 +701,7 @@ impl Snapshot {
             human_mem(smem),
             scnt
         )));
-        // 整机性能行：CPU 为 host_statistics 整机口径（0~100%，与呼吸圆点同源）；
+        // 整机负载行：CPU 为 host_statistics 整机口径（0~100%，与呼吸圆点同源）；
         // 内存取整机「已使用内存」（物理口径，≤ 物理内存），不能对上方各行
         // phys_footprint 求和——各进程占用含共享/压缩/换出页，相加会超过物理内存；
         // 进程数/网络/磁盘仍是上方所有行的合计
@@ -718,7 +718,7 @@ impl Snapshot {
         };
         rows.push(Row::Text(format!(
             "\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
-            tr(lang, Msg::TotalPerformance),
+            tr(lang, Msg::TotalLoad),
             self.sys_cpu,
             overall_mem,
             ucount + scnt,
@@ -1136,17 +1136,17 @@ mod tests {
         let row = rows
             .iter()
             .find_map(|r| match r {
-                Row::Text(t) if t.contains("整机性能") => Some(t.clone()),
+                Row::Text(t) if t.contains("整机负载") => Some(t.clone()),
                 _ => None,
             })
-            .expect("缺少整机性能行");
+            .expect("缺少整机负载行");
         assert!(row.contains("43.7%"));
         assert!(row.contains("12.00G")); // 整机已使用内存（mem.used_gb），不是各行 footprint 之和
         assert!(row.contains("2p"));
         assert_eq!(row.matches('\t').count(), 6); // 与表格其余行同样 7 列
         snap.settings.lang = Lang::En;
         let rows = snap.render_rows();
-        assert!(rows.iter().any(|r| matches!(r, Row::Text(t) if t.contains("Overall System") && t.contains("43.7%"))));
+        assert!(rows.iter().any(|r| matches!(r, Row::Text(t) if t.contains("Overall Load") && t.contains("43.7%"))));
     }
 
     #[test]
