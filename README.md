@@ -10,12 +10,13 @@ A macOS menu-bar performance monitor that aggregates CPU, memory, processes, dis
 
 ## Features
 
-- **Status bar title**: fixed width (144pt), so rotating between different app names never makes the menu bar jump. Rotates through the top 3 apps with CPU ≥ 10% (app name + CPU%); when all are below 10%, shows the single highest one. The leading `●` breathes (smooth opacity fade between 1.0 and 0.15) at a pace driven by whole-machine CPU usage (same `host_statistics(HOST_CPU_LOAD_INFO)` basis as RunCat): about 3 s per cycle at low load, narrowing to about 1 s per cycle at full load. `●` reflects system-wide load, not a specific app.
+- **Status bar title**: fixed width (128pt), so rotating between different app names never makes the menu bar jump. Rotates through the top 3 apps with CPU ≥ 10% (app name + CPU%, names longer than 8 display cells end with "…"); when all are below 10%, shows the single highest one. The leading `●` breathes (smooth opacity fade between 1.0 and 0.15) at a pace driven by whole-machine CPU usage (same `host_statistics(HOST_CPU_LOAD_INFO)` basis as RunCat): about 3 s per cycle at low load, narrowing to about 1 s per cycle at full load. `●` reflects system-wide load, not a specific app.
 - **App ranking**: aggregates CPU, memory, process count, network and disk per application (Helper processes included). Defaults to CPU descending; click any column header to sort by it, click the same column again to toggle ascending/descending (arrow marks direction). Sort preference is persisted in `NSUserDefaults`. Sampling interval backs off from 5s to 10s when idle.
 - **App submenu**: each app row opens a submenu with its top 3 CPU-burning processes (process name + CPU%) and a "Quit <App>" action (`SIGTERM` to the main process).
 - **System dashboards**: Memory (pressure, physical/used/cached/swap, App/Wired/Compressed), Battery (charge, power source, max capacity, cycle count, temperature), Storage (usage, used/total, progress bar), aligned with Activity Monitor definitions.
 - **Settings submenu**: toggle Battery and Storage dashboards, toggle Launch at Login (`SMAppService`), switch UI language (English / 简体中文; **defaults to English**). Persisted in `NSUserDefaults`.
-- **Quick actions**: Open Activity Monitor, Quit X-Monitor.
+- **Quick actions**: Open Activity Monitor, Quit X-Monitor (also `Command+Q`, including while the panel is open).
+- **Fast startup**: a baseline sample runs immediately at launch (the menu is ready at once) and the first real CPU reading arrives about 1 s later.
 
 ## Requirements & Build
 
@@ -76,7 +77,7 @@ defaults write com.echo.x-monitor XMonSortDir -string asc          # sort direct
 ## Development & Self-test
 
 ```bash
-cargo test                     # 43 unit tests (parsing, sorting/prefs, config, i18n, load/breath pacing, rendering, FFI struct layouts)
+cargo test                     # 45 unit tests (parsing, sorting/prefs, config, i18n, load/breath pacing, rendering, FFI struct layouts)
 cargo clippy --all-targets     # should report 0 warnings
 
 # Print one menu snapshot as text lines for alignment/metric checks
@@ -122,7 +123,7 @@ CFRunLoopTimer (main thread, 5s / 10s adaptive)
 - **Zero Objective-C source**: messages are sent directly via `objc_msgSend`; only two classes are registered dynamically (`XMonTarget` for menu actions + `NSMenuDelegate`, and `XMonHeaderCellView` for header clicks), idempotently.
 - **Memory management**: each refresh and each rich-text title runs inside an `AutoreleasePool`, and `alloc`/`new` (+1) objects are released when done; the monospaced font and both `NSParagraphStyle` attribute dictionaries are cached globally and built once.
 - **On-demand refresh**: `NSMenuDelegate` tracks whether the menu is open. While open, items update in place on each sample; while closed, rebuilding the menu is skipped (only the status bar title updates). The sampling cadence never changes.
-- **Fixed status bar width**: `layout::STATUS_WIDTH` (144pt) pins the `NSStatusItem` length wide enough for "● + 10-cell app name + three-digit percent", so menu bar icons never shift while rotating.
+- **Fixed status bar width**: `layout::STATUS_WIDTH` (128pt) pins the `NSStatusItem` length wide enough for "● + 8-cell app name (trailing … when shortened) + three-digit percent", so menu bar icons never shift while rotating.
 - **Breathing load dot**: the `●` is a standalone `CALayer` (8 pt circle) added as a sublayer of the status item's button, animated with a `CABasicAnimation` on `opacity` (`1.0 ↔ 0.15`, `autoreverses`, `easeInEaseOut`, infinite repeat) composed by Core Animation — zero main-thread animation cost (measured `top` CPU ≈ 0.0%, versus ~9% when the text alpha was rewritten at 25 Hz; every `setAttributedTitle` triggers a ~3.4 ms status bar relayout). `sysload::breath_period` maps whole-machine CPU usage to 3.0 s (≤ 5%) → 1.0 s (100%) per cycle and the animation duration is updated on each sample. The dot is positioned to the left of the centered title using the measured text width.
 - **Row index mapping**: the menu has a fixed row shape (1 header + 14 app slots + fixed dashboard rows + actions); `build` and `update` consume the same `Row` sequence, never matching on strings.
 - **Config & i18n**: settings (dashboard toggles, language, sort preference) live in `NSUserDefaults`; UI defaults to English and can switch to Simplified Chinese in Settings or via `XMonLang`.

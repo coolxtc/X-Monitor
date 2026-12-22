@@ -633,7 +633,7 @@ impl Snapshot {
         }
         let idx = self.title_idx.min(top.len().saturating_sub(1));
         match top.get(idx) {
-            Some(a) => format!("{} {:.0}%", truncate(&a.name, 10), a.cpu),
+            Some(a) => format!("{} {:.0}%", truncate_ellipsis(&a.name, 8), a.cpu),
             None => "0%".to_string(),
         }
     }
@@ -756,6 +756,28 @@ fn truncate(s: &str, max_width: usize) -> String {
     out
 }
 
+// 超出宽度时尾部用「…」省略（省略号占 1 格），未超出原样返回
+fn truncate_ellipsis(s: &str, max_width: usize) -> String {
+    if s.chars().map(char_width).sum::<usize>() <= max_width {
+        return s.to_string();
+    }
+    if max_width <= 1 {
+        return "…".to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = char_width(c);
+        if w + cw > max_width - 1 {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
 fn human_mem(kb: u64) -> String {
     if kb >= 1024 * 1024 {
         format!("{:.2}G", kb as f64 / 1024.0 / 1024.0)
@@ -845,6 +867,16 @@ mod tests {
         // 中文按 2 格算："ab"(2) + "中"(2) 正好 4
         assert_eq!(truncate("ab中文", 4), "ab中");
         assert_eq!(truncate("ab中文", 3), "ab");
+    }
+
+    #[test]
+    fn truncate_ellipsis_marks_shortened_names() {
+        assert_eq!(truncate_ellipsis("Safari", 8), "Safari");
+        assert_eq!(truncate_ellipsis("WorkBuddy", 8), "WorkBud…");
+        assert_eq!(truncate_ellipsis("Notification", 8), "Notific…");
+        // 中文按 2 格：4 个中文占 8 格，满宽不截断；5 个截到 3 个 + …
+        assert_eq!(truncate_ellipsis("活动监视器", 8), "活动监…");
+        assert_eq!(truncate_ellipsis("活动监视器", 4), "活…");
     }
 
     #[test]
@@ -1134,6 +1166,13 @@ mod tests {
         assert_eq!(snap.title(), "采集中…");
         snap.settings.lang = Lang::En;
         assert_eq!(snap.title(), "Sampling…");
+    }
+
+    #[test]
+    fn title_shortens_long_app_names_with_ellipsis() {
+        let mut snap = sample_snap(vec![sample_app("WorkBuddy", 40.0, 0, 1, 0, 0)]);
+        snap.title_idx = 0;
+        assert_eq!(snap.title(), "WorkBud… 40%");
     }
 
     #[test]

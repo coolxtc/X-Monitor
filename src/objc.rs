@@ -151,7 +151,7 @@ extern "C" {
 // 状态栏圆点（●）几何（pt）：8x8 圆，紧贴文字左侧，随文本重新居中
 const DOT_SIZE: f64 = 8.0;
 const DOT_GAP: f64 = 5.0;
-const DOT_Y: f64 = 8.0; // 菜单栏项高 24pt，垂直居中
+const DOT_Y: f64 = 9.5; // 菜单栏项高 24pt：对齐文字视觉中线（13pt 数字/大写中心约在 10.5pt 处）
 
 // CALayer 对象（+1，进程生命周期内不释放）与当前呼吸周期
 static DOT_LAYER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -190,6 +190,30 @@ pub fn setup_status_dot(button: Id) {
     }
     refresh_dot_color();
     update_breath_period(crate::sysload::BREATH_PERIOD_SLOW);
+}
+
+// 安装最小主菜单：仅提供「退出」的 Command+Q 键位。菜单栏应用无主菜单时需要它，
+// 否则菜单展开（tracking 模式）下 Command+Q 不会分发。
+pub fn setup_main_menu() {
+    let _pool = AutoreleasePool::new();
+    let app = call0(class("NSApplication"), sel("sharedApplication"));
+    let main = call0(class("NSMenu"), sel("new")); // +1
+    let app_item = new_menu_item("X-Monitor");
+    let app_menu = call0(class("NSMenu"), sel("new")); // +1
+    let quit = new_menu_item("Quit X-Monitor");
+    call1(quit, sel("setAction:"), sel("terminate:") as Id);
+    call1(quit, sel("setTarget:"), app);
+    call1(quit, sel("setKeyEquivalent:"), str_to_ns("q"));
+    const NSEVENT_MODIFIER_FLAG_COMMAND: i64 = 1 << 20;
+    call1ll(quit, sel("setKeyEquivalentModifierMask:"), NSEVENT_MODIFIER_FLAG_COMMAND);
+    call1(app_menu, sel("addItem:"), quit);
+    release(quit);
+    call1(app_item, sel("setSubmenu:"), app_menu);
+    call1(main, sel("addItem:"), app_item);
+    release(app_item);
+    release(app_menu);
+    call1(app, sel("setMainMenu:"), main);
+    release(main);
 }
 
 // 圆点颜色取系统标签色（浅色菜单栏黑、深色菜单栏白；随系统外观变化，每次采样时刷新）

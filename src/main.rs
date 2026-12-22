@@ -257,6 +257,7 @@ fn main() {
 
         let app = call0(class("NSApplication"), sel("sharedApplication"));
         call1ll(app, sel("setActivationPolicy:"), 1);
+        objc::setup_main_menu();
 
         let bar = call0(class("NSStatusBar"), sel("systemStatusBar"));
         // 固定宽度：轮播不同应用名时状态栏项宽度不变，避免其他图标左右跳动
@@ -294,6 +295,16 @@ fn main() {
             }
         });
         CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+
+        // 启动即做一次基线采样并建好菜单（避免启动后数秒只显示「采集中…」），
+        // 定时器在 +1s 做第二次差分得到真实 CPU 后回到 5s 节奏。
+        STATE.with(|cell| {
+            if let Some(s) = cell.borrow_mut().as_mut() {
+                if s.status_item != 0 {
+                    tick(s);
+                }
+            }
+        });
 
         call0(app, sel("run"));
     }
