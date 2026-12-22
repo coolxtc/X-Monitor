@@ -9,7 +9,18 @@ fn main() {
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR missing");
     let obj = format!("{out_dir}/netstat_shim.o");
     let lib = format!("{out_dir}/libnetstat_shim.a");
-    let status = Command::new("clang")
+    // 按目标架构传 -arch，交叉编译（如 x86_64 host 构建 arm64）时 shim 与主二进制架构一致
+    let mut clang = Command::new("clang");
+    match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => {
+            clang.args(["-arch", "arm64"]);
+        }
+        Ok("x86_64") => {
+            clang.args(["-arch", "x86_64"]);
+        }
+        _ => {}
+    }
+    let status = clang
         .args(["-fblocks", "-O2", "-c", "src/netstat_shim.c", "-o", &obj])
         .status()
         .expect("failed to run clang for netstat shim");

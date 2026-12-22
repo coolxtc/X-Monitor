@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "已存在的发布标签（如 v1.0.0）"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  dmg:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin, aarch64-apple-darwin
+      - name: Build universal app and dmg
+        run: ./build.sh --universal --dmg
+      - name: Upload dmg to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          DMG="dist/X-Monitor-${TAG#v}.dmg"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "X-Monitor $TAG" --generate-notes
+          gh release upload "$TAG" "$DMG" --clobber
