@@ -1025,7 +1025,8 @@ mod tests {
             total_procs,
             has_cpu: true,
             mem: MemInfo {
-                pressure_level: 68,
+                pressure_free: 68,
+                pressure_state: 1,
                 physical_gb: 16.0,
                 used_gb: 12.0,
                 cached_gb: 4.0,

@@ -63,12 +63,19 @@ extern "C" {
 
 const HOST_VM_INFO64: i32 = 4;
 
-// 内存压力阈值（kern.memorystatus_level，系统空闲内存百分比）
+// 内存压力：档位取内核 kern.memorystatus_vm_pressure_level（1=正常 2=警告 4=紧张，
+// 与活动监视器绿/黄/红同源）；kern.memorystatus_level 是可用内存百分比
+// （memory_pressure 的 System-wide memory free percentage，越高越宽松），仅作参考展示。
+// 读不到内核档位（0）时按空闲百分比兜底分档。
+pub const PRESSURE_STATE_NORMAL: u64 = 1;
+pub const PRESSURE_STATE_WARNING: u64 = 2;
+pub const PRESSURE_STATE_CRITICAL: u64 = 4;
 pub const PRESSURE_WARN: u64 = 60;
 pub const PRESSURE_CRITICAL: u64 = 30;
 
 pub struct MemInfo {
-    pub pressure_level: u64,
+    pub pressure_free: u64, // 空闲内存百分比（kern.memorystatus_level）
+    pub pressure_state: u64, // 内核压力档位（1/2/4；0=未知走兜底）
     pub physical_gb: f64,
     pub used_gb: f64,
     pub cached_gb: f64,
@@ -160,7 +167,8 @@ fn vm_stats() -> Option<VmStatistics64> {
 pub fn read() -> MemInfo {
     let physical = sysctl_u64("hw.memsize").unwrap_or(16 * 1024 * 1024 * 1024) as f64
         / 1024.0 / 1024.0 / 1024.0;
-    let pressure_level = sysctl_u64("kern.memorystatus_level").unwrap_or(100);
+    let pressure_free = sysctl_u64("kern.memorystatus_level").unwrap_or(100);
+    let pressure_state = sysctl_u64("kern.memorystatus_vm_pressure_level").unwrap_or(0);
     let page = page_size();
 
     // 活动监视器精确口径（实测对齐）：
@@ -184,7 +192,8 @@ pub fn read() -> MemInfo {
     let swap_used = read_swap_used_gb();
 
     MemInfo {
-        pressure_level,
+        pressure_free,
+        pressure_state,
         physical_gb: physical,
         used_gb,
         cached_gb,
@@ -199,11 +208,16 @@ impl MemInfo {
     pub fn render_lines(&self, lang: crate::i18n::Lang) -> Vec<String> {
         use crate::i18n::{tr, Msg};
         // 三栏布局：左栏只放内存压力（单独一列），中栏物理/已用/缓存/交换，右栏 App/联动/压缩
+        let free_label = match lang {
+            crate::i18n::Lang::Zh => "空闲",
+            crate::i18n::Lang::En => "Free",
+        };
         let label = format!(
-            "{}: {} ({}%)",
+            "{}: {} ({} {}%)",
             tr(lang, Msg::MemoryPressure),
-            level_name(self.pressure_level, lang),
-            self.pressure_level
+            level_name(self.pressure_state, self.pressure_free, lang),
+            free_label,
+            self.pressure_free
         );
         vec![
             format!(
@@ -233,14 +247,22 @@ impl MemInfo {
     }
 }
 
-fn level_name(level: u64, lang: crate::i18n::Lang) -> &'static str {
+// state 为内核压力档位；未知时按空闲百分比兜底分档
+fn level_name(state: u64, free_percent: u64, lang: crate::i18n::Lang) -> &'static str {
     use crate::i18n::{tr, Msg};
-    if level >= PRESSURE_WARN {
-        tr(lang, Msg::Normal)
-    } else if level >= PRESSURE_CRITICAL {
-        tr(lang, Msg::Warning)
-    } else {
-        tr(lang, Msg::Critical)
+    match state {
+        PRESSURE_STATE_NORMAL => tr(lang, Msg::Normal),
+        PRESSURE_STATE_WARNING => tr(lang, Msg::Warning),
+        PRESSURE_STATE_CRITICAL => tr(lang, Msg::Critical),
+        _ => {
+            if free_percent >= PRESSURE_WARN {
+                tr(lang, Msg::Normal)
+            } else if free_percent >= PRESSURE_CRITICAL {
+                tr(lang, Msg::Warning)
+            } else {
+                tr(lang, Msg::Critical)
+            }
+        }
     }
 }
 
@@ -250,13 +272,18 @@ mod tests {
     use crate::i18n::Lang;
 
     #[test]
-    fn level_name_thresholds() {
-        assert_eq!(level_name(PRESSURE_WARN + 10, Lang::Zh), "正常");
-        assert_eq!(level_name(PRESSURE_WARN, Lang::Zh), "正常");
-        assert_eq!(level_name(PRESSURE_WARN - 1, Lang::Zh), "警告");
-        assert_eq!(level_name(PRESSURE_CRITICAL, Lang::Zh), "警告");
-        assert_eq!(level_name(PRESSURE_CRITICAL - 1, Lang::Zh), "紧张");
-        assert_eq!(level_name(PRESSURE_CRITICAL - 1, Lang::En), "Critical");
+    fn level_name_follows_kernel_state_with_free_fallback() {
+        // 内核档位为准：即使空闲百分比很高，内核报警告/紧张也照实显示
+        assert_eq!(level_name(PRESSURE_STATE_NORMAL, 70, Lang::Zh), "正常");
+        assert_eq!(level_name(PRESSURE_STATE_WARNING, 70, Lang::Zh), "警告");
+        assert_eq!(level_name(PRESSURE_STATE_CRITICAL, 70, Lang::Zh), "紧张");
+        assert_eq!(level_name(PRESSURE_STATE_CRITICAL, 70, Lang::En), "Critical");
+        // 档位缺失（0）时按空闲百分比兜底
+        assert_eq!(level_name(0, PRESSURE_WARN + 10, Lang::Zh), "正常");
+        assert_eq!(level_name(0, PRESSURE_WARN, Lang::Zh), "正常");
+        assert_eq!(level_name(0, PRESSURE_WARN - 1, Lang::Zh), "警告");
+        assert_eq!(level_name(0, PRESSURE_CRITICAL, Lang::Zh), "警告");
+        assert_eq!(level_name(0, PRESSURE_CRITICAL - 1, Lang::Zh), "紧张");
     }
 
     #[test]
@@ -268,7 +295,8 @@ mod tests {
     #[test]
     fn render_lines_is_fixed_four_rows() {
         let info = MemInfo {
-            pressure_level: 68,
+            pressure_free: 68,
+            pressure_state: PRESSURE_STATE_NORMAL,
             physical_gb: 16.0,
             used_gb: 12.39,
             cached_gb: 4.84,
@@ -279,7 +307,7 @@ mod tests {
         };
         let lines = info.render_lines(Lang::Zh);
         assert_eq!(lines.len(), 4);
-        assert!(lines[0].starts_with("内存压力: 正常 (68%)"));
+        assert!(lines[0].starts_with("内存压力: 正常 (空闲 68%)"));
         assert!(lines[0].contains("物理内存: 16.00 GB"));
         assert!(lines[1].contains("已使用内存: 12.39 GB"));
         assert!(lines[2].contains("已压缩: 1.43 GB"));
@@ -287,7 +315,7 @@ mod tests {
 
         let en = info.render_lines(Lang::En);
         assert_eq!(en.len(), 4);
-        assert!(en[0].starts_with("Mem Pressure: Normal (68%)"));
+        assert!(en[0].starts_with("Mem Pressure: Normal (Free 68%)"));
         assert!(en[0].contains("Physical Memory: 16.00 GB"));
         assert!(en[1].contains("Memory Used: 12.39 GB"));
         assert!(en[2].contains("Compressed: 1.43 GB"));
