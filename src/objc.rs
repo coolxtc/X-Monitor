@@ -146,13 +146,14 @@ extern "C" {
     static NSFontAttributeName: Id;
     static NSParagraphStyleAttributeName: Id;
     static NSBaselineOffsetAttributeName: Id;
+    static NSKernAttributeName: Id;
     fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
 }
 
 // 状态栏圆点（●）几何（pt）：8x8 圆，紧贴文字左侧，随文本重新居中
 const DOT_SIZE: f64 = 8.0;
 const DOT_GAP: f64 = 5.0;
-const DOT_Y: f64 = 5.0; // 菜单栏项高 24pt：button.layer 的 y 轴向下，顶边 5pt 时圆心距顶 10pt 对齐文字视觉中线
+const DOT_Y: f64 = 6.25; // 菜单栏项高 24pt：button.layer 的 y 轴向下，顶边 6.25pt 时圆点像素重心与 13pt 文字重心齐平
 
 // CALayer 对象（+1，进程生命周期内不释放）与当前呼吸周期
 static DOT_LAYER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -288,36 +289,55 @@ pub fn set_status_text(button: Id, text: &str) {
     if !font.is_null() {
         call2(dict, sel("setObject:forKey:"), font, font_key);
     }
-    let s = call2(
-        call0(class("NSMutableAttributedString"), sel("alloc")),
-        sel("initWithString:attributes:"),
-        str_to_ns(text),
-        dict,
-    ); // +1
-    release(dict);
 
     #[repr(C)]
     struct CgSize {
         w: f64,
         h: f64,
     }
-    let size: CgSize = msg_send!(unsafe extern "C" fn(Id, Sel) -> CgSize, s, sel("size"));
+    // 先量一个普通空格在 Button 字体下的宽度，用于给前导空格补齐到「圆点+间距」总宽
+    let space = call2(
+        call0(class("NSAttributedString"), sel("alloc")),
+        sel("initWithString:attributes:"),
+        str_to_ns(" "),
+        dict,
+    ); // +1
+    let space_w: f64 = msg_send!(unsafe extern "C" fn(Id, Sel) -> CgSize, space, sel("size")).w;
+    release(space);
+    let pad_advance = DOT_SIZE + DOT_GAP;
+    let kern = (pad_advance - space_w).max(0.0);
 
-    // 文本按 button 宽度居中对齐（attributedTitle 默认左对齐，会偏左且右侧大片留白）
+    // 前置一个不可见的占位宽度（空格 + 字距 = 圆点+间距）：整行按 button 宽度居中后，
+    // 文本自然右移到「圆点 + 间距」右侧，使圆点与文本整组在固定宽项内左右对称，
+    // 不再出现文本居中但右侧多出一截空白、空间利用率低的问题。
+    let padded = format!(" {text}");
+    let s = call2(
+        call0(class("NSMutableAttributedString"), sel("alloc")),
+        sel("initWithString:attributes:"),
+        str_to_ns(&padded),
+        dict,
+    ); // +1
+    release(dict);
+
     let para = call0(class("NSMutableParagraphStyle"), sel("new")); // +1
     call1ll(para, sel("setAlignment:"), 1); // NSTextAlignmentCenter
     let para_key: Id = unsafe { NSParagraphStyleAttributeName };
+    let kern_key: Id = unsafe { NSKernAttributeName };
     let range = NSRange {
         location: 0,
-        length: text.encode_utf16().count() as u64,
+        length: padded.encode_utf16().count() as u64,
     };
     add_attr(s, para_key, para, range);
     release(para);
+    let kern_val = call1f(class("NSNumber"), sel("numberWithDouble:"), kern);
+    add_attr(s, kern_key, kern_val, NSRange { location: 0, length: 1 });
+
+    // 量出的排版宽 = 占位宽(13) + 文本宽；圆点紧贴整组左侧，间距由占位宽自动保证
+    let size: CgSize = msg_send!(unsafe extern "C" fn(Id, Sel) -> CgSize, s, sel("size"));
     call1(button, sel("setAttributedTitle:"), s);
     release(s);
 
-    // 文本居中后其排版框左边在 (STATUS_WIDTH - size.w) / 2，圆点紧贴其左侧 DOT_GAP 处
-    let x = ((crate::layout::STATUS_WIDTH - size.w) / 2.0 - DOT_GAP - DOT_SIZE).max(2.0);
+    let x = ((crate::layout::STATUS_WIDTH - size.w) / 2.0).max(2.0);
 
     if let Some(dot) = DOT_LAYER.get() {
         // 关掉隐式动画：文字是瞬时切换，圆点不能慢半拍滑过去
@@ -564,7 +584,7 @@ mod tests {
         let att = call0(btn, sel("attributedTitle"));
         assert_eq!(
             ns_to_string(call0(att, sel("string"))).as_deref(),
-            Some("Safari 12%")
+            Some(" Safari 12%")
         );
         release(btn);
     }
