@@ -76,29 +76,25 @@ pub fn usage_from_ticks(prev: [u32; 4], cur: [u32; 4]) -> f64 {
     (value.clamp(0.0, 99.9) * 10.0).round() / 10.0
 }
 
-// 呼吸周期（秒，亮→灭→亮算一轮）。整机 CPU 使用率在多核机器上日常只有 10%~40%，
-// 若 5%~100% 线性映射，日常区间周期几乎不变、快慢难以分辨。改为在常用区间拉满：
-//   ≤3%  → 3.0s（很慢的呼吸）
-//   3%~35% → 线性加快到 1.0s（日常负载都能明显分辨）
-//   35%~100% → 继续加快到 0.8s（重载急促）
+// 呼吸周期（秒，亮→灭→亮算一轮）。遵循 RunCat 的思路：速度（频率）线性于整机 CPU
+// 使用率，而不是周期线性（周期线性会让日常区间变化被摊平，重载区段再叠加分段拐点）。
+// RunCat 是帧率动画：帧间隔 = 0.2 / clamp(usage/5, 1, 20)。这里换成呼吸：
+//   period = 1 / (f_slow + (f_fast - f_slow) * usage/100)
+//   0%   → 3.0s（很慢的呼吸）
+//   10%  → 2.35s
+//   40%  → 1.43s
+//   100% → 0.8s
+// 全程单公式、导数连续，没有 35% 这类分段拐点。
 pub const BREATH_PERIOD_SLOW: f64 = 3.0;
-pub const BREATH_PERIOD_FAST: f64 = 1.0;
 pub const BREATH_PERIOD_FULL: f64 = 0.8;
-const BREATH_LIGHT_USAGE: f64 = 3.0;
-const BREATH_MID_USAGE: f64 = 35.0;
 // ● 最暗时的透明度（呼吸谷底）：不完全消失，保留一点存在感
 pub const BREATH_MIN_ALPHA: f64 = 0.15;
 
 pub fn breath_period(usage: f64) -> f64 {
-    if usage <= BREATH_LIGHT_USAGE {
-        return BREATH_PERIOD_SLOW;
-    }
-    if usage <= BREATH_MID_USAGE {
-        let t = (usage - BREATH_LIGHT_USAGE) / (BREATH_MID_USAGE - BREATH_LIGHT_USAGE);
-        return BREATH_PERIOD_SLOW - (BREATH_PERIOD_SLOW - BREATH_PERIOD_FAST) * t;
-    }
-    let t = ((usage - BREATH_MID_USAGE) / (100.0 - BREATH_MID_USAGE)).clamp(0.0, 1.0);
-    BREATH_PERIOD_FAST - (BREATH_PERIOD_FAST - BREATH_PERIOD_FULL) * t
+    let u = (usage / 100.0).clamp(0.0, 1.0);
+    let f_slow = 1.0 / BREATH_PERIOD_SLOW;
+    let f_fast = 1.0 / BREATH_PERIOD_FULL;
+    1.0 / (f_slow + (f_fast - f_slow) * u)
 }
 
 #[cfg(test)]
@@ -130,13 +126,12 @@ mod tests {
     fn breath_period_shortens_with_load() {
         let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "got {}, want {}", got, want);
         near(breath_period(0.0), 3.0);
-        near(breath_period(3.0), 3.0);
-        // 日常区间拉满：20% → 约 2.02s，30% → 约 1.28s，35% → 1.0s
-        near(breath_period(3.0 + 32.0 * 0.5), 2.0);
-        assert!((breath_period(20.0) - 1.94).abs() < 0.05);
-        assert!((breath_period(30.0) - 1.31).abs() < 0.05);
-        near(breath_period(35.0), 1.0);
-        // 重载继续加快到 0.8s
+        near(breath_period(3.0), 3.0 / (1.0 + 2.75 * 0.03));
+        // 频率线性：50% 恰好是 3.0/0.8 两端频率的中点
+        near(breath_period(50.0), 2.0 / (1.0 / 3.0 + 1.0 / 0.8));
+        near(breath_period(10.0), 1.0 / (1.0 / 3.0 + (1.0 / 0.8 - 1.0 / 3.0) * 0.1));
+        assert!((breath_period(20.0) - 1.9355).abs() < 0.01);
+        assert!((breath_period(40.0) - 1.4286).abs() < 0.01);
         near(breath_period(100.0), 0.8);
         // 超出范围夹紧
         near(breath_period(-10.0), 3.0);
@@ -148,6 +143,17 @@ mod tests {
             assert!(cur <= last);
             last = cur;
         }
+        // 速度（频率）线性于负载：等间隔 usage 的频率增量恒定，无分段拐点
+        let freq = |u: f64| 1.0 / breath_period(u);
+        let step = freq(5.0) - freq(0.0);
+        for u in (5..100).step_by(5) {
+            let cur = freq((u + 5) as f64) - freq(u as f64);
+            assert!((cur - step).abs() < 1e-9, "frequency step at {}: {} vs {}", u, cur, step);
+        }
+        // 二阶差分（斜率变化量）在 30% 附近平滑，分段方案会在这里突变十倍
+        let slope_a = breath_period(31.0) - breath_period(30.0);
+        let slope_b = breath_period(32.0) - breath_period(31.0);
+        assert!(slope_a < 0.0 && (slope_b / slope_a - 1.0).abs() < 0.15);
     }
 
     #[test]
