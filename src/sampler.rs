@@ -701,19 +701,26 @@ impl Snapshot {
             human_mem(smem),
             scnt
         )));
-        // 整机性能行：CPU 为 host_statistics 整机口径（0~100%，与呼吸圆点同源），
-        // 其余列是上方表格所有行的合计（用户应用 + 系统/后台）
+        // 整机性能行：CPU 为 host_statistics 整机口径（0~100%，与呼吸圆点同源）；
+        // 内存取整机「已使用内存」（物理口径，≤ 物理内存），不能对上方各行
+        // phys_footprint 求和——各进程占用含共享/压缩/换出页，相加会超过物理内存；
+        // 进程数/网络/磁盘仍是上方所有行的合计
         let sys_net = self.system.as_ref().map(|s| s.net_value()).unwrap_or(0.0);
         let sys_disk = self.system.as_ref().map(|s| s.disk_value()).unwrap_or(0.0);
         let net_sum: f64 = self.apps.iter().map(|a| a.net_value()).sum::<f64>() + sys_net;
         let disk_sum: f64 = self.apps.iter().map(|a| a.disk_value()).sum::<f64>() + sys_disk;
         let net_cell = if net_sum > 0.0 { human_rate(net_sum) } else { "-".to_string() };
         let disk_cell = if disk_sum > 0.0 { human_rate(disk_sum) } else { "-".to_string() };
+        let overall_mem = if self.mem.used_gb > 0.0 {
+            format!("{:.2}G", self.mem.used_gb)
+        } else {
+            human_mem(umem + smem)
+        };
         rows.push(Row::Text(format!(
             "\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
             tr(lang, Msg::TotalPerformance),
             self.sys_cpu,
-            human_mem(umem + smem),
+            overall_mem,
             ucount + scnt,
             net_cell,
             disk_cell
@@ -1134,6 +1141,7 @@ mod tests {
             })
             .expect("缺少整机性能行");
         assert!(row.contains("43.7%"));
+        assert!(row.contains("12.00G")); // 整机已使用内存（mem.used_gb），不是各行 footprint 之和
         assert!(row.contains("2p"));
         assert_eq!(row.matches('\t').count(), 6); // 与表格其余行同样 7 列
         snap.settings.lang = Lang::En;
