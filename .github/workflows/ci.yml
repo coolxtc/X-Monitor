@@ -14,7 +14,16 @@ jobs:
         with:
           components: clippy
       - name: Unit tests
-        run: cargo test
+        run: |
+          set +e
+          cargo test --no-fail-fast 2>&1 | tee test-output.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            grep -E "panicked at|FAILED|failures:|error\[|error:|left:|right:" test-output.log | head -40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit "$status"
+          fi
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Selftest and dump
