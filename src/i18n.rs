@@ -22,14 +22,6 @@ impl Lang {
             _ => None,
         }
     }
-
-    // 系统首选语言（如 "zh-Hans-CN" / "en-US"）→ 界面语言：zh 开头用中文，其余英文
-    pub fn from_preferred(preferred: Option<&str>) -> Self {
-        match preferred {
-            Some(tag) if tag.to_ascii_lowercase().starts_with("zh") => Lang::Zh,
-            _ => Lang::En,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,15 +181,6 @@ mod tests {
         assert_eq!(Lang::from_name("fr"), None);
         assert_eq!(Lang::from_name(Lang::Zh.as_name()), Some(Lang::Zh));
         assert_eq!(Lang::from_name(Lang::En.as_name()), Some(Lang::En));
-    }
-
-    #[test]
-    fn lang_from_system_preferred_language() {
-        assert_eq!(Lang::from_preferred(Some("zh-Hans-CN")), Lang::Zh);
-        assert_eq!(Lang::from_preferred(Some("zh-Hant")), Lang::Zh);
-        assert_eq!(Lang::from_preferred(Some("en-US")), Lang::En);
-        assert_eq!(Lang::from_preferred(Some("ja-JP")), Lang::En);
-        assert_eq!(Lang::from_preferred(None), Lang::En);
     }
 
     #[test]

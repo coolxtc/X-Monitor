@@ -495,17 +495,23 @@ impl Aggregator {
         None
     }
 
+    // 归属应用：从自身向上找父进程链，最终归属链上最外层的用户应用（如 WorkBuddy 拉起的
+    // 独立 Computer Use.app 归到 WorkBuddy）；自身不是应用时向上找最近的应用
     fn resolve_app(&self, pid: i32) -> String {
         let mut current = pid;
         let mut seen = HashSet::new();
+        let mut app: Option<String> = None;
         while seen.insert(current) {
             match self.meta.get(&current) {
-                Some(m) if m.app != SYSTEM_APP => return m.app.clone(),
-                Some(m) => current = m.ppid,
-                None => break,
+                Some(m) if m.app != SYSTEM_APP => {
+                    app = Some(m.app.clone());
+                    current = m.ppid;
+                }
+                Some(m) if app.is_none() => current = m.ppid,
+                _ => break,
             }
         }
-        SYSTEM_APP.to_string()
+        app.unwrap_or_else(|| SYSTEM_APP.to_string())
     }
 
     pub fn sample(&mut self) -> Snapshot {
@@ -842,6 +848,30 @@ mod tests {
         assert_eq!(Aggregator::app_from_path("/usr/sbin/syslogd"), None);
         // 末尾段是 .app 本身（无下级路径）不算应用
         assert_eq!(Aggregator::app_from_path("/Applications/Foo.app"), None);
+    }
+
+    #[test]
+    fn resolve_app_merges_child_app_into_parent() {
+        let mut agg = Aggregator::new();
+        let meta = |ppid, app: &str| ProcMeta {
+            ppid,
+            app: app.to_string(),
+            comm: String::new(),
+        };
+        agg.meta.insert(200, meta(1, "WorkBuddy"));
+        agg.meta.insert(300, meta(200, "WorkBuddy Computer Use"));
+        agg.meta.insert(301, meta(300, "WorkBuddy Computer Use"));
+        agg.meta.insert(400, meta(1, "Safari"));
+        agg.meta.insert(500, meta(200, SYSTEM_APP));
+        // 子 app 及其子孙都归到父应用
+        assert_eq!(agg.resolve_app(300), "WorkBuddy");
+        assert_eq!(agg.resolve_app(301), "WorkBuddy");
+        // 独立应用不受影响
+        assert_eq!(agg.resolve_app(400), "Safari");
+        // 非应用进程向上归到父应用
+        assert_eq!(agg.resolve_app(500), "WorkBuddy");
+        // 找不到任何应用时归入「系统/后台」
+        assert_eq!(agg.resolve_app(999), SYSTEM_APP);
     }
 
     #[test]

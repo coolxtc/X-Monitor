@@ -277,17 +277,6 @@ pub fn defaults_string(key: &str) -> Option<String> {
 }
 
 // 系统首选语言（BCP 47，如 "zh-Hans-CN"）；AppKit 未加载时返回 None
-pub fn preferred_language() -> Option<String> {
-    let _pool = AutoreleasePool::new();
-    let cls = class("NSLocale");
-    if cls.is_null() {
-        return None;
-    }
-    let langs = call0(cls, sel("preferredLanguages"));
-    let first = call0(langs, sel("firstObject"));
-    ns_to_string(first)
-}
-
 pub fn defaults_set_string(key: &str, value: &str) {
     let _pool = AutoreleasePool::new();
     let defaults = call0(class("NSUserDefaults"), sel("standardUserDefaults"));

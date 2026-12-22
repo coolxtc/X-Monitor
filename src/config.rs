@@ -22,23 +22,19 @@ fn parse_bool(raw: Option<&str>, default: bool) -> bool {
     }
 }
 
-// 纯解析：缺省值 = 显示全部看板 + 跟随系统首选语言
-fn parse_settings(
-    get: &dyn Fn(&str) -> Option<String>,
-    system_lang: Lang,
-) -> Settings {
+// 纯解析：缺省显示全部看板、界面英文（可在设置中切换为简体中文）
+fn parse_settings(get: &dyn Fn(&str) -> Option<String>) -> Settings {
     Settings {
         show_battery: parse_bool(get("XMonShowBattery").as_deref(), true),
         show_storage: parse_bool(get("XMonShowStorage").as_deref(), true),
         lang: get("XMonLang")
             .and_then(|s| Lang::from_name(&s))
-            .unwrap_or(system_lang),
+            .unwrap_or(Lang::En),
     }
 }
 
 fn load() -> Settings {
-    let system_lang = Lang::from_preferred(objc::preferred_language().as_deref());
-    parse_settings(&|key| objc::defaults_string(key), system_lang)
+    parse_settings(&|key| objc::defaults_string(key))
 }
 
 pub fn settings() -> Settings {
@@ -77,46 +73,38 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    fn parse(map: &[(&str, &str)], system: Lang) -> Settings {
+    fn parse(map: &[(&str, &str)]) -> Settings {
         let m: HashMap<&str, &str> = map.iter().copied().collect();
-        parse_settings(&|k| m.get(k).map(|v| v.to_string()), system)
+        parse_settings(&|k| m.get(k).map(|v| v.to_string()))
     }
 
     #[test]
-    fn defaults_show_all_panels_and_follow_system_language() {
-        let s = parse(&[], Lang::Zh);
+    fn defaults_show_all_panels_and_english() {
+        let s = parse(&[]);
         assert!(s.show_battery);
         assert!(s.show_storage);
-        assert_eq!(s.lang, Lang::Zh);
-        let s_en = parse(&[], Lang::En);
-        assert_eq!(s_en.lang, Lang::En);
-    }
-
-    #[test]
-    fn persisted_values_override_defaults() {
-        let s = parse(
-            &[
-                ("XMonShowBattery", "0"),
-                ("XMonShowStorage", "0"),
-                ("XMonLang", "en"),
-            ],
-            Lang::Zh,
-        );
-        assert!(!s.show_battery);
-        assert!(!s.show_storage);
         assert_eq!(s.lang, Lang::En);
     }
 
     #[test]
+    fn persisted_values_override_defaults() {
+        let s = parse(&[
+            ("XMonShowBattery", "0"),
+            ("XMonShowStorage", "0"),
+            ("XMonLang", "zh"),
+        ]);
+        assert!(!s.show_battery);
+        assert!(!s.show_storage);
+        assert_eq!(s.lang, Lang::Zh);
+    }
+
+    #[test]
     fn invalid_values_fall_back_to_defaults() {
-        let s = parse(
-            &[
-                ("XMonShowBattery", "yes"),
-                ("XMonShowStorage", "1"),
-                ("XMonLang", "fr"),
-            ],
-            Lang::En,
-        );
+        let s = parse(&[
+            ("XMonShowBattery", "yes"),
+            ("XMonShowStorage", "1"),
+            ("XMonLang", "fr"),
+        ]);
         assert!(s.show_battery);
         assert!(s.show_storage);
         assert_eq!(s.lang, Lang::En);

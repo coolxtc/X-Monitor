@@ -1,157 +1,142 @@
 # X-Monitor
 
-按应用聚合的 macOS 菜单栏性能监控。纯 Rust 标准库 + 系统 C API / Objective-C runtime FFI，**零第三方 crate**，release 二进制约 400 KB。
+English | [简体中文](README.zh-CN.md)
 
-![菜单栏状态项](docs/screenshot-menubar.png)
+A macOS menu-bar performance monitor that aggregates CPU, memory, processes, disk and network **per application**. Pure Rust standard library + system C APIs / Objective-C runtime FFI, **zero third-party crates**; the release binary is ~400 KB.
 
-![展开的监控菜单](docs/screenshot-menu.png)
+![Status bar item](docs/screenshot-menubar.png)
 
-## 功能
+![Expanded monitor menu](docs/screenshot-menu-en.png)
 
-- **状态栏标题**：固定宽度（轮播不同应用名时宽度不变，菜单栏不跳动），轮播 CPU ≥ 10% 的前 3 个应用（应用名 + CPU%）；全部低于 10% 时固定显示最高的一个。持续高负载（CPU > 80% 连续 6 次采样）或内存压力紧张时标题前出现 `●` 告警，30 分钟内不重复触发。
-- **应用排行**：按应用（含 Helper 进程）聚合 CPU、内存、进程数、网络、磁盘；默认按 CPU 降序，点击表头任意列切换排序列，再点同一列切换升/降序（箭头标示方向），排序偏好持久化到 `NSUserDefaults`。采样空闲时自动降频 5s → 10s。
-- **应用子菜单**：每个应用项的二级菜单列出 CPU 最高的 3 个子进程，以及「退出 <应用>」（向主进程发送 `SIGTERM`）。
-- **系统看板**：内存（压力、物理/已用/缓存/交换、App/联动/压缩）、电池（电量、电源、最大容量、循环次数、温度）、存储（使用率、已用/总量、进度条），口径对齐「活动监视器」。
-- **设置子菜单**：切换显示/隐藏电池、存储看板；一键开关开机自启（`SMAppService`）；切换界面语言（简体中文 / English，默认跟随系统首选语言）。配置持久化到 `NSUserDefaults`。
-- **快捷操作**：打开活动监视器、退出 X-Monitor。
+## Features
 
-## 环境与构建
+- **Status bar title**: fixed width, so rotating between different app names never makes the menu bar jump. Rotates through the top 3 apps with CPU ≥ 10% (app name + CPU%); when all are below 10%, shows the single highest one. Sustained high load (CPU > 80% for 6 consecutive samples) or critical memory pressure prefixes the title with a `●` alert for 30 minutes before it can trigger again. `●` is a global alert marker, not a per-app indicator.
+- **App ranking**: aggregates CPU, memory, process count, network and disk per application (Helper processes included). Defaults to CPU descending; click any column header to sort by it, click the same column again to toggle ascending/descending (arrow marks direction). Sort preference is persisted in `NSUserDefaults`. Sampling interval backs off from 5s to 10s when idle.
+- **App submenu**: each app row opens a submenu with its top 3 CPU-burning processes (process name + CPU%) and a "Quit <App>" action (`SIGTERM` to the main process).
+- **System dashboards**: Memory (pressure, physical/used/cached/swap, App/Wired/Compressed), Battery (charge, power source, max capacity, cycle count, temperature), Storage (usage, used/total, progress bar), aligned with Activity Monitor definitions.
+- **Settings submenu**: toggle Battery and Storage dashboards, toggle Launch at Login (`SMAppService`), switch UI language (English / 简体中文; **defaults to English**). Persisted in `NSUserDefaults`.
+- **Quick actions**: Open Activity Monitor, Quit X-Monitor.
 
-要求 macOS（LP64），Xcode Command Line Tools，Rust stable（edition 2021）。开机自启依赖 macOS 13+ 的 `SMAppService`，其余功能无版本限制。
+## Requirements & Build
+
+Requires macOS (LP64), Xcode Command Line Tools, Rust stable (edition 2021). Launch at Login uses `SMAppService` (macOS 13+); everything else has no version requirement.
 
 ```bash
-# 直接运行（调试）
+# Run directly (dev)
 cargo run --release
 
-# 打包 .app bundle（输出 ./X-Monitor.app，自动做 ad-hoc 签名）
+# Build the .app bundle (outputs ./X-Monitor.app, ad-hoc signed)
 ./build.sh
 open X-Monitor.app
 
-# 安装到应用程序目录
+# Install to Applications
 cp -R X-Monitor.app /Applications/
 ```
 
-> `build.sh` 会对产物做 ad-hoc 签名：`SMAppService` 要求 bundle 有有效签名才能注册登录项。对外分发时请改用 Developer ID 签名并公证。
+> `build.sh` ad-hoc signs the bundle because `SMAppService` requires a valid signature to register a login item. For public distribution, replace it with a Developer ID signature and notarization.
 
-## 使用
+## Usage
 
-- 点击菜单栏项展开菜单：刷新频率与关闭时一致（5s / 10s 自适应）；展开时随采样原地更新菜单项，关闭时只更新状态栏标题。
-- 点击表头「CPU / 内存 / 进程 / 网络 / 磁盘」切换排序，点击「应用」列无动作。
-- 点击应用行的 `›` 展开子菜单，可查看其 Top 3 子进程或退出该应用（仅对当前用户有权限发信号的进程有效）。
-- 「设置」子菜单：勾选/取消「显示电池」「显示存储」后菜单行会立即增减；「开机自启」走系统登录项（macOS 13+，需已签名的 `.app`）；语言可随时切换，无需重启。
-- 桌面 Mac（无电池）上「电池状态」固定显示占位行，不影响菜单行数（关闭电池看板后整段隐藏）。
-- 配置也可在终端读写，重启应用生效：
+- Click the menu bar item to open the menu. Refresh cadence stays the same as when closed (5s / 10s adaptive). While open, menu items update in place on each sample; while closed, only the status bar title is updated.
+- Click the CPU / Mem / Proc / Net / Disk column headers to sort; clicking the App column does nothing.
+- Click `›` on an app row to open its submenu: top 3 processes and "Quit <App>" (only works for processes owned by the current user).
+- Settings submenu: toggling "Show Battery" / "Show Storage" adds or removes rows immediately; "Launch at Login" uses the system login items API (macOS 13+, signed `.app` required); language switches instantly, no restart.
+- On desktop Macs without a battery, the Battery dashboard shows placeholder rows (menu row count stays stable; disable it in Settings to hide the whole section).
+- Preferences can also be edited from the terminal (restart the app to apply):
 
 ```bash
-defaults write com.echo.x-monitor XMonShowBattery -string 0   # 隐藏电池看板
-defaults write com.echo.x-monitor XMonShowStorage -string 0   # 隐藏存储看板
-defaults write com.echo.x-monitor XMonLang -string en         # 界面语言：zh / en
-defaults write com.echo.x-monitor XMonSortKey -string mem     # 排序列：cpu/mem/count/net/disk
-defaults write com.echo.x-monitor XMonSortDir -string asc     # 排序方向：asc / desc
+defaults write com.echo.x-monitor XMonLang -string zh              # UI language: en / zh (default en)
+defaults write com.echo.x-monitor XMonShowBattery -string 0        # hide Battery dashboard
+defaults write com.echo.x-monitor XMonShowStorage -string 0        # hide Storage dashboard
+defaults write com.echo.x-monitor XMonSortKey -string mem          # sort column: cpu/mem/count/net/disk
+defaults write com.echo.x-monitor XMonSortDir -string asc          # sort direction: asc / desc
 ```
 
 <details>
-<summary>English UI preview</summary>
+<summary>中文界面预览</summary>
 
-![English menu](docs/screenshot-menu-en.png)
+![Chinese menu](docs/screenshot-menu.png)
 
 </details>
 
-### 指标口径
+### Metric Definitions
 
-| 指标 | 来源 | 说明 |
+| Metric | Source | Notes |
 |---|---|---|
-| CPU | `proc_pidinfo(PROC_PIDTASKINFO)` 的 `pti_total_user + pti_total_system` | 与上次采样做差，按进程组求和；单核满载约 100% |
-| 内存 | 同上 `pti_resident_size` | 按应用求和（RSS） |
-| 网络 | `nettop -P -L 1`（后台 15s 刷新） | 速率按两次快照真实间隔取平均；无速率时回落显示累计字节 |
-| 磁盘 | `proc_pid_rusage(RUSAGE_INFO_V3)` 的 `ri_diskio_bytesread/written` | 同上，有速率（> 100 B/s）显示速率，否则显示累计 |
-| 内存看板 | `host_statistics64` + `sysctlbyname` | App = 匿名 - 可清除；已用 = 匿名 + 联动 + 压缩；交换取 `vm.swapusage` |
-| 电池 | `ioreg -r -c AppleSmartBattery`（后台 30s 刷新） | 最大容量 = MaxCapacity / DesignCapacity；温度单位 1/100 °C |
-| 存储 | 旧版 `statfs("/System/Volumes/Data")` | 十进制 GB（与活动监视器一致），16 格进度条 |
+| CPU | `proc_pidinfo(PROC_PIDTASKINFO)` → `pti_total_user + pti_total_system` | Delta from previous sample, summed per process group; one fully loaded core ≈ 100% |
+| Memory | same call → `pti_resident_size` | Summed per app (RSS) |
+| Network | `nettop -P -L 1` (background refresh every 15s) | Rate averaged over the actual interval between snapshots; falls back to cumulative bytes when no rate |
+| Disk | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_diskio_bytesread/written` | Same hybrid rule: rate if > 100 B/s, otherwise cumulative |
+| Memory dashboard | `host_statistics64` + `sysctlbyname` | App = anonymous − purgeable; Used = anonymous + wired + compressed; swap from `vm.swapusage` |
+| Battery | `ioreg -r -c AppleSmartBattery` (background refresh every 30s) | Max capacity = MaxCapacity / DesignCapacity; temperature unit is 1/100 °C |
+| Storage | legacy `statfs("/System/Volumes/Data")` | Decimal GB (matching Activity Monitor), 16-cell progress bar |
 
-> 磁盘和网络采用「有速率显示速率，否则显示累计」的混合口径：同一应用在活跃与空闲之间切换时，数值形态会变化，这是设计取舍，排序也使用同一口径。
+> Disk and network use a hybrid display rule ("rate when active, cumulative when idle"): the value format changes as an app switches between active and idle. This is a deliberate trade-off shared by sorting.
 
-## 开发与自检
+## Development & Self-test
 
 ```bash
-cargo test                     # 40 个单元测试（解析、排序与偏好、配置解析、i18n、告警状态机、渲染、FFI 结构体布局）
-cargo clippy --all-targets     # 静态检查（应 0 警告）
+cargo test                     # 40 unit tests (parsing, sorting/prefs, config, i18n, alert state machine, rendering, FFI struct layouts)
+cargo clippy --all-targets     # should report 0 warnings
 
-# 打印一份菜单文本行，用于核对对齐与指标
+# Print one menu snapshot as text lines for alignment/metric checks
 cargo run -- --dump
 
-# 无界面自检：注册 ObjC target 类、构建并更新一次完整菜单
+# Headless self-test: registers the ObjC target class, builds and updates a full menu
 cargo run -- --selftest
 ```
 
-## 架构
+## Architecture
 
 ```
-CFRunLoopTimer（主线程，5s / 10s 自适应）
+CFRunLoopTimer (main thread, 5s / 10s adaptive)
   └─ Aggregator::sample()
-       ├─ libproc：proc_listallpids + proc_pidinfo(taskinfo) + proc_pid_rusage
-       ├─ netinfo::read()    ← 后台线程 15s 刷新（nettop CSV 解析 + 速率计算）
-       ├─ battery::read()    ← 后台线程 30s 刷新（ioreg 文本解析）
+       ├─ libproc: proc_listallpids + proc_pidinfo(taskinfo) + proc_pid_rusage
+       ├─ netinfo::read()    ← background thread, 15s refresh (nettop CSV parsing + rates)
+       ├─ battery::read()    ← background thread, 30s refresh (ioreg text parsing)
        ├─ meminfo::read()    ← host_statistics64 + sysctlbyname
        └─ storage::read()    ← statfs("/System/Volumes/Data")
-  ├─ Snapshot::render_rows() → Vec<Row>（与 UI 解耦的行模型）
-  └─ MenuBuilder::update()   → 按行下标原地改 NSMenuItem，展开中的菜单实时重绘
+  ├─ Snapshot::render_rows() → Vec<Row> (UI-decoupled row model)
+  └─ MenuBuilder::update()   → updates existing NSMenuItems in place while open
 ```
 
-| 文件 | 职责 |
+| File | Responsibility |
 |---|---|
-| `src/main.rs` | CFRunLoop 定时器、自适应降频、AppState（主线程 thread_local）、`--dump`/`--selftest` |
-| `src/sampler.rs` | 进程采样与按应用聚合、排序、告警状态机、`Row` 模型与文本渲染 |
-| `src/netinfo.rs` | `nettop` 输出解析、后台缓存、按真实间隔计算网络速率 |
-| `src/battery.rs` | `ioreg` 输出解析、后台缓存 |
-| `src/meminfo.rs` | 内存统计与交换空间的纯 FFI 采集 |
-| `src/storage.rs` | 数据卷容量采集（旧版 `statfs` ABI） |
-| `src/menu.rs` | 有状态 `MenuBuilder`、动态注册 ObjC target 类、表头点击排序、应用子菜单缓存、设置子菜单 |
-| `src/config.rs` | 用户配置（看板开关、语言）读写与 `NSUserDefaults` 持久化 |
-| `src/i18n.rs` | 中英文文案表（编译期静态表，零运行时分配） |
-| `src/autostart.rs` | 开机自启（`SMAppService.mainApp`，dlopen 延迟加载，非 bundle 自动禁用） |
-| `src/objc.rs` | Objective-C runtime / AppKit 最小 FFI 封装、等宽字体与 tab stops 富文本标题、`NSUserDefaults`/`NSLocale` 辅助 |
-| `src/layout.rs` | 列定义、表头坐标、两类 tab stops（布局唯一来源） |
-| `build.sh` | 组装并 ad-hoc 签名 `X-Monitor.app`（避免覆盖运行中进程映射的旧 inode） |
+| `src/main.rs` | CFRunLoop timer, adaptive interval, `AppState` (`thread_local` on main thread), `--dump` / `--selftest` |
+| `src/sampler.rs` | Process sampling & per-app aggregation, sorting, alert state machine, `Row` model and text rendering |
+| `src/netinfo.rs` | `nettop` output parsing, background cache, rate calculation over real snapshot intervals |
+| `src/battery.rs` | `ioreg` output parsing, background cache |
+| `src/meminfo.rs` | Memory statistics and swap collection via pure FFI |
+| `src/storage.rs` | Data volume capacity collection (legacy `statfs` ABI) |
+| `src/menu.rs` | Stateful `MenuBuilder`, dynamically registered ObjC target class, header sorting, app submenu cache, settings submenu |
+| `src/config.rs` | User settings (dashboard toggles, language) and `NSUserDefaults` persistence |
+| `src/i18n.rs` | English / Simplified Chinese message tables (compile-time static tables, no runtime allocation) |
+| `src/autostart.rs` | Launch at Login (`SMAppService.mainAppService`, lazy `dlopen`, auto-disabled outside a bundle) |
+| `src/objc.rs` | Minimal Objective-C runtime / AppKit FFI wrapper, monospaced tab-stop rich titles, `NSUserDefaults` helpers |
+| `src/layout.rs` | Column definitions, header coordinates, fixed status bar width, tab stops (single source of layout truth) |
+| `build.sh` | Assembles and ad-hoc signs `X-Monitor.app` (replaces the bundle atomically to avoid overwriting a running binary's inode) |
 
-### 设计要点
+### Design Notes
 
-- **零 Objective-C 源码**：通过 `objc_msgSend` 直接发消息；仅动态注册 `XMonTarget`（菜单 action + `NSMenuDelegate`）与 `XMonHeaderCellView`（表头点击）两个类，并做幂等注册。
-- **内存管理**：每轮刷新、每个富文本标题各自包一层 `AutoreleasePool`，`alloc/new` 得到的 +1 对象用完即 `release`；等宽字体与两组 `NSParagraphStyle` 属性字典全局缓存，只构建一次。
-- **按需刷新**：通过 `NSMenuDelegate` 跟踪菜单展开状态，展开时随采样更新菜单项，关闭时跳过菜单重建（只更新状态栏标题），采样频率不变。
-- **固定状态栏宽度**：`layout::STATUS_WIDTH` 固定 `NSStatusItem` 长度，容纳最长的「● + 10 格应用名 + 100%」，轮播时菜单栏图标不跳动。
-- **行下标映射**：菜单行数恒定（表头 1 + 应用槽位 14 + 看板固定行 + 操作行），`build` 与 `update` 用同一份 `Row` 序列，不依赖字符串匹配。
-- **配置与国际化**：配置（看板开关、语言、排序偏好）统一走 `NSUserDefaults`，语言默认跟随系统首选语言（`zh*` → 简体中文，其余 → English）；切换语言或看板开关时按最新配置重建菜单，行数变化不影响下标映射。
-- **后台采集不阻塞主线程**：`nettop` / `ioreg` 子进程在后台线程定时刷新，主线程只读缓存。
-- **事件都在主线程**：定时器回调、菜单 action、表头点击均运行在 AppKit 主线程，共享状态用 `thread_local` 无需锁。
+- **Zero Objective-C source**: messages are sent directly via `objc_msgSend`; only two classes are registered dynamically (`XMonTarget` for menu actions + `NSMenuDelegate`, and `XMonHeaderCellView` for header clicks), idempotently.
+- **Memory management**: each refresh and each rich-text title runs inside an `AutoreleasePool`, and `alloc`/`new` (+1) objects are released when done; the monospaced font and both `NSParagraphStyle` attribute dictionaries are cached globally and built once.
+- **On-demand refresh**: `NSMenuDelegate` tracks whether the menu is open. While open, items update in place on each sample; while closed, rebuilding the menu is skipped (only the status bar title updates). The sampling cadence never changes.
+- **Fixed status bar width**: `layout::STATUS_WIDTH` pins the `NSStatusItem` length wide enough for "● + 10-cell app name + 100%", so menu bar icons never shift while rotating.
+- **Row index mapping**: the menu has a fixed row shape (1 header + 14 app slots + fixed dashboard rows + actions); `build` and `update` consume the same `Row` sequence, never matching on strings.
+- **Config & i18n**: settings (dashboard toggles, language, sort preference) live in `NSUserDefaults`; UI defaults to English and can switch to Simplified Chinese in Settings or via `XMonLang`.
+- **Child apps follow their parent**: a process is attributed to the outermost user application in its parent chain, so helper processes and sub-apps launched by an app (e.g. WorkBuddy and its Computer Use helper app) aggregate into the parent app.
+- **Background collection never blocks the main thread**: `nettop` / `ioreg` subprocesses refresh on background threads; the main thread only reads cached values.
+- **Single-threaded UI**: timer callbacks, menu actions and header clicks all run on the AppKit main thread; shared state uses `thread_local` with no locks.
+- **CI**: GitHub Actions runs `cargo test`, `clippy -D warnings`, `--selftest`, `--dump` and a release build on `macos-latest`.
 
-## 已知限制
+## Known Limitations
 
-- 仅支持 macOS。
-- `storage.rs` 链接的是 legacy `statfs` ABI（非 INODE64 布局），缓冲区按完整 2168 字节分配；若未来系统移除该 ABI 需改用 `statfs$INODE64` 与对应结构体。
-- 网络依赖 `nettop` 每 15 秒起一个子进程，存在少量常驻采样开销。
-- 「退出应用」对没有权限发信号或主进程识别失败（显示为无子菜单）的应用不可用。
-- 开机自启依赖 macOS 13+ 的 `SMAppService`，且应用必须以已签名的 `.app` 运行（`build.sh` 默认 ad-hoc 签名；`cargo run` 运行时该项自动禁用）。
-- 本地 ad-hoc 签名的构建对外分发时，首次打开可能被 Gatekeeper 拦截，需在「系统设置 → 隐私与安全性」放行，或使用 Developer ID 签名并公证。
-
-## English
-
-A menu-bar system monitor for macOS that aggregates CPU, memory, processes, network and disk usage **per application**. Pure Rust standard library + system C APIs / Objective-C runtime FFI, **zero third-party crates**.
-
-- Status bar has a fixed width (no layout jumping while rotating app names) and rotates through the top CPU apps (≥10%); sustained high CPU or critical memory pressure shows a `●` alert (30-minute cooldown).
-- Click any column header to sort; click the same column again to reverse direction. Sort preference persists in `NSUserDefaults`.
-- Per-app submenu shows the top 3 processes and a "Quit <app>" action.
-- Memory / Battery / Storage dashboards aligned with Activity Monitor.
-- Settings submenu: toggle Battery and Storage panels, Launch at Login (`SMAppService`, macOS 13+, signed `.app` required), and switch UI language (简体中文 / English, defaults to system language).
-- Menu keeps the same refresh cadence as when closed (5s / 10s adaptive); menu items update in place while open, and only the status bar title updates when closed.
-
-```bash
-./build.sh && open X-Monitor.app
-cp -R X-Monitor.app /Applications/
-defaults write com.echo.x-monitor XMonLang -string en   # force English (restart app)
-```
-
-See the Chinese sections above for architecture, metrics definitions and design notes.
+- macOS only.
+- `storage.rs` links the legacy `statfs` ABI (non-INODE64 layout) and allocates the full 2168-byte buffer; if macOS ever removes that ABI, switch to `statfs$INODE64` and its struct.
+- Network monitoring spawns a `nettop` subprocess every 15 seconds, which has a small constant background cost.
+- "Quit App" is unavailable for apps where the main process cannot be identified or the current user cannot signal it (row shows no submenu).
+- Launch at Login requires macOS 13+ and a signed `.app` bundle (`build.sh` ad-hoc signs by default; it is automatically disabled when run via `cargo run`).
+- Ad-hoc signed local builds may be blocked by Gatekeeper on first launch; allow them in System Settings → Privacy & Security, or build with Developer ID signing + notarization.
 
 ## License
 
