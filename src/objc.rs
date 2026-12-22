@@ -199,14 +199,54 @@ fn status_text_budget() -> f64 {
     (crate::layout::STATUS_WIDTH - 2.0 * crate::layout::STATUS_SIDE_PAD - DOT_SIZE - DOT_GAP).max(0.0)
 }
 
-// 按真实字形宽截断应用名：整名放得下原样返回，否则取最长可容纳前缀 + 「…」+ suffix。
+// 在给定字号下量文本实际渲染宽度（pt）
+fn measure_at_size(text: &str, size: f64) -> f64 {
+    let _pool = AutoreleasePool::new();
+    let attrs = status_attrs(status_font(size)); // +1
+    let w = status_measure(text, attrs);
+    release(attrs);
+    w
+}
+
+// 按文本实测宽度在 [MIN, MAX] 内选字号：取能让整段文本放下的最大字号。
+// 短文本（五六个字符）长到 MAX 有效利用固定宽度；长文本逐步缩到 MIN 尽量多显示字；
+// 连 MIN 都放不下时返回 MIN，由 fit_status_name 在 MIN 字号下截断加省略号。
+fn fit_font_size(text: &str) -> f64 {
+    let budget = status_text_budget();
+    let (min, max) = (
+        crate::layout::STATUS_FONT_SIZE_MIN,
+        crate::layout::STATUS_FONT_SIZE_MAX,
+    );
+    if measure_at_size(text, max) <= budget {
+        return max;
+    }
+    if measure_at_size(text, min) > budget {
+        return min;
+    }
+    // 宽度随字号单调递增，二分到 0.01pt 精度（文本宽度与字号近似线性）
+    let mut lo = min;
+    let mut hi = max;
+    for _ in 0..12 {
+        let mid = (lo + hi) / 2.0;
+        if measure_at_size(text, mid) <= budget {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+// 按真实字形宽截断应用名：整名在选定字号下放得下原样返回，否则取最长可容纳前缀
+// + 「…」+ suffix（字号取到 MIN 仍放不下时按 MIN 截断）。
 // 比例字体下不按字符格估算，避免窄字符浪费预算、宽字符溢出。
 pub fn fit_status_name(name: &str, suffix: &str) -> String {
     let _pool = AutoreleasePool::new();
-    let font = status_font(crate::layout::STATUS_FONT_SIZE);
+    let full = format!("{name}{suffix}");
+    let size = fit_font_size(&full);
+    let font = status_font(size);
     let attrs = status_attrs(font); // +1
     let budget = status_text_budget();
-    let full = format!("{name}{suffix}");
     if status_measure(&full, attrs) <= budget {
         release(attrs);
         return full;
@@ -359,8 +399,8 @@ pub fn update_breath_period(period: f64) {
 // 量出文本排版宽后把 ● 圆点 layer 摆到文字左侧并整体居中。
 pub fn set_status_text(button: Id, text: &str) {
     let _pool = AutoreleasePool::new();
-    // 用显式状态栏字体（11pt 等宽数字），不取 button 默认的 13pt 系统字体
-    let font = status_font(crate::layout::STATUS_FONT_SIZE);
+    // 按文本实测宽度动态选字号：[MIN, MAX]，短文本放大、长文本缩小
+    let font = status_font(fit_font_size(text));
     let dict = status_attrs(font); // +1
 
     // 先量一个普通空格在该字体下的宽度，用于给前导空格补齐到「圆点+间距」总宽
@@ -670,11 +710,29 @@ mod tests {
         assert!(out.ends_with("… 100%"));
         assert!(out.len() < long.len() + 6);
         let _pool = AutoreleasePool::new();
-        let attrs = status_attrs(status_font(crate::layout::STATUS_FONT_SIZE));
+        let attrs = status_attrs(status_font(crate::layout::STATUS_FONT_SIZE_MIN));
         assert!(status_measure(&out, attrs) <= status_text_budget());
         release(attrs);
         // 中文名同样按实测宽度截断
         let zh = fit_status_name("活动监视器测试应用名称", " 42%");
         assert!(zh.ends_with("… 42%"));
+    }
+
+    #[test]
+    fn font_size_scales_with_text_length() {
+        let (min, max) = (
+            crate::layout::STATUS_FONT_SIZE_MIN,
+            crate::layout::STATUS_FONT_SIZE_MAX,
+        );
+        // 短文本放大到上限，长文本缩到下限，中等长度落在区间内
+        assert_eq!(fit_font_size("A 50%"), max);
+        assert_eq!(fit_font_size("AnExtremelyLongApplicationNameThatCannotFit 100%"), min);
+        let mid = fit_font_size("Visual Studio Code 25%");
+        assert!((min..=max).contains(&mid), "size {}", mid);
+        // 选定字号下整段文本一定不超过预算
+        let t = "Visual Studio Code 25%";
+        assert!(measure_at_size(t, mid) <= status_text_budget());
+        // 字号越小宽度越小（单调性）
+        assert!(measure_at_size("WorkBuddy 40%", min) < measure_at_size("WorkBuddy 40%", max));
     }
 }

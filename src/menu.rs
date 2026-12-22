@@ -156,7 +156,7 @@ fn register_target_class() -> Id {
                 imp(settings_action),
                 c"v@:@".as_ptr(),
             );
-            // NSMenuDelegate：跟踪菜单展开状态（展开时提频到 1s，关闭时停止重建菜单）
+            // NSMenuDelegate：跟踪菜单展开状态（展开时原地更新菜单项，关闭时停止重建菜单）
             objc::class_addMethod(
                 new_cls,
                 sel("menuWillOpen:"),

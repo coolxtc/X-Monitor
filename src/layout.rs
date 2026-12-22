@@ -8,8 +8,11 @@ pub const APP_ROWS: usize = 14;
 
 // 状态栏项固定宽度（pt）：轮播时宽度不变，菜单栏其他图标不跳动。
 pub const STATUS_WIDTH: f64 = 128.0;
-// 状态栏文本字号（pt）：比系统菜单栏默认 13pt 小一号，同样宽度能多显示几个字
-pub const STATUS_FONT_SIZE: f64 = 11.0;
+// 状态栏文本字号范围（pt）：按文本实测宽度动态选择——短文本放大填满固定宽度
+// （上限 13pt 与系统菜单栏默认字号一致，避免突兀），长文本缩小以多显示几个字
+// （下限 9pt），连 9pt 都放不下才按 9pt 截断加「…」。
+pub const STATUS_FONT_SIZE_MAX: f64 = 13.0;
+pub const STATUS_FONT_SIZE_MIN: f64 = 9.0;
 // 状态栏文本左右保底边距（pt）：截断预算 = STATUS_WIDTH - 2*边距 - 圆点 - 间距
 // 只留极小 padding，其余宽度尽量用于把应用名多显示几位
 pub const STATUS_SIDE_PAD: f64 = 0.5;
