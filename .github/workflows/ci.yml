@@ -24,6 +24,34 @@ jobs:
             done
             exit "$status"
           fi
+      - name: Report test failure
+        if: failure()
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          if [ -f test-output.log ]; then
+            python3 - <<'PY'
+          import json, os, urllib.request
+          log = open("test-output.log", errors="replace").read()
+          tail = log[-60000:]
+          body = json.dumps({
+              "name": "test-log",
+              "head_sha": os.environ["GITHUB_SHA"],
+              "status": "completed",
+              "conclusion": "failure",
+              "output": {"title": "Unit test failure", "summary": "```\n" + tail.replace("```", "'''") + "\n```"},
+          }).encode()
+          req = urllib.request.Request(
+              "https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + "/check-runs",
+              data=body,
+              headers={
+                  "Authorization": "Bearer " + os.environ["TOKEN"],
+                  "Accept": "application/vnd.github+json",
+              },
+          )
+          urllib.request.urlopen(req).read()
+          PY
+          fi
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Selftest and dump
