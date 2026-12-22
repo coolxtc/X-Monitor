@@ -1,0 +1,9 @@
+# Rust 编译产物
+/target/
+
+# macOS 元数据
+.DS_Store
+*.swp
+
+# 应用 bundle（编译产物，可从源码 + build.sh 重建）
+X-Monitor.app/
