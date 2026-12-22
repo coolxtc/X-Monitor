@@ -156,9 +156,9 @@ fn sort_apps_by(apps: &mut [AppStat], key: SortKey, dir: SortDir) {
             SortKey::Cpu => b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal),
             SortKey::Mem => b.mem_kb.cmp(&a.mem_kb),
             SortKey::Count => b.count.cmp(&a.count),
-            // 与显示口径一致：有瞬时速率用速率，否则用累计值（显示逻辑见 render_rows）
-            SortKey::Disk => b.disk_value().partial_cmp(&a.disk_value()).unwrap_or(std::cmp::Ordering::Equal),
-            SortKey::Net => b.net_value().partial_cmp(&a.net_value()).unwrap_or(std::cmp::Ordering::Equal),
+            // 与显示口径一致：实时速率（B/s）
+            SortKey::Disk => b.disk_rate().partial_cmp(&a.disk_rate()).unwrap_or(std::cmp::Ordering::Equal),
+            SortKey::Net => b.net_rate().partial_cmp(&a.net_rate()).unwrap_or(std::cmp::Ordering::Equal),
         };
         let ord = match dir {
             SortDir::Desc => desc,
@@ -273,14 +273,13 @@ pub struct ProcMeta {
 }
 
 impl AppStat {
-    // 网络显示值：有瞬时速率(>100B/s)用速率，否则用累计（与 render_rows 一致）
-    pub fn net_value(&self) -> f64 {
-        let rate = self.net_in + self.net_out;
-        if rate > 100.0 { rate } else { self.net_total as f64 }
+    // 网络读写速率（B/s）
+    pub fn net_rate(&self) -> f64 {
+        self.net_in + self.net_out
     }
-    pub fn disk_value(&self) -> f64 {
-        let rate = self.io_read + self.io_write;
-        if rate > 100.0 { rate } else { self.io_total as f64 }
+    // 磁盘读写速率（B/s）
+    pub fn disk_rate(&self) -> f64 {
+        self.io_read + self.io_write
     }
 }
 
@@ -293,10 +292,8 @@ pub struct AppStat {
     pub tops: Vec<(f64, u64, String)>,
     pub io_read: f64,  // B/s
     pub io_write: f64, // B/s
-    pub net_in: f64,      // B/s
-    pub net_out: f64,     // B/s
-    pub net_total: u64,   // 累计 bytes（无速率时显示）
-    pub io_total: u64,    // 累计 bytes（无速率时显示）
+    pub net_in: f64,  // B/s
+    pub net_out: f64, // B/s
 }
 
 pub struct Snapshot {
@@ -551,8 +548,6 @@ impl Aggregator {
                     io_write: 0.0,
                     net_in: 0.0,
                     net_out: 0.0,
-                    net_total: 0,
-                    io_total: 0,
                 }
             });
             g.mem_kb += mem_kb;
@@ -576,16 +571,13 @@ impl Aggregator {
                     }
                 }
             }
-            // 网络速率由 netinfo 按两次快照的真实间隔算好，直接取用，避免 5s/15s 错配放大
-            let (net_in_rate, net_out_rate) = net.rates.get(&pid).copied().unwrap_or((0.0, 0.0));
-            let (cur_net_in, cur_net_out) = net.bytes.get(&pid).copied().unwrap_or((0, 0));
+            // 网络速率为 netinfo 每秒差分好的 B/s，直接取用
+            let (net_in_rate, net_out_rate) = net.get(&pid).copied().unwrap_or((0.0, 0.0));
             g.cpu += cpu;
             g.io_read += read_rate;
             g.io_write += write_rate;
             g.net_in += net_in_rate;
             g.net_out += net_out_rate;
-            g.net_total += cur_net_in + cur_net_out;
-            g.io_total += io_read + io_write;
             let comm = self
                 .meta
                 .get(&pid)
@@ -660,9 +652,9 @@ impl Snapshot {
         for i in 0..layout::APP_ROWS {
             match self.apps.get(i) {
                 Some(a) => {
-                    // 显示口径与排序口径统一（net_value/disk_value）
-                    let net = if a.net_value() > 0.0 { human_rate(a.net_value()) } else { "-".to_string() };
-                    let disk = if a.disk_value() > 0.0 { human_rate(a.disk_value()) } else { "-".to_string() };
+                    // 实时速率（B/s），无流量显示 "-"
+                    let net = rate_cell(a.net_rate());
+                    let disk = rate_cell(a.disk_rate());
                     let text = format!(
                         "{}\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
                         mini_bar(a.cpu / scale),
@@ -682,35 +674,39 @@ impl Snapshot {
         let ucpu: f64 = self.apps.iter().map(|a| a.cpu).sum();
         let umem: u64 = self.apps.iter().map(|a| a.mem_kb).sum();
         let ucount: usize = self.apps.iter().map(|a| a.count).sum();
+        let unet: f64 = self.apps.iter().map(|a| a.net_rate()).sum();
+        let udisk: f64 = self.apps.iter().map(|a| a.disk_rate()).sum();
         rows.push(Row::Sep);
         rows.push(Row::Text(format!(
-            "\t{}\t{:.1}%\t{}\t{}p\t\t",
+            "\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
             tr(lang, Msg::UserAppsTotal),
             ucpu,
             human_mem(umem),
-            ucount
+            ucount,
+            rate_cell(unet),
+            rate_cell(udisk)
         )));
-        let (scpu, smem, scnt) = match &self.system {
-            Some(s) => (s.cpu, s.mem_kb, s.count),
-            None => (0.0, 0, 0),
+        let (scpu, smem, scnt, snet, sdisk) = match &self.system {
+            Some(s) => (s.cpu, s.mem_kb, s.count, s.net_rate(), s.disk_rate()),
+            None => (0.0, 0, 0, 0.0, 0.0),
         };
         rows.push(Row::Text(format!(
-            "\t{}\t{:.1}%\t{}\t{}p\t\t",
+            "\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
             tr(lang, Msg::SystemBackground),
             scpu,
             human_mem(smem),
-            scnt
+            scnt,
+            rate_cell(snet),
+            rate_cell(sdisk)
         )));
         // 整机负载行：CPU 为 host_statistics 整机口径（0~100%，与呼吸圆点同源）；
         // 内存取整机「已使用内存」（物理口径，≤ 物理内存），不能对上方各行
         // phys_footprint 求和——各进程占用含共享/压缩/换出页，相加会超过物理内存；
-        // 进程数/网络/磁盘仍是上方所有行的合计
-        let sys_net = self.system.as_ref().map(|s| s.net_value()).unwrap_or(0.0);
-        let sys_disk = self.system.as_ref().map(|s| s.disk_value()).unwrap_or(0.0);
-        let net_sum: f64 = self.apps.iter().map(|a| a.net_value()).sum::<f64>() + sys_net;
-        let disk_sum: f64 = self.apps.iter().map(|a| a.disk_value()).sum::<f64>() + sys_disk;
-        let net_cell = if net_sum > 0.0 { human_rate(net_sum) } else { "-".to_string() };
-        let disk_cell = if disk_sum > 0.0 { human_rate(disk_sum) } else { "-".to_string() };
+        // 进程数/网络/磁盘仍是上方所有行的合计（网络/磁盘为实时速率之和）
+        let net_sum = unet + snet;
+        let disk_sum = udisk + sdisk;
+        let net_cell = rate_cell(net_sum);
+        let disk_cell = rate_cell(disk_sum);
         let overall_mem = if self.mem.used_gb > 0.0 {
             format!("{:.2}G", self.mem.used_gb)
         } else {
@@ -806,6 +802,15 @@ fn human_mem(kb: u64) -> String {
         format!("{}M", kb / 1024)
     } else {
         format!("{}K", kb)
+    }
+}
+
+// 速率单元格：≥1 B/s 用 human_rate，否则显示 "-"（无活动）
+fn rate_cell(bytes_per_sec: f64) -> String {
+    if bytes_per_sec >= 1.0 {
+        human_rate(bytes_per_sec)
+    } else {
+        "-".to_string()
     }
 }
 
@@ -958,9 +963,9 @@ mod tests {
     #[test]
     fn sort_apps_ascending_reverses_order() {
         let mut apps = vec![
-            sample_app("A", 10.0, 300, 1, 0, 0),
-            sample_app("B", 30.0, 100, 3, 0, 0),
-            sample_app("C", 20.0, 200, 2, 0, 0),
+            sample_app("A", 10.0, 300, 1, 0.0, 0.0),
+            sample_app("B", 30.0, 100, 3, 0.0, 0.0),
+            sample_app("C", 20.0, 200, 2, 0.0, 0.0),
         ];
         sort_apps_by(&mut apps, SortKey::Cpu, SortDir::Asc);
         assert_eq!(names(&apps), vec!["A", "C", "B"]);
@@ -991,8 +996,8 @@ mod tests {
         cpu: f64,
         mem_kb: u64,
         count: usize,
-        io_total: u64,
-        net_total: u64,
+        disk_rate: f64,
+        net_rate: f64,
     ) -> AppStat {
         AppStat {
             name: name.to_string(),
@@ -1001,12 +1006,10 @@ mod tests {
             count,
             main_pid: 0,
             tops: vec![],
-            io_read: 0.0,
+            io_read: disk_rate,
             io_write: 0.0,
-            net_in: 0.0,
+            net_in: net_rate,
             net_out: 0.0,
-            net_total,
-            io_total,
         }
     }
 
@@ -1046,9 +1049,9 @@ mod tests {
     #[test]
     fn sort_apps_by_key_and_tiebreak() {
         let mut apps = vec![
-            sample_app("A", 10.0, 300, 1, 0, 0),
-            sample_app("B", 30.0, 100, 3, 0, 0),
-            sample_app("C", 20.0, 200, 2, 0, 0),
+            sample_app("A", 10.0, 300, 1, 0.0, 0.0),
+            sample_app("B", 30.0, 100, 3, 0.0, 0.0),
+            sample_app("C", 20.0, 200, 2, 0.0, 0.0),
         ];
         sort_apps_by(&mut apps, SortKey::Cpu, SortDir::Desc);
         assert_eq!(names(&apps), vec!["B", "C", "A"]);
@@ -1060,47 +1063,60 @@ mod tests {
         assert_eq!(names(&apps), vec!["B", "C", "A"]); // 磁盘/网络全 0 时按 CPU 兜底
         // tie-break：同内存按 CPU 降序
         let mut tie = vec![
-            sample_app("low", 5.0, 100, 1, 0, 0),
-            sample_app("high", 25.0, 100, 1, 0, 0),
+            sample_app("low", 5.0, 100, 1, 0.0, 0.0),
+            sample_app("high", 25.0, 100, 1, 0.0, 0.0),
         ];
         sort_apps_by(&mut tie, SortKey::Mem, SortDir::Desc);
         assert_eq!(names(&tie), vec!["high", "low"]);
     }
 
     #[test]
-    fn disk_and_net_sort_use_rate_when_active() {
-        // a 走累计 5000；b 有速率 300（>100 阈值），按 300 比较
-        let a = sample_app("a", 1.0, 1, 1, 5000, 0);
-        let mut b = sample_app("b", 1.0, 1, 1, 0, 0);
-        b.io_read = 300.0;
+    fn disk_and_net_sort_use_rates() {
+        let a = sample_app("a", 1.0, 1, 1, 5000.0, 0.0);
+        let b = sample_app("b", 1.0, 1, 1, 300.0, 0.0);
         let mut apps = vec![a, b];
         sort_apps_by(&mut apps, SortKey::Disk, SortDir::Desc);
         assert_eq!(names(&apps), vec!["a", "b"]);
 
-        let x = sample_app("x", 1.0, 1, 1, 0, 1000);
-        let mut y = sample_app("y", 1.0, 1, 1, 0, 0);
-        y.net_in = 200.0;
+        let x = sample_app("x", 1.0, 1, 1, 0.0, 1000.0);
+        let y = sample_app("y", 1.0, 1, 1, 0.0, 200.0);
         let mut apps = vec![x, y];
         sort_apps_by(&mut apps, SortKey::Net, SortDir::Desc);
         assert_eq!(names(&apps), vec!["x", "y"]);
     }
 
     #[test]
-    fn rate_fallback_threshold_is_100_bps() {
-        let mut a = sample_app("a", 0.0, 0, 1, 9, 7);
-        a.net_in = 100.0;
-        assert_eq!(a.net_value(), 7.0); // 不超过 100 走累计
-        a.net_in = 101.0;
-        assert_eq!(a.net_value(), 101.0);
-        a.io_write = 100.0;
-        assert_eq!(a.disk_value(), 9.0);
-        a.io_write = 150.0;
-        assert_eq!(a.disk_value(), 150.0);
+    fn rate_cell_hides_idle_and_formats_rates() {
+        assert_eq!(rate_cell(0.0), "-");
+        assert_eq!(rate_cell(0.5), "-");
+        assert_eq!(rate_cell(512.0), "512B");
+        assert_eq!(rate_cell(2048.0), "2K");
+        assert_eq!(rate_cell(1024.0 * 1024.0 * 1.5), "1.5M");
+        assert_eq!(rate_cell(1024.0 * 1024.0 * 1024.0 * 2.0), "2.0G");
+    }
+
+    #[test]
+    fn totals_rows_show_net_and_disk_rates() {
+        let app = sample_app("A", 10.0, 1024, 1, 2048.0, 1_572_864.0);
+        let mut snap = sample_snap(vec![app]);
+        snap.system = Some(sample_app("系统/后台", 1.0, 0, 2, 1024.0, 512.0));
+        let rows = snap.render_rows();
+        let find = |label: &str| {
+            rows.iter()
+                .find_map(|r| match r {
+                    Row::Text(t) if t.contains(label) => Some(t.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("缺少 {} 行", label))
+        };
+        assert!(find("用户应用合计").ends_with("\t1.5M\t2K"));
+        assert!(find("系统/后台").ends_with("\t512B\t1K"));
+        assert!(find("整机负载").ends_with("\t1.5M\t3K"));
     }
 
     #[test]
     fn render_rows_keeps_fixed_shape() {
-        let snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0, 0)]);
+        let snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         let rows = snap.render_rows();
         assert_eq!(rows.iter().filter(|r| !matches!(r, Row::Sep)).count(), 31);
         assert_eq!(rows.iter().filter(|r| matches!(r, Row::Header(_))).count(), 1);
@@ -1130,7 +1146,7 @@ mod tests {
 
     #[test]
     fn render_rows_shows_overall_system_metrics() {
-        let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0, 0)]);
+        let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         snap.sys_cpu = 43.7;
         let rows = snap.render_rows();
         let row = rows
@@ -1151,7 +1167,7 @@ mod tests {
 
     #[test]
     fn hiding_panels_removes_their_rows() {
-        let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0, 0)]);
+        let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         let full = snap.render_rows().iter().filter(|r| !matches!(r, Row::Sep)).count();
         snap.settings.show_battery = false;
         let no_batt = snap.render_rows();
@@ -1173,7 +1189,7 @@ mod tests {
 
     #[test]
     fn english_settings_render_english_rows() {
-        let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0, 0)]);
+        let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         snap.settings.lang = Lang::En;
         let rows = snap.render_rows();
         assert!(rows.iter().any(|r| matches!(r, Row::Text(t) if t == "Memory")));
@@ -1191,9 +1207,9 @@ mod tests {
     #[test]
     fn title_rotates_and_always_shows_dot() {
         let mut snap = sample_snap(vec![
-            sample_app("A", 50.0, 0, 1, 0, 0),
-            sample_app("B", 20.0, 0, 1, 0, 0),
-            sample_app("C", 80.0, 0, 1, 0, 0),
+            sample_app("A", 50.0, 0, 1, 0.0, 0.0),
+            sample_app("B", 20.0, 0, 1, 0.0, 0.0),
+            sample_app("C", 80.0, 0, 1, 0.0, 0.0),
         ]);
         snap.title_idx = 0;
         assert_eq!(snap.title(), "C 80%");
@@ -1210,7 +1226,7 @@ mod tests {
     #[test]
     fn title_shortens_long_app_names_with_ellipsis() {
         // 11pt 下普通长度名字完整显示
-        let mut snap = sample_snap(vec![sample_app("WorkBuddy", 40.0, 0, 1, 0, 0)]);
+        let mut snap = sample_snap(vec![sample_app("WorkBuddy", 40.0, 0, 1, 0.0, 0.0)]);
         snap.title_idx = 0;
         assert_eq!(snap.title(), "WorkBuddy 40%");
         // 超长名按实测宽度截断并保留百分比
@@ -1219,8 +1235,8 @@ mod tests {
             40.0,
             0,
             1,
-            0,
-            0,
+            0.0,
+            0.0,
         )]);
         long.title_idx = 0;
         let t = long.title();
@@ -1231,8 +1247,8 @@ mod tests {
     #[test]
     fn title_falls_back_to_top_when_all_below_ten() {
         let mut snap = sample_snap(vec![
-            sample_app("A", 3.0, 0, 1, 0, 0),
-            sample_app("B", 7.0, 0, 1, 0, 0),
+            sample_app("A", 3.0, 0, 1, 0.0, 0.0),
+            sample_app("B", 7.0, 0, 1, 0.0, 0.0),
         ]);
         snap.title_idx = 2;
         assert_eq!(snap.title(), "B 7%"); // 仅 1 项时索引钳到 0

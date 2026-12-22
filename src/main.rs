@@ -53,7 +53,7 @@ struct AppState {
     timer: usize,
     last_title: String, // 当前状态栏文字（未变时跳过 setAttributedTitle）
     idle_ticks: u32, // 自适应降频：空闲连续计数（5s→10s）
-    menu_open: bool, // 菜单是否展开：仅决定是否重建菜单项，不改变采样频率
+    menu_open: bool, // 菜单是否展开：展开时 1s 刷新实现实时速率，收起后恢复空闲降频
     menu_has_data: bool, // 菜单里是否已写入过含 CPU 数据的快照（首轮基线全 0，需补一次刷新）
 }
 
@@ -63,7 +63,8 @@ thread_local! {
 }
 
 // 菜单代理回调入口（menu.rs 的 menuWillOpen:/menuDidClose:）
-// 展开与关闭都不改变采样频率，只切换是否原地更新菜单项
+// 展开时切到 1s 采样节奏（速率列实时跳动），并在 0.2s 后立即补一次采样；
+// 收起后恢复 5s/10s 空闲降频
 // 展开时先用最近一次快照立即刷新（排序/数值可能落后于上次 tick），避免首帧显示旧数据
 pub fn on_menu_open() {
     let _pool = AutoreleasePool::new();
@@ -80,6 +81,7 @@ pub fn on_menu_open() {
             menu_builder.sync_settings(&snap.settings);
             *menu_has_data = snap.has_cpu;
         }
+        schedule_next_fire(state, 0.2);
     });
 }
 
@@ -87,6 +89,8 @@ pub fn on_menu_close() {
     STATE.with(|cell| {
         if let Some(s) = cell.borrow_mut().as_mut() {
             s.menu_open = false;
+            let interval = idle_interval(s);
+            schedule_next_fire(s, interval);
         }
     });
 }
@@ -142,7 +146,8 @@ pub fn on_settings_changed() {
         let sys_cpu = snap.sys_cpu;
         apply_status_text(state, &title, sys_cpu);
         state.menu_has_data = has_cpu;
-        schedule_next_fire(state, idle_interval(state));
+        let interval = if state.menu_open { 1.0 } else { idle_interval(state) };
+        schedule_next_fire(state, interval);
     });
 }
 
@@ -203,7 +208,9 @@ unsafe extern "C" fn timer_callback(_timer: CFRunLoopTimerRef, _info: *mut c_voi
         } else {
             state.idle_ticks = 0;
         }
-        schedule_next_fire(state, idle_interval(state));
+        // 菜单展开时 1s 刷新（网络/磁盘速率实时变化），收起后回到空闲降频
+        let interval = if state.menu_open { 1.0 } else { idle_interval(state) };
+        schedule_next_fire(state, interval);
     });
 }
 

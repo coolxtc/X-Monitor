@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A macOS menu-bar performance monitor that aggregates CPU, memory, processes, disk and network **per application**. Pure Rust standard library + system C APIs / Objective-C runtime FFI, **zero third-party crates**; the release binary is ~400 KB.
+A macOS menu-bar performance monitor that aggregates CPU, memory, processes, disk and network **per application**. Pure Rust standard library + system C APIs / Objective-C runtime FFI (plus a tiny compile-time C shim), **zero third-party crates**; the release binary is ~400 KB.
 
 ![Status bar item](docs/screenshot-menubar.png)
 
@@ -11,7 +11,7 @@ A macOS menu-bar performance monitor that aggregates CPU, memory, processes, dis
 ## Features
 
 - **Status bar title**: fixed width (128pt), so rotating between different app names never makes the menu bar jump. Rotates through the top 3 apps with CPU ≥ 10% (app name + CPU%, rendered in an 11 pt monospaced-digit font; names are truncated by measured pixel width and end with "…" when they don't fit); when all are below 10%, shows the single highest one. The leading `●` breathes (smooth opacity fade between 1.0 and 0.15) at a pace driven by whole-machine CPU usage (same `host_statistics(HOST_CPU_LOAD_INFO)` basis as RunCat): whole-machine CPU usage: up to 30% counts as light load and stays around 2.8–2.4 s per cycle, then speeds up markedly (≈ 1.46 s at 50%, ≈ 0.87 s at 70%) and keeps accelerating under high load (≈ 0.71 s at 80%, ≈ 0.60 s at 90%) to about 0.53 s per cycle at full load; a single logistic curve, smooth with no piecewise kink. `●` reflects system-wide load, not a specific app.
-- **App ranking**: aggregates CPU, memory, process count, network and disk per application (Helper processes included). Defaults to CPU descending; click any column header to sort by it, click the same column again to toggle ascending/descending (arrow marks direction). Sort preference is persisted in `NSUserDefaults`. Sampling interval backs off from 5s to 10s when idle.
+- **App ranking**: aggregates CPU, memory, process count, network and disk per application (Helper processes included; network/disk show real-time rates). Defaults to CPU descending; click any column header to sort by it, click the same column again to toggle ascending/descending (arrow marks direction). Sort preference is persisted in `NSUserDefaults`. Sampling interval backs off from 5s to 10s when idle.
 - **Overall load row**: below the per-app totals, an "Overall Load" row summarises the whole machine — CPU from `host_statistics` (same basis as the breathing dot, 0–100% across cores), memory as whole-machine "Memory Used" (anonymous + wired + compressed, same source as the Memory dashboard below, never exceeding physical RAM; the per-app rows above report each process's physical footprint including shared/compressed/swapped pages, so summing them can exceed physical RAM — this row deliberately does not sum them), plus process count, network and disk summed across all rows.
 - **App submenu**: each app row opens a submenu with its top 3 CPU-burning processes (process name + CPU%) and a "Quit <App>" action (`SIGTERM` to the main process).
 - **System dashboards**: Memory (pressure, physical/used/cached/swap, App/Wired/Compressed), Battery (charge, power source, max capacity, cycle count, temperature), Storage (usage, used/total, progress bar), aligned with Activity Monitor definitions.
@@ -67,15 +67,15 @@ defaults write com.echo.x-monitor XMonSortDir -string asc          # sort direct
 |---|---|---|
 | CPU | `proc_pidinfo(PROC_PIDTASKINFO)` → `pti_total_user + pti_total_system` | Delta from previous sample, summed per process group; one fully loaded core ≈ 100% |
 | Memory | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_phys_footprint` | Same basis as Activity Monitor's Memory column (physical footprint, including compressed/swapped memory); summed per app across the main process and all helpers; falls back to `pti_resident_size` (RSS) when unavailable |
-| Network | `nettop -P -L 1` (background refresh every 15s) | Rate averaged over the actual interval between snapshots; falls back to cumulative bytes when no rate |
-| Disk | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_diskio_bytesread/written` | Same hybrid rule: rate if > 100 B/s, otherwise cumulative |
+| Network | `nettop -P -L 0 -s 1 -J bytes_in,bytes_out` (long-lived streaming, one snapshot per second) | Per-pid real-time rate (B/s) from deltas over the actual interval, summed per app; `-` when idle |
+| Disk | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_diskio_bytesread/written` | Real-time rate (B/s) from each sample's delta over the actual elapsed time; `-` when idle |
 | Memory dashboard | `host_statistics64` + `sysctlbyname` | App = anonymous − purgeable; Used = anonymous + wired + compressed; swap from `vm.swapusage` |
 | Battery | `ioreg -r -c AppleSmartBattery` (background refresh every 30s) | Max capacity = MaxCapacity / DesignCapacity; temperature unit is 1/100 °C |
 | Storage | legacy `statfs("/System/Volumes/Data")` | Decimal GB (matching Activity Monitor), 16-cell progress bar |
 | Whole-machine CPU | `host_statistics(HOST_CPU_LOAD_INFO)` | RunCat basis, 0–100% across all cores; drives the breathing dot and the Overall Load row |
 | Whole-machine memory | `host_statistics64` (same `MemInfo` as the Memory dashboard) | Whole-machine "Memory Used" = anonymous + wired + compressed, matching the Memory dashboard; not the sum of per-app footprints (those include shared/compressed/swapped pages and can exceed physical RAM when summed) |
 
-> Disk and network use a hybrid display rule ("rate when active, cumulative when idle"): the value format changes as an app switches between active and idle. This is a deliberate trade-off shared by sorting.
+> Network and disk both show real-time rates (B/s), and sorting uses the same basis; the Network/Disk cells of the "User Apps Total", "System/Background" and "Overall Load" rows are sums of the corresponding group rates. While the menu is open the sampling cadence switches to 1 s; after it closes, idle back-off (5s/10s) resumes.
 
 ## Development & Self-test
 
@@ -93,10 +93,10 @@ cargo run -- --selftest
 ## Architecture
 
 ```
-CFRunLoopTimer (main thread, 5s / 10s adaptive)
+CFRunLoopTimer (main thread: 1s while menu open; 5s / 10s idle back-off when closed)
   └─ Aggregator::sample()
        ├─ libproc: proc_listallpids + proc_pidinfo(taskinfo) + proc_pid_rusage
-       ├─ netinfo::read()    ← background thread, 15s refresh (nettop CSV parsing + rates)
+       ├─ netinfo::read()    ← background thread, long-lived nettop stream (1s blocks, delta rates)
        ├─ battery::read()    ← background thread, 30s refresh (ioreg text parsing)
        ├─ meminfo::read()    ← host_statistics64 + sysctlbyname
        └─ storage::read()    ← statfs("/System/Volumes/Data")
@@ -109,7 +109,8 @@ CFRunLoopTimer (main thread, 5s / 10s adaptive)
 | `src/main.rs` | CFRunLoop timer, adaptive interval, `AppState` (`thread_local` on main thread), `--dump` / `--selftest` |
 | `src/sampler.rs` | Process sampling & per-app aggregation, sorting, `Row` model and text rendering |
 | `src/sysload.rs` | Whole-machine CPU usage via `host_statistics(HOST_CPU_LOAD_INFO)` (RunCat basis) and breath period from load |
-| `src/netinfo.rs` | `nettop` output parsing, background cache, rate calculation over real snapshot intervals |
+| `src/netinfo.rs` | Background per-second snapshot of per-pid cumulative network bytes; rate deltas over real intervals |
+| `src/netstat_shim.c` | Compile-time C shim: dlopens private NetworkStatistics.framework and subscribes to TCP/UDP source counters via blocks (same source as nettop/Activity Monitor; avoids the `nettop -L 0` spin bug) |
 | `src/battery.rs` | `ioreg` output parsing, background cache |
 | `src/meminfo.rs` | Memory statistics and swap collection via pure FFI |
 | `src/storage.rs` | Data volume capacity collection (legacy `statfs` ABI) |
@@ -125,13 +126,13 @@ CFRunLoopTimer (main thread, 5s / 10s adaptive)
 
 - **Zero Objective-C source**: messages are sent directly via `objc_msgSend`; only two classes are registered dynamically (`XMonTarget` for menu actions + `NSMenuDelegate`, and `XMonHeaderCellView` for header clicks), idempotently.
 - **Memory management**: each refresh and each rich-text title runs inside an `AutoreleasePool`, and `alloc`/`new` (+1) objects are released when done; the monospaced font and both `NSParagraphStyle` attribute dictionaries are cached globally and built once.
-- **On-demand refresh**: `NSMenuDelegate` tracks whether the menu is open. While open, items update in place on each sample; while closed, rebuilding the menu is skipped (only the status bar title updates). The sampling cadence never changes.
+- **On-demand refresh**: `NSMenuDelegate` tracks whether the menu is open. While open, sampling switches to 1 s and items update in place (live network/disk rates); while closed, rebuilding the menu is skipped (only the status bar title updates) and idle back-off (5s/10s) resumes.
 - **Fixed status bar width**: `layout::STATUS_WIDTH` (128pt) pins the `NSStatusItem` length. The title uses an 11 pt monospaced-digit font and truncates app names by measured glyph width (`objc::fit_status_name`); only a tiny guaranteed side padding (`layout::STATUS_SIDE_PAD` = 0.5 pt) and a 4 pt dot gap are kept, leaving the rest of the width for the app name while menu bar icons never shift during rotation.
 - **Breathing load dot**: the `●` is a standalone `CALayer` (8 pt circle) added as a sublayer of the status item's button, animated with a `CABasicAnimation` on `opacity` (`1.0 ↔ 0.15`, `autoreverses`, `easeInEaseOut`, infinite repeat) composed by Core Animation — zero main-thread animation cost (measured `top` CPU ≈ 0.0%, versus ~9% when the text alpha was rewritten at 25 Hz; every `setAttributedTitle` triggers a ~3.4 ms status bar relayout). `sysload::breath_period` follows RunCat's idea of "faster with heavier load", using a single logistic curve `0.335 + 2.465 / (1 + (usage/100 / 0.4748)^3.30)`: 2.8 s per cycle at 0%, 2.36 s at 30% (light load ≤ 30% stays in the 2.x-second range), 0.87 s at 70%, 0.71 s at 80%, 0.60 s at 90%, and 0.53 s at 100%, smooth with no piecewise kink; the animation duration is updated on each sample, and changes smaller than 0.12 s are ignored so small sampling jitter doesn't reset the breath phase. The dot is positioned to the left of the centered title using the measured text width.
 - **Row index mapping**: the menu has a fixed row shape (1 header + 14 app slots + fixed dashboard rows + actions); `build` and `update` consume the same `Row` sequence, never matching on strings.
 - **Config & i18n**: settings (dashboard toggles, language, sort preference) live in `NSUserDefaults`; UI defaults to English and can switch to Simplified Chinese in Settings or via `XMonLang`.
 - **Child apps follow their parent**: a process is attributed to the outermost user application in its parent chain, so helper processes and sub-apps launched by an app (e.g. WorkBuddy and its Computer Use helper app) aggregate into the parent app.
-- **Background collection never blocks the main thread**: `nettop` / `ioreg` subprocesses refresh on background threads; the main thread only reads cached values.
+- **Background collection never blocks the main thread**: a long-lived `nettop` child is streamed on a background thread and `ioreg` refreshes on a timer; the main thread only reads cached values.
 - **Single-threaded UI**: timer callbacks, menu actions and header clicks all run on the AppKit main thread; shared state uses `thread_local` with no locks.
 - **CI**: GitHub Actions runs `cargo test`, `clippy -D warnings`, `--selftest`, `--dump` and a release build on `macos-latest`.
 
@@ -139,7 +140,7 @@ CFRunLoopTimer (main thread, 5s / 10s adaptive)
 
 - macOS only.
 - `storage.rs` links the legacy `statfs` ABI (non-INODE64 layout) and allocates the full 2168-byte buffer; if macOS ever removes that ABI, switch to `statfs$INODE64` and its struct.
-- Network monitoring spawns a `nettop` subprocess every 15 seconds, which has a small constant background cost.
+- Network monitoring relies on a long-lived `nettop` stream (one snapshot per second), which has a small constant background cost.
 - "Quit App" is unavailable for apps where the main process cannot be identified or the current user cannot signal it (row shows no submenu).
 - Launch at Login requires macOS 13+ and a signed `.app` bundle (`build.sh` ad-hoc signs by default; it is automatically disabled when run via `cargo run`).
 - Ad-hoc signed local builds may be blocked by Gatekeeper on first launch; allow them in System Settings → Privacy & Security, or build with Developer ID signing + notarization.
