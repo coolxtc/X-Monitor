@@ -14,11 +14,43 @@ pub struct SortPref {
 
 static SORT: OnceLock<Mutex<SortPref>> = OnceLock::new();
 
+// 状态栏展示模式：轮播高 CPU 应用（默认）/ 整机 CPU / 内存压力 / 仅呼吸圆点
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusMode {
+    Rotate,
+    Cpu,
+    Memory,
+    Dot,
+}
+
+impl StatusMode {
+    pub fn as_name(self) -> &'static str {
+        match self {
+            StatusMode::Rotate => "rotate",
+            StatusMode::Cpu => "cpu",
+            StatusMode::Memory => "mem",
+            StatusMode::Dot => "dot",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "rotate" => Some(StatusMode::Rotate),
+            "cpu" => Some(StatusMode::Cpu),
+            "mem" => Some(StatusMode::Memory),
+            "dot" => Some(StatusMode::Dot),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Settings {
     pub show_battery: bool,
     pub show_storage: bool,
     pub lang: Lang,
+    pub status_mode: StatusMode,
+    pub alert_enabled: bool,
 }
 
 static SETTINGS: OnceLock<Mutex<Settings>> = OnceLock::new();
@@ -31,7 +63,8 @@ fn parse_bool(raw: Option<&str>, default: bool) -> bool {
     }
 }
 
-// 纯解析：缺省显示全部看板、界面英文（可在设置中切换为简体中文）
+// 纯解析：缺省显示全部看板、界面英文（可在设置中切换为简体中文）、
+// 状态栏轮播应用、高负载通知关闭（opt-in）
 fn parse_settings(get: &dyn Fn(&str) -> Option<String>) -> Settings {
     Settings {
         show_battery: parse_bool(get("XMonShowBattery").as_deref(), true),
@@ -39,6 +72,10 @@ fn parse_settings(get: &dyn Fn(&str) -> Option<String>) -> Settings {
         lang: get("XMonLang")
             .and_then(|s| Lang::from_name(&s))
             .unwrap_or(Lang::En),
+        status_mode: get("XMonStatusMode")
+            .and_then(|s| StatusMode::from_name(&s))
+            .unwrap_or(StatusMode::Rotate),
+        alert_enabled: parse_bool(get("XMonAlert").as_deref(), false),
     }
 }
 
@@ -67,6 +104,12 @@ fn update(f: impl FnOnce(&mut Settings)) -> Settings {
     if s.lang != before.lang {
         objc::defaults_set_string("XMonLang", s.lang.as_name());
     }
+    if s.status_mode != before.status_mode {
+        objc::defaults_set_string("XMonStatusMode", s.status_mode.as_name());
+    }
+    if s.alert_enabled != before.alert_enabled {
+        objc::defaults_set_string("XMonAlert", if s.alert_enabled { "1" } else { "0" });
+    }
     s
 }
 
@@ -80,6 +123,14 @@ pub fn set_show_storage(v: bool) -> Settings {
 
 pub fn set_lang(lang: Lang) -> Settings {
     update(|s| s.lang = lang)
+}
+
+pub fn set_status_mode(mode: StatusMode) -> Settings {
+    update(|s| s.status_mode = mode)
+}
+
+pub fn set_alert_enabled(v: bool) -> Settings {
+    update(|s| s.alert_enabled = v)
 }
 
 // 上次排序偏好写入 NSUserDefaults，重启后保留；无记录时默认 CPU 降序
@@ -159,6 +210,8 @@ mod tests {
         assert!(s.show_battery);
         assert!(s.show_storage);
         assert_eq!(s.lang, Lang::En);
+        assert_eq!(s.status_mode, StatusMode::Rotate);
+        assert!(!s.alert_enabled);
     }
 
     #[test]
@@ -167,10 +220,14 @@ mod tests {
             ("XMonShowBattery", "0"),
             ("XMonShowStorage", "0"),
             ("XMonLang", "zh"),
+            ("XMonStatusMode", "cpu"),
+            ("XMonAlert", "1"),
         ]);
         assert!(!s.show_battery);
         assert!(!s.show_storage);
         assert_eq!(s.lang, Lang::Zh);
+        assert_eq!(s.status_mode, StatusMode::Cpu);
+        assert!(s.alert_enabled);
     }
 
     #[test]
@@ -179,9 +236,26 @@ mod tests {
             ("XMonShowBattery", "yes"),
             ("XMonShowStorage", "1"),
             ("XMonLang", "fr"),
+            ("XMonStatusMode", "bogus"),
+            ("XMonAlert", "maybe"),
         ]);
         assert!(s.show_battery);
         assert!(s.show_storage);
         assert_eq!(s.lang, Lang::En);
+        assert_eq!(s.status_mode, StatusMode::Rotate);
+        assert!(!s.alert_enabled);
+    }
+
+    #[test]
+    fn status_mode_names_roundtrip_for_persistence() {
+        for mode in [
+            StatusMode::Rotate,
+            StatusMode::Cpu,
+            StatusMode::Memory,
+            StatusMode::Dot,
+        ] {
+            assert_eq!(StatusMode::from_name(mode.as_name()), Some(mode));
+        }
+        assert_eq!(StatusMode::from_name(""), None);
     }
 }

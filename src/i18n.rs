@@ -76,6 +76,19 @@ pub enum Msg {
     // 存储看板
     StorageLabel,
     UsedWord,
+    // 峰值行 / 状态栏模式 / 通知 / 应用子菜单动作
+    PeakLabel,
+    TopApp,
+    StatusBarMode,
+    StatusRotate,
+    StatusCpu,
+    StatusDot,
+    MemShort,
+    NotifyAlert,
+    ForceQuitVerb,
+    CopyDetails,
+    AlertCpu,
+    AlertMem,
 }
 
 pub fn tr(lang: Lang, msg: Msg) -> &'static str {
@@ -123,6 +136,18 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             NotAvailable => "不可用",
             StorageLabel => "存储",
             UsedWord => "已使用",
+            PeakLabel => "1 分钟峰值",
+            TopApp => "最高",
+            StatusBarMode => "状态栏显示",
+            StatusRotate => "应用轮播",
+            StatusCpu => "整机 CPU",
+            StatusDot => "仅圆点",
+            MemShort => "内存",
+            NotifyAlert => "高负载通知",
+            ForceQuitVerb => "强制退出",
+            CopyDetails => "复制进程详情",
+            AlertCpu => "整机 CPU 持续高于 90%，当前 {v}%",
+            AlertMem => "内存压力持续偏高，当前 {v}",
         },
         Lang::En => match msg {
             ColApp => "App",
@@ -166,6 +191,18 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             NotAvailable => "N/A",
             StorageLabel => "Storage",
             UsedWord => "used",
+            PeakLabel => "1m Peak",
+            TopApp => "Top",
+            StatusBarMode => "Status Bar",
+            StatusRotate => "App Rotation",
+            StatusCpu => "Total CPU",
+            StatusDot => "Dot Only",
+            MemShort => "Mem",
+            NotifyAlert => "High-Load Alerts",
+            ForceQuitVerb => "Force Quit",
+            CopyDetails => "Copy Details",
+            AlertCpu => "CPU has been above 90% (now {v}%)",
+            AlertMem => "Memory pressure is high (now {v})",
         },
     }
 }

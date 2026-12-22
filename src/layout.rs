@@ -12,6 +12,8 @@ pub const STATUS_WIDTH: f64 = 128.0;
 // （下限 9pt），连 9pt 都放不下才按 9pt 截断加「…」。
 pub const STATUS_FONT_SIZE_MAX: f64 = 13.0;
 pub const STATUS_FONT_SIZE_MIN: f64 = 9.0;
+// 「仅圆点」模式下的状态栏项宽度（pt）：8pt 圆点 + 两侧各 10pt 点击余量
+pub const STATUS_WIDTH_DOT: f64 = 28.0;
 // 状态栏文本左右保底边距（pt）：截断预算 = STATUS_WIDTH - 2*边距 - 圆点 - 间距
 // 只留极小 padding，其余宽度尽量用于把应用名多显示几位
 pub const STATUS_SIDE_PAD: f64 = 0.5;

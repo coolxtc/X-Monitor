@@ -2,7 +2,7 @@
 // stateful：持有同一个 NSMenu，update 只改 item title / 子项文本，让展开中的菜单实时重绘。
 
 use crate::autostart;
-use crate::config::{self, Settings};
+use crate::config::{self, Settings, StatusMode};
 use crate::i18n::{tr, Lang, Msg};
 use crate::layout;
 use crate::objc::{self, call0, call1, class, sel, AutoreleasePool, Id};
@@ -12,6 +12,7 @@ use std::process::Stdio;
 
 const FONT_SIZE: f64 = 13.0;
 const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
 
 // 设置子菜单项 tag
 const TAG_BATTERY: i64 = 1;
@@ -19,6 +20,11 @@ const TAG_STORAGE: i64 = 2;
 const TAG_AUTOSTART: i64 = 3;
 const TAG_LANG_ZH: i64 = 4;
 const TAG_LANG_EN: i64 = 5;
+const TAG_STATUS_ROTATE: i64 = 6;
+const TAG_STATUS_CPU: i64 = 7;
+const TAG_STATUS_MEM: i64 = 8;
+const TAG_STATUS_DOT: i64 = 9;
+const TAG_ALERT: i64 = 10;
 
 extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
@@ -113,6 +119,25 @@ extern "C" fn settings_action(_this: Id, _cmd: *const c_void, sender: Id) {
         TAG_LANG_EN => {
             config::set_lang(Lang::En);
         }
+        TAG_STATUS_ROTATE => {
+            config::set_status_mode(StatusMode::Rotate);
+        }
+        TAG_STATUS_CPU => {
+            config::set_status_mode(StatusMode::Cpu);
+        }
+        TAG_STATUS_MEM => {
+            config::set_status_mode(StatusMode::Memory);
+        }
+        TAG_STATUS_DOT => {
+            config::set_status_mode(StatusMode::Dot);
+        }
+        TAG_ALERT => {
+            let next = !cur.alert_enabled;
+            config::set_alert_enabled(next);
+            if next {
+                let _ = crate::notify::request_auth();
+            }
+        }
         _ => return,
     }
     crate::on_settings_changed();
@@ -156,6 +181,26 @@ extern "C" fn quit_app(_this: Id, _cmd: *const c_void, sender: Id) {
     }
 }
 
+// 点击应用子菜单的强制退出按钮：从 sender 取 representedObject (NSNumber pid) 后 SIGKILL
+extern "C" fn force_quit_app(_this: Id, _cmd: *const c_void, sender: Id) {
+    let obj = call0(sender, sel("representedObject"));
+    if obj.is_null() {
+        return;
+    }
+    let pid = objc::call_int_msg(obj, sel("intValue"));
+    if pid > 1 {
+        unsafe { kill(pid, SIGKILL) };
+    }
+}
+
+// 点击应用子菜单的复制进程详情按钮：从 sender 取 representedObject (NSString 应用名)
+extern "C" fn copy_details(_this: Id, _cmd: *const c_void, sender: Id) {
+    let obj = call0(sender, sel("representedObject"));
+    if let Some(name) = objc::ns_to_string(obj) {
+        crate::copy_app_details(&name);
+    }
+}
+
 fn register_target_class() -> Id {
     unsafe {
         let mut cls = objc::objc_getClass(c"XMonTarget".as_ptr());
@@ -167,8 +212,10 @@ fn register_target_class() -> Id {
                 eprintln!("[x-monitor] failed to allocate XMonTarget");
                 return std::ptr::null_mut();
             }
-            let methods: [(&str, extern "C" fn(Id, *const c_void, Id)); 7] = [
+            let methods: [(&str, extern "C" fn(Id, *const c_void, Id)); 9] = [
                 ("quitApp:", quit_app),
+                ("forceQuitApp:", force_quit_app),
+                ("copyDetails:", copy_details),
                 ("noop:", noop),
                 ("openActivity:", open_activity),
                 ("quitSelf:", quit_self),
@@ -205,6 +252,11 @@ struct SettingsItems {
     autostart: Id,
     lang_zh: Id,
     lang_en: Id,
+    status_rotate: Id,
+    status_cpu: Id,
+    status_mem: Id,
+    status_dot: Id,
+    alert: Id,
 }
 
 pub struct MenuBuilder {
@@ -230,8 +282,17 @@ impl MenuBuilder {
         let responds = if target.is_null() {
             false
         } else {
+            // 关键 action 全部注册成功才算 target 可用（退出/强制退出/复制详情/设置）
             unsafe {
-                objc::class_respondsToSelector(objc::object_getClass(target), sel("quitApp:"))
+                let cls = objc::object_getClass(target);
+                [
+                    "quitApp:",
+                    "forceQuitApp:",
+                    "copyDetails:",
+                    "settingsAction:",
+                ]
+                .iter()
+                .all(|name| objc::class_respondsToSelector(cls, sel(name)))
             }
         };
         Self {
@@ -280,6 +341,33 @@ impl MenuBuilder {
         item
     }
 
+    // 返回 +1 NSMenuItem：复制进程详情
+    fn make_copy_item(&self, name: &str) -> Id {
+        let _pool = AutoreleasePool::new();
+        let lang = config::settings().lang;
+        let title = tr(lang, Msg::CopyDetails);
+        let item = objc::new_menu_item(title);
+        objc::set_monospace_title(item, title, FONT_SIZE);
+        call1(item, sel("setRepresentedObject:"), objc::str_to_ns(name));
+        call1(item, sel("setTarget:"), self.target);
+        call1(item, sel("setAction:"), sel("copyDetails:") as Id);
+        item
+    }
+
+    // 返回 +1 NSMenuItem：强制退出应用
+    fn make_force_quit_item(&self, pid: i32, name: &str) -> Id {
+        let _pool = AutoreleasePool::new();
+        let lang = config::settings().lang;
+        let title = format!("{} {}", tr(lang, Msg::ForceQuitVerb), name);
+        let item = objc::new_menu_item(&title);
+        objc::set_monospace_title(item, &title, FONT_SIZE);
+        let num = objc::call_int_to_obj(class("NSNumber"), sel("numberWithInt:"), pid);
+        call1(item, sel("setRepresentedObject:"), num);
+        call1(item, sel("setTarget:"), self.target);
+        call1(item, sel("setAction:"), sel("forceQuitApp:") as Id);
+        item
+    }
+
     // 设置子项：带 tag 的可勾选菜单项，返回 +1
     fn make_settings_item(&self, title: &str, tag: i64) -> Id {
         let _pool = AutoreleasePool::new();
@@ -301,6 +389,30 @@ impl MenuBuilder {
         add_item(submenu, battery);
         let storage = self.make_settings_item(tr(lang, Msg::ShowStorage), TAG_STORAGE);
         add_item(submenu, storage);
+
+        let sep = call0(class("NSMenuItem"), sel("separatorItem"));
+        call1(submenu, sel("addItem:"), sep);
+
+        // 状态栏显示分组标题（禁用，不可点）
+        let status_heading_title = tr(lang, Msg::StatusBarMode);
+        let status_heading = objc::new_menu_item(status_heading_title);
+        objc::set_monospace_title(status_heading, status_heading_title, FONT_SIZE);
+        objc::call_bool(status_heading, sel("setEnabled:"), 0);
+        add_item(submenu, status_heading);
+        let status_rotate = self.make_settings_item(tr(lang, Msg::StatusRotate), TAG_STATUS_ROTATE);
+        add_item(submenu, status_rotate);
+        let status_cpu = self.make_settings_item(tr(lang, Msg::StatusCpu), TAG_STATUS_CPU);
+        add_item(submenu, status_cpu);
+        let status_mem = self.make_settings_item(tr(lang, Msg::MemoryPressure), TAG_STATUS_MEM);
+        add_item(submenu, status_mem);
+        let status_dot = self.make_settings_item(tr(lang, Msg::StatusDot), TAG_STATUS_DOT);
+        add_item(submenu, status_dot);
+
+        let sep = call0(class("NSMenuItem"), sel("separatorItem"));
+        call1(submenu, sel("addItem:"), sep);
+
+        let alert = self.make_settings_item(tr(lang, Msg::NotifyAlert), TAG_ALERT);
+        add_item(submenu, alert);
 
         let sep = call0(class("NSMenuItem"), sel("separatorItem"));
         call1(submenu, sel("addItem:"), sep);
@@ -333,6 +445,11 @@ impl MenuBuilder {
                 autostart: autostart_item,
                 lang_zh,
                 lang_en,
+                status_rotate,
+                status_cpu,
+                status_mem,
+                status_dot,
+                alert,
             },
         )
     }
@@ -349,6 +466,11 @@ impl MenuBuilder {
             (items.autostart, autostart::is_enabled()),
             (items.lang_zh, cfg.lang == Lang::Zh),
             (items.lang_en, cfg.lang == Lang::En),
+            (items.status_rotate, cfg.status_mode == StatusMode::Rotate),
+            (items.status_cpu, cfg.status_mode == StatusMode::Cpu),
+            (items.status_mem, cfg.status_mode == StatusMode::Memory),
+            (items.status_dot, cfg.status_mode == StatusMode::Dot),
+            (items.alert, cfg.alert_enabled),
         ];
         for (item, on) in states {
             let state: i64 = if on { 1 } else { 0 };
@@ -374,8 +496,12 @@ impl MenuBuilder {
         }
         let sep = call0(class("NSMenuItem"), sel("separatorItem"));
         call1(submenu, sel("addItem:"), sep);
+        let copy = self.make_copy_item(&app.name);
+        add_item(submenu, copy);
         let quit = self.make_quit_item(app.main_pid, &app.name);
         add_item(submenu, quit);
+        let force_quit = self.make_force_quit_item(app.main_pid, &app.name);
+        add_item(submenu, force_quit);
         (submenu, top_items, item_texts)
     }
 

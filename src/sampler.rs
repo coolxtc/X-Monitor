@@ -1,8 +1,8 @@
 // 采样与聚合核心：libproc 直读，稳态每进程 1 次 syscall（rusage）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config;
 use crate::i18n::{tr, Lang, Msg};
@@ -187,9 +187,71 @@ pub struct AppStat {
     pub net_out: f64,  // B/s
 }
 
+// 近 1 分钟峰值：某应用在窗口内出现过的最高 CPU 占用
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeakInfo {
+    pub name: String,
+    pub cpu: f64,
+}
+
+// 峰值滚动窗口时长与入选阈值（低于阈值不值得展示）
+const PEAK_WINDOW: Duration = Duration::from_secs(60);
+const PEAK_MIN_CPU: f64 = 1.0;
+
+// 采样帧滚动窗口：每帧记录当轮全部 app 的 (name, cpu)
+struct PeakWindow {
+    samples: VecDeque<(Instant, Vec<(String, f64)>)>,
+}
+
+impl PeakWindow {
+    fn new() -> Self {
+        Self {
+            samples: VecDeque::new(),
+        }
+    }
+
+    // 记录当前帧并淘汰超出窗口的旧帧，返回窗口内历史最高的 app
+    fn record(&mut self, now: Instant, apps: &[AppStat]) -> Option<PeakInfo> {
+        let frame: Vec<(String, f64)> = apps.iter().map(|a| (a.name.clone(), a.cpu)).collect();
+        self.samples.push_back((now, frame));
+        // 用 saturating_duration_since 避免时钟回拨/异常时 Instant 减法 panic
+        while let Some((t, _)) = self.samples.front() {
+            if now.saturating_duration_since(*t) > PEAK_WINDOW {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        // 窗口内逐帧逐 app 取历史最大 CPU，再取全局最高者
+        let mut best: Option<PeakInfo> = None;
+        for (_, frame) in &self.samples {
+            for (name, cpu) in frame {
+                if !cpu.is_finite() {
+                    continue;
+                }
+                let better = match &best {
+                    Some(b) => *cpu > b.cpu,
+                    None => true,
+                };
+                if better {
+                    best = Some(PeakInfo {
+                        name: name.clone(),
+                        cpu: *cpu,
+                    });
+                }
+            }
+        }
+        match best {
+            Some(p) if p.cpu >= PEAK_MIN_CPU => Some(p),
+            _ => None,
+        }
+    }
+}
+
 pub struct Snapshot {
     pub apps: Vec<AppStat>,
     pub system: Option<AppStat>,
+    pub peak: Option<PeakInfo>, // 近 1 分钟峰值应用（无数据或低于阈值时为 None）
     pub total_procs: usize,
     pub has_cpu: bool,
     pub mem: MemInfo,
@@ -267,6 +329,7 @@ pub struct Aggregator {
     last_sample: Option<Instant>,
     host_cpu: sysload::HostCpu,
     title_idx: usize, // 状态栏轮播索引（前3名 CPU 占用者）
+    peak: PeakWindow, // 近 1 分钟峰值滚动窗口
 }
 
 impl Aggregator {
@@ -277,6 +340,7 @@ impl Aggregator {
             last_sample: None,
             host_cpu: sysload::HostCpu::new(),
             title_idx: 0,
+            peak: PeakWindow::new(),
         }
     }
 
@@ -550,6 +614,12 @@ impl Aggregator {
             .iter()
             .position(|a| a.name == SYSTEM_APP)
             .map(|i| ranked.remove(i));
+        // 峰值窗口在 system 移出之后记录，避免「系统/后台」挤占应用峰值
+        let peak = if has_cpu {
+            self.peak.record(now, &ranked)
+        } else {
+            None
+        };
         let mem = meminfo::read();
         // 整机 CPU 使用率（决定状态栏指示点闪烁频率）
         let sys_cpu = self.host_cpu.usage();
@@ -558,6 +628,7 @@ impl Aggregator {
         Snapshot {
             apps: ranked,
             system,
+            peak,
             total_procs: pids.len(),
             has_cpu,
             mem,
@@ -578,30 +649,98 @@ impl Snapshot {
             let sampling = tr(lang, Msg::Sampling);
             return (sampling.to_string(), objc::fit_font_size(sampling));
         }
-        // 状态栏轮播：只轮播 CPU≥10% 的 app（低占用不值得显示）；
-        // 若全部低于 10%，固定显示最高的一个
-        let mut top: Vec<&AppStat> = self.apps.iter().filter(|a| a.cpu >= 10.0).collect();
-        top.sort_by(|a, b| {
-            b.cpu
-                .partial_cmp(&a.cpu)
+        match self.settings.status_mode {
+            // 轮播模式：只轮播 CPU≥10% 的 app（低占用不值得显示）；
+            // 若全部低于 10%，固定显示最高的一个
+            config::StatusMode::Rotate => {
+                let mut top: Vec<&AppStat> = self.apps.iter().filter(|a| a.cpu >= 10.0).collect();
+                top.sort_by(|a, b| {
+                    b.cpu
+                        .partial_cmp(&a.cpu)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                if top.is_empty() {
+                    top = self.apps.iter().collect();
+                    top.sort_by(|a, b| {
+                        b.cpu
+                            .partial_cmp(&a.cpu)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    top.truncate(1);
+                } else {
+                    top.truncate(3);
+                }
+                let idx = self.title_idx.min(top.len().saturating_sub(1));
+                match top.get(idx) {
+                    Some(a) => objc::fit_status_name(&a.name, &format!(" {:.0}%", a.cpu)),
+                    None => ("0%".to_string(), objc::fit_font_size("0%")),
+                }
+            }
+            // 整机 CPU 模式：固定显示整机占用百分比
+            config::StatusMode::Cpu => {
+                let text = format!("CPU {:.0}%", self.sys_cpu);
+                let size = objc::fit_font_size(&text);
+                (text, size)
+            }
+            // 内存模式：显示「内存 + 压力档位」
+            config::StatusMode::Memory => {
+                let text = format!(
+                    "{} {}",
+                    tr(lang, Msg::MemShort),
+                    meminfo::level_name(self.mem.pressure_state, self.mem.pressure_free, lang)
+                );
+                let size = objc::fit_font_size(&text);
+                (text, size)
+            }
+            // 仅圆点模式：无文本，宽度收窄
+            config::StatusMode::Dot => (String::new(), layout::STATUS_FONT_SIZE_MAX),
+        }
+    }
+
+    // 状态栏项宽度：仅圆点模式收窄为圆点加点击余量，其余模式固定宽
+    pub fn status_width(&self) -> f64 {
+        match self.settings.status_mode {
+            config::StatusMode::Dot => layout::STATUS_WIDTH_DOT,
+            _ => layout::STATUS_WIDTH,
+        }
+    }
+
+    // 状态栏悬停提示：第一行整机 CPU + 内存摘要，第二行当前最高应用 + 1 分钟峰值应用
+    pub fn tooltip_text(&self) -> String {
+        let lang = self.settings.lang;
+        if !self.has_cpu {
+            return format!("X-Monitor · {}", tr(lang, Msg::Sampling));
+        }
+        let level = meminfo::level_name(self.mem.pressure_state, self.mem.pressure_free, lang);
+        let line1 = format!(
+            "X-Monitor · CPU {:.1}% · {} {:.1}/{:.1}G ({})",
+            self.sys_cpu,
+            tr(lang, Msg::MemShort),
+            self.mem.used_gb,
+            self.mem.physical_gb,
+            level
+        );
+        // 最高应用必须按 CPU 取最大值：apps 顺序受用户排序偏好影响，不能取首项
+        let top_str = match self.apps.iter().max_by(|a, b| {
+            a.cpu
+                .partial_cmp(&b.cpu)
                 .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        if top.is_empty() {
-            top = self.apps.iter().collect();
-            top.sort_by(|a, b| {
-                b.cpu
-                    .partial_cmp(&a.cpu)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            top.truncate(1);
-        } else {
-            top.truncate(3);
-        }
-        let idx = self.title_idx.min(top.len().saturating_sub(1));
-        match top.get(idx) {
-            Some(a) => objc::fit_status_name(&a.name, &format!(" {:.0}%", a.cpu)),
-            None => ("0%".to_string(), objc::fit_font_size("0%")),
-        }
+        }) {
+            Some(a) => format!("{} {:.1}%", a.name, a.cpu),
+            None => "-".to_string(),
+        };
+        let peak_str = match &self.peak {
+            Some(p) => format!("{} {:.1}%", p.name, p.cpu),
+            None => "-".to_string(),
+        };
+        let line2 = format!(
+            "{}: {} · {}: {}",
+            tr(lang, Msg::TopApp),
+            top_str,
+            tr(lang, Msg::PeakLabel),
+            peak_str
+        );
+        format!("{}\n{}", line1, line2)
     }
 
     // 仅测试引用：返回状态栏文本（界面走 title_size 同时拿字号）
@@ -677,6 +816,16 @@ impl Snapshot {
         let disk_sum = udisk + sdisk;
         let net_cell = rate_cell(net_sum);
         let disk_cell = rate_cell(disk_sum);
+        // 整机负载行下方固定插入一条 1 分钟峰值行（无峰值时显示 "-"）
+        let peak_row = match &self.peak {
+            Some(p) => format!(
+                "\t{} {}\t{:.1}%",
+                tr(lang, Msg::PeakLabel),
+                truncate(&p.name, PEAK_NAME_W),
+                p.cpu
+            ),
+            None => format!("\t{}\t-", tr(lang, Msg::PeakLabel)),
+        };
         let overall_mem = if self.mem.used_gb > 0.0 {
             format!("{:.2}G", self.mem.used_gb)
         } else {
@@ -691,6 +840,7 @@ impl Snapshot {
             net_cell,
             disk_cell
         )));
+        rows.push(Row::Text(peak_row));
         rows.push(Row::Sep);
         // 内存详情看板（对应活动监视器内存面板）
         rows.push(Row::Text(tr(lang, Msg::MemorySection).to_string()));
@@ -726,6 +876,8 @@ impl Snapshot {
 }
 
 const NAME_W: usize = 24; // 按显示宽度：面板加宽后可显示更长名字
+                          // 峰值行应用名显示格数：中文标签 10 格 + 空格 + 13 格 = 24 格，不超过名称列约 26 格
+const PEAK_NAME_W: usize = 13;
 
 fn char_width(c: char) -> usize {
     let u = c as u32;
@@ -770,7 +922,7 @@ fn memory_kb(footprint_bytes: u64, resident_kb: u64) -> u64 {
     }
 }
 
-fn human_mem(kb: u64) -> String {
+pub fn human_mem(kb: u64) -> String {
     if kb >= 1024 * 1024 {
         format!("{:.2}G", kb as f64 / 1024.0 / 1024.0)
     } else if kb >= 1024 {
@@ -1014,6 +1166,7 @@ mod tests {
         Snapshot {
             apps,
             system: None,
+            peak: None,
             total_procs,
             has_cpu: true,
             mem: MemInfo {
@@ -1035,6 +1188,8 @@ mod tests {
                 show_battery: true,
                 show_storage: true,
                 lang: Lang::Zh,
+                status_mode: config::StatusMode::Rotate,
+                alert_enabled: false,
             },
         }
     }
@@ -1111,7 +1266,7 @@ mod tests {
     fn render_rows_keeps_fixed_shape() {
         let snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         let rows = snap.render_rows();
-        assert_eq!(rows.iter().filter(|r| !matches!(r, Row::Sep)).count(), 31);
+        assert_eq!(rows.iter().filter(|r| !matches!(r, Row::Sep)).count(), 32);
         assert_eq!(
             rows.iter().filter(|r| matches!(r, Row::Header(_))).count(),
             1
@@ -1133,7 +1288,7 @@ mod tests {
         assert_eq!(app_idxs, vec![0]);
         assert_eq!(
             rows.iter().filter(|r| matches!(r, Row::Text(_))).count(),
-            (layout::APP_ROWS - 1) + 3 + 3 // 占位应用行 + 用户/系统/整机合计 + 三个看板标题
+            (layout::APP_ROWS - 1) + 3 + 3 + 1 // 占位应用行 + 用户/系统/整机合计 + 三个看板标题 + 峰值行
         );
         assert_eq!(
             rows.iter().filter(|r| matches!(r, Row::Mem(_))).count(),
@@ -1279,5 +1434,234 @@ mod tests {
         ]);
         snap.title_idx = 2;
         assert_eq!(snap.title(), "B 7%"); // 仅 1 项时索引钳到 0
+    }
+
+    // 构造峰值窗口测试用的 app 列表
+    fn peak_frame(apps: &[(&str, f64)]) -> Vec<AppStat> {
+        apps.iter()
+            .map(|(name, cpu)| sample_app(name, *cpu, 0, 1, 0.0, 0.0))
+            .collect()
+    }
+
+    #[test]
+    fn peak_window_keeps_window_max_and_evicts_old_frames() {
+        let mut w = PeakWindow::new();
+        let t0 = Instant::now();
+        // 第一帧 Safari 冲到 60%，第二帧回落；窗口内仍应保留 Safari 60%
+        let r1 = w.record(t0, &peak_frame(&[("Safari", 60.0), ("Chrome", 5.0)]));
+        assert_eq!(
+            r1,
+            Some(PeakInfo {
+                name: "Safari".to_string(),
+                cpu: 60.0
+            })
+        );
+        let r2 = w.record(
+            t0 + Duration::from_secs(10),
+            &peak_frame(&[("Safari", 10.0), ("Chrome", 30.0)]),
+        );
+        assert_eq!(
+            r2,
+            Some(PeakInfo {
+                name: "Safari".to_string(),
+                cpu: 60.0
+            })
+        );
+        // 跨帧取最大：新一帧 Chrome 更高时切换到 Chrome
+        let r3 = w.record(
+            t0 + Duration::from_secs(20),
+            &peak_frame(&[("Safari", 1.0), ("Chrome", 80.0)]),
+        );
+        assert_eq!(
+            r3,
+            Some(PeakInfo {
+                name: "Chrome".to_string(),
+                cpu: 80.0
+            })
+        );
+        // 推到 81s：t0 / +10s / +20s 三帧距 now 都超过 60s 被淘汰，只剩当前帧
+        let t_late = t0 + Duration::from_secs(81);
+        let r4 = w.record(t_late, &peak_frame(&[("Safari", 20.0)]));
+        assert_eq!(
+            r4,
+            Some(PeakInfo {
+                name: "Safari".to_string(),
+                cpu: 20.0
+            })
+        );
+        assert_eq!(w.samples.len(), 1);
+        // 当前帧也过期后只剩新帧，低于 1% 返回 None
+        let r5 = w.record(
+            t_late + Duration::from_secs(61),
+            &peak_frame(&[("Safari", 0.5)]),
+        );
+        assert_eq!(r5, None);
+        assert_eq!(w.samples.len(), 1);
+    }
+
+    #[test]
+    fn peak_window_filters_low_cpu_and_empty_apps() {
+        let t0 = Instant::now();
+        // 全部低于 1% 返回 None
+        let mut w = PeakWindow::new();
+        assert_eq!(w.record(t0, &peak_frame(&[("A", 0.9), ("B", 0.5)])), None);
+        // 空 app 列表返回 None，仍记入一帧保证窗口推进
+        assert_eq!(w.record(t0 + Duration::from_secs(1), &[]), None);
+        // 恰好等于 1% 视为达到阈值
+        assert_eq!(
+            w.record(t0 + Duration::from_secs(2), &peak_frame(&[("A", 1.0)])),
+            Some(PeakInfo {
+                name: "A".to_string(),
+                cpu: 1.0
+            })
+        );
+        // 全新窗口直接喂空列表也返回 None
+        let mut empty = PeakWindow::new();
+        assert_eq!(empty.record(t0, &[]), None);
+    }
+
+    #[test]
+    fn render_rows_show_peak_line_in_both_languages() {
+        let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
+        // 无峰值时显示占位 "-"
+        let rows = snap.render_rows();
+        assert!(rows
+            .iter()
+            .any(|r| matches!(r, Row::Text(t) if t == "\t1 分钟峰值\t-")));
+
+        snap.peak = Some(PeakInfo {
+            name: "Chrome".to_string(),
+            cpu: 92.4,
+        });
+        let rows = snap.render_rows();
+        let line = rows
+            .iter()
+            .find_map(|r| match r {
+                Row::Text(t) if t.contains("1 分钟峰值") => Some(t.clone()),
+                _ => None,
+            })
+            .expect("缺少中文峰值行");
+        assert!(line.contains("1 分钟峰值 Chrome"));
+        assert!(line.contains("92.4%"));
+        assert_eq!(line.matches('\t').count(), 2);
+        // 峰值行位于整机负载行之后
+        let idx_total = rows
+            .iter()
+            .position(|r| matches!(r, Row::Text(t) if t.contains("整机负载")))
+            .expect("缺少整机负载行");
+        let idx_peak = rows
+            .iter()
+            .position(|r| matches!(r, Row::Text(t) if t.contains("1 分钟峰值")))
+            .expect("缺少峰值行");
+        assert!(idx_peak > idx_total);
+
+        snap.settings.lang = Lang::En;
+        let rows = snap.render_rows();
+        let line = rows
+            .iter()
+            .find_map(|r| match r {
+                Row::Text(t) if t.contains("1m Peak") => Some(t.clone()),
+                _ => None,
+            })
+            .expect("缺少英文峰值行");
+        assert!(line.contains("1m Peak Chrome"));
+        assert!(line.contains("92.4%"));
+
+        // 英文无峰值占位
+        snap.peak = None;
+        let rows = snap.render_rows();
+        assert!(rows
+            .iter()
+            .any(|r| matches!(r, Row::Text(t) if t == "\t1m Peak\t-")));
+    }
+
+    #[test]
+    fn title_size_follows_status_mode() {
+        let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
+        snap.sys_cpu = 43.7;
+
+        // 整机 CPU 模式
+        snap.settings.status_mode = config::StatusMode::Cpu;
+        let (text, size) = snap.title_size();
+        assert_eq!(text, "CPU 44%");
+        assert_eq!(size, objc::fit_font_size("CPU 44%"));
+
+        // 内存模式：内核档位 1=正常
+        snap.settings.status_mode = config::StatusMode::Memory;
+        let (text, _) = snap.title_size();
+        assert_eq!(text, "内存 正常");
+        snap.settings.lang = Lang::En;
+        let (text, _) = snap.title_size();
+        assert_eq!(text, "Mem Normal");
+        // 内核档位 4=紧张
+        snap.settings.lang = Lang::Zh;
+        snap.mem.pressure_state = 4;
+        assert_eq!(snap.title_size().0, "内存 紧张");
+        snap.settings.lang = Lang::En;
+        assert_eq!(snap.title_size().0, "Mem Critical");
+
+        // 仅圆点模式：空串 + 最大字号
+        snap.settings.status_mode = config::StatusMode::Dot;
+        assert_eq!(
+            snap.title_size(),
+            (String::new(), layout::STATUS_FONT_SIZE_MAX)
+        );
+
+        // 无 CPU 基线时仍返回采集中文案（优先于模式分支）
+        let mut sampling = sample_snap(vec![]);
+        sampling.settings.status_mode = config::StatusMode::Dot;
+        sampling.has_cpu = false;
+        assert_eq!(sampling.title_size().0, "采集中…");
+    }
+
+    #[test]
+    fn status_width_narrows_only_in_dot_mode() {
+        let mut snap = sample_snap(vec![]);
+        for mode in [
+            config::StatusMode::Rotate,
+            config::StatusMode::Cpu,
+            config::StatusMode::Memory,
+        ] {
+            snap.settings.status_mode = mode;
+            assert_eq!(snap.status_width(), layout::STATUS_WIDTH);
+        }
+        snap.settings.status_mode = config::StatusMode::Dot;
+        assert_eq!(snap.status_width(), layout::STATUS_WIDTH_DOT);
+    }
+
+    #[test]
+    fn tooltip_text_summarizes_cpu_top_and_peak() {
+        let mut snap = sample_snap(vec![
+            // 首项不是 CPU 最高者，验证 top 按 CPU 取最大而非取首项
+            sample_app("Low", 5.0, 0, 1, 0.0, 0.0),
+            sample_app("Chrome", 42.5, 0, 1, 0.0, 0.0),
+        ]);
+        snap.sys_cpu = 43.7;
+        snap.peak = Some(PeakInfo {
+            name: "Safari".to_string(),
+            cpu: 88.8,
+        });
+        let zh = snap.tooltip_text();
+        assert!(zh.contains("CPU 43.7%"));
+        assert!(zh.contains("内存 12.0/16.0G (正常)"));
+        assert!(zh.contains("最高: Chrome 42.5%"));
+        assert!(zh.contains("1 分钟峰值: Safari 88.8%"));
+        assert_eq!(zh.lines().count(), 2);
+
+        snap.settings.lang = Lang::En;
+        let en = snap.tooltip_text();
+        assert!(en.contains("CPU 43.7%"));
+        assert!(en.contains("Mem 12.0/16.0G (Normal)"));
+        assert!(en.contains("Top: Chrome 42.5%"));
+        assert!(en.contains("1m Peak: Safari 88.8%"));
+
+        // 无峰值时显示 "-"
+        snap.peak = None;
+        assert!(snap.tooltip_text().contains("1m Peak: -"));
+        // 采样中（无 CPU 基线）
+        snap.has_cpu = false;
+        assert_eq!(snap.tooltip_text(), "X-Monitor · Sampling…");
+        snap.settings.lang = Lang::Zh;
+        assert_eq!(snap.tooltip_text(), "X-Monitor · 采集中…");
     }
 }

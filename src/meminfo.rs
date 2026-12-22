@@ -278,8 +278,8 @@ impl MemInfo {
     }
 }
 
-// state 为内核压力档位；未知时按空闲百分比兜底分档
-fn level_name(state: u64, free_percent: u64, lang: crate::i18n::Lang) -> &'static str {
+// state 为内核压力档位；未知时按空闲百分比兜底分档（状态栏内存模式与通知共用）
+pub fn level_name(state: u64, free_percent: u64, lang: crate::i18n::Lang) -> &'static str {
     use crate::i18n::{tr, Msg};
     match state {
         PRESSURE_STATE_NORMAL => tr(lang, Msg::Normal),

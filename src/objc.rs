@@ -525,8 +525,13 @@ pub fn set_status_text(button: Id, text: &str, font_size: f64) {
     call1(button, sel("setAttributedTitle:"), s);
     release(s);
 
-    // 预算已扣掉左右保底边距与圆点占位，x 最小就是 SIDE_PAD（不能再按 2pt 钳，否则满预算文本会被右移溢出）
-    let x = ((crate::layout::STATUS_WIDTH - size.w) / 2.0).max(0.0);
+    // 预算已扣掉左右保底边距与圆点占位，x 最小就是 SIDE_PAD（不能再按 2pt 钳，否则满预算文本会被右移溢出）；
+    // 「仅圆点」模式 title 为空、状态栏项收窄到 STATUS_WIDTH_DOT，圆点直接在窄项内居中
+    let x = if text.is_empty() {
+        ((crate::layout::STATUS_WIDTH_DOT - DOT_SIZE) / 2.0).max(0.0)
+    } else {
+        ((crate::layout::STATUS_WIDTH - size.w) / 2.0).max(0.0)
+    };
 
     if let Some(dot) = DOT_LAYER.get() {
         // 关掉隐式动画：文字是瞬时切换，圆点不能慢半拍滑过去
@@ -782,6 +787,37 @@ pub fn defaults_set_string(key: &str, value: &str) {
         str_to_ns(value),
         str_to_ns(key),
     );
+}
+
+// 设置视图的悬停提示（状态栏按钮 tooltip）
+pub fn set_tooltip(view: Id, text: &str) {
+    let _pool = AutoreleasePool::new();
+    call1(view, sel("setToolTip:"), str_to_ns(text));
+}
+
+// 写入系统剪贴板（纯文本）
+pub fn set_clipboard(text: &str) {
+    let _pool = AutoreleasePool::new();
+    type VoidFn = unsafe extern "C" fn(Id, Sel);
+    let clear: VoidFn = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+    let pb = call0(class("NSPasteboard"), sel("generalPasteboard"));
+    if pb.is_null() {
+        return;
+    }
+    unsafe { clear(pb, sel("clearContents")) };
+    call2(
+        pb,
+        sel("setString:forType:"),
+        str_to_ns(text),
+        str_to_ns("public.utf8-plain-text"),
+    );
+}
+
+// 调整状态栏项长度（「仅圆点」模式收窄占位，其余模式固定 STATUS_WIDTH）
+pub fn set_status_item_length(item: Id, width: f64) {
+    type F = unsafe extern "C" fn(Id, Sel, f64);
+    let f: F = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+    unsafe { f(item, sel("setLength:"), width) };
 }
 
 // 返回 +1 NSMenuItem

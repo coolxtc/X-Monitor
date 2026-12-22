@@ -2,6 +2,7 @@
 // 架构：CFRunLoopTimer 在主线程定时采样（单次 ~10ms）+ 更新菜单栏标题。
 // 纯 C API + AppKit FFI，零 Objective-C 类注册（target 类除外），零 GCD，零 crate 依赖。
 
+mod alert;
 mod autostart;
 mod battery;
 mod config;
@@ -10,15 +11,18 @@ mod layout;
 mod meminfo;
 mod menu;
 mod netinfo;
+mod notify;
 mod objc;
 mod sampler;
 mod storage;
 mod sysload;
 
+use i18n::{tr, Msg};
 use objc::{call0, call1, call1ll, class, sel, AutoreleasePool};
 use sampler::{Aggregator, Row};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::time::Instant;
 
 type CFRunLoopRef = *mut c_void;
 type CFRunLoopTimerRef = *mut c_void;
@@ -52,11 +56,14 @@ struct AppState {
     last_snap: Option<sampler::Snapshot>, // 缓存最近一次采样，供点击排序立即重排
     status_item: usize,
     timer: usize,
-    last_title: String,  // 当前状态栏文字（未变时跳过 setAttributedTitle）
-    last_font_size: f64, // 与 last_title 对应的字号（文字相同但字号变化也要刷新）
-    idle_ticks: u32,     // 自适应降频：空闲连续计数（5s→10s）
-    menu_open: bool,     // 菜单是否展开：展开时随每次采样原地更新菜单项，关闭时跳过重建
-    menu_has_data: bool, // 菜单里是否已写入过含 CPU 数据的快照（首轮基线全 0，需补一次刷新）
+    last_title: String,       // 当前状态栏文字（未变时跳过 setAttributedTitle）
+    last_font_size: f64,      // 与 last_title 对应的字号（文字相同但字号变化也要刷新）
+    last_tooltip: String,     // 当前悬停提示（未变时跳过 setToolTip:）
+    last_width: f64,          // 当前状态栏项宽度（「仅圆点」模式会收窄）
+    idle_ticks: u32,          // 自适应降频：空闲连续计数（5s→10s）
+    menu_open: bool,          // 菜单是否展开：展开时随每次采样原地更新菜单项，关闭时跳过重建
+    menu_has_data: bool,      // 菜单里是否已写入过含 CPU 数据的快照（首轮基线全 0，需补一次刷新）
+    alert: alert::AlertState, // 高负载通知状态机（默认关闭，连续超限才通知）
 }
 
 // 所有访问都发生在主线程（timer 回调、菜单点击/展开回调、main 初始化）
@@ -106,6 +113,8 @@ fn tick(state: &mut AppState) -> f64 {
     let item = state.status_item as *mut c_void;
     let snap = state.agg.sample();
     let (title, font_size) = snap.title_size();
+    let width = snap.status_width();
+    let tooltip = snap.tooltip_text();
     let total_cpu: f64 = snap.apps.iter().map(|a| a.cpu).sum::<f64>()
         + snap.system.as_ref().map(|s| s.cpu).unwrap_or(0.0);
     if !state.menu_builder.has_menu() {
@@ -121,10 +130,34 @@ fn tick(state: &mut AppState) -> f64 {
         state.menu_has_data = snap.has_cpu;
     }
     let sys_cpu = snap.sys_cpu;
+    let has_cpu = snap.has_cpu;
+    let settings = snap.settings;
+    let mem_state = snap.mem.pressure_state;
+    let mem_free = snap.mem.pressure_free;
     // 缓存本次采样：点击表头排序时用它立即重排刷新
     state.last_snap = Some(snap);
 
-    apply_status_text(state, &title, font_size, sys_cpu);
+    apply_status(state, &title, font_size, width, &tooltip, sys_cpu);
+
+    // 高负载通知（默认关闭）：连续 3 个采样点超限才发，同类通知 30 分钟冷却
+    if settings.alert_enabled {
+        if has_cpu {
+            if let Some(kind) = state.alert.observe(sys_cpu, mem_state, Instant::now()) {
+                let body = match kind {
+                    alert::AlertKind::Cpu => {
+                        tr(settings.lang, Msg::AlertCpu).replace("{v}", &format!("{:.1}", sys_cpu))
+                    }
+                    alert::AlertKind::Memory => tr(settings.lang, Msg::AlertMem).replace(
+                        "{v}",
+                        meminfo::level_name(mem_state, mem_free, settings.lang),
+                    ),
+                };
+                let _ = notify::send("X-Monitor", &body);
+            }
+        }
+    } else {
+        state.alert.reset();
+    }
     total_cpu
 }
 
@@ -177,16 +210,64 @@ fn apply_settings() {
         };
         snap.settings = settings;
         let (title, font_size) = snap.title_size();
+        let width = snap.status_width();
+        let tooltip = snap.tooltip_text();
         let has_cpu = snap.has_cpu;
         let menu = state.menu_builder.build(snap);
         let item = state.status_item as *mut c_void;
         call1(item, sel("setMenu:"), menu);
         objc::release(menu);
         let sys_cpu = snap.sys_cpu;
-        apply_status_text(state, &title, font_size, sys_cpu);
+        apply_status(state, &title, font_size, width, &tooltip, sys_cpu);
         state.menu_has_data = has_cpu;
         schedule_next_fire(state, idle_interval(state));
         objc::setup_main_menu(settings.lang);
+    });
+}
+
+fn rate_text(bytes_per_sec: f64) -> String {
+    if bytes_per_sec >= 1.0 {
+        sampler::human_rate(bytes_per_sec)
+    } else {
+        "-".to_string()
+    }
+}
+
+// 纯文本进程详情：应用汇总行 + 主进程 PID + CPU 最高的子进程（供「复制进程详情」写入剪贴板）
+fn app_details(app: &sampler::AppStat) -> String {
+    let mut out = format!(
+        "{}  CPU {:.1}%  Mem {}  Proc {}p  Net {}  Disk {}",
+        app.name,
+        app.cpu,
+        sampler::human_mem(app.mem_kb),
+        app.count,
+        rate_text(app.net_rate()),
+        rate_text(app.disk_rate()),
+    );
+    if app.main_pid > 1 {
+        out.push_str(&format!("  PID {}", app.main_pid));
+    }
+    for (cpu, _mem, comm) in &app.tops {
+        out.push_str(&format!("\n  {}  {:.1}%", comm, cpu));
+    }
+    out
+}
+
+// 应用子菜单「复制进程详情」：按应用名从最近一次快照取数据写入剪贴板
+pub fn copy_app_details(name: &str) {
+    let _pool = AutoreleasePool::new();
+    STATE.with(|cell| {
+        let guard = cell.borrow();
+        let Some(state) = guard.as_ref() else {
+            return;
+        };
+        let Some(snap) = state.last_snap.as_ref() else {
+            return;
+        };
+        let Some(app) = snap.apps.iter().find(|a| a.name == name) else {
+            return;
+        };
+        objc::set_clipboard(&app_details(app));
     });
 }
 
@@ -252,20 +333,37 @@ unsafe extern "C" fn timer_callback(_timer: CFRunLoopTimerRef, _info: *mut c_voi
     });
 }
 
-// 刷新状态栏：文字变化时设置文本（菜单栏项一次重排约 3.4ms，避免高频调用）；
-// 圆点呼吸由独立的 CALayer + Core Animation 动画驱动，这里只同步周期与颜色。
-fn apply_status_text(state: &mut AppState, title: &str, font_size: f64, sys_cpu: f64) {
+// 刷新状态栏：宽度/文字/悬停提示各自未变时跳过对应调用（菜单栏项一次重排约 3.4ms，
+// 避免高频调用）；圆点呼吸由独立的 CALayer + Core Animation 动画驱动，这里只同步周期与颜色。
+fn apply_status(
+    state: &mut AppState,
+    title: &str,
+    font_size: f64,
+    width: f64,
+    tooltip: &str,
+    sys_cpu: f64,
+) {
     objc::refresh_dot_color();
     objc::update_breath_period(sysload::breath_period(sys_cpu));
-    if state.last_title == title && (state.last_font_size - font_size).abs() < f64::EPSILON {
+    let item = state.status_item as *mut c_void;
+    if (state.last_width - width).abs() > f64::EPSILON {
+        objc::set_status_item_length(item, width);
+        state.last_width = width;
+    }
+    let button = call0(item, sel("button"));
+    if button.is_null() {
         return;
     }
-    let button = call0(state.status_item as *mut c_void, sel("button"));
-    if !button.is_null() {
+    if state.last_title != title || (state.last_font_size - font_size).abs() >= f64::EPSILON {
         objc::set_status_text(button, title, font_size);
         state.last_title.clear();
         state.last_title.push_str(title);
         state.last_font_size = font_size;
+    }
+    if state.last_tooltip != tooltip {
+        objc::set_tooltip(button, tooltip);
+        state.last_tooltip.clear();
+        state.last_tooltip.push_str(tooltip);
     }
 }
 
@@ -289,6 +387,18 @@ fn main() {
             return;
         }
 
+        // 通知自测：裸二进制（未打包 .app）自动降级为 available=false，不触发授权弹窗
+        if std::env::args().any(|a| a == "--notify-test") {
+            let _pool = AutoreleasePool::new();
+            eprintln!("[notify-test] available={}", notify::available());
+            eprintln!("[notify-test] request_auth={}", notify::request_auth());
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            let ok = notify::send("X-Monitor", "X-Monitor test notification / 测试通知");
+            eprintln!("[notify-test] send={}", ok);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            return;
+        }
+
         // 自检模式：验证 target-action 链路 + 菜单构建（含子菜单）
         if std::env::args().any(|a| a == "--selftest") {
             let _pool = AutoreleasePool::new();
@@ -296,9 +406,10 @@ fn main() {
             eprintln!("[selftest] target 响应 quitApp:: {}", mb.selftest());
             let cfg = config::settings();
             eprintln!(
-                "[selftest] 配置: 显示电池={} 显示存储={} 语言={:?}",
-                cfg.show_battery, cfg.show_storage, cfg.lang
+                "[selftest] 配置: 显示电池={} 显示存储={} 语言={:?} 状态栏={:?} 高负载通知={}",
+                cfg.show_battery, cfg.show_storage, cfg.lang, cfg.status_mode, cfg.alert_enabled
             );
+            eprintln!("[selftest] 通知可用={}", notify::available());
             eprintln!("[selftest] 开机自启可用={}", autostart::available());
             let mut agg = sampler::Aggregator::new();
             let snap = agg.sample();
@@ -320,6 +431,10 @@ fn main() {
         let app = call0(class("NSApplication"), sel("sharedApplication"));
         call1ll(app, sel("setActivationPolicy:"), 1);
         objc::setup_main_menu(config::settings().lang);
+        // 通知提醒默认关闭；已开启时启动即确认授权（幂等，不重复弹窗）
+        if config::settings().alert_enabled {
+            let _ = notify::request_auth();
+        }
 
         let bar = call0(class("NSStatusBar"), sel("systemStatusBar"));
         // 固定宽度：轮播不同应用名时状态栏项宽度不变，避免其他图标左右跳动
@@ -337,9 +452,12 @@ fn main() {
                 timer: 0,
                 last_title: String::new(),
                 last_font_size: 0.0,
+                last_tooltip: String::new(),
+                last_width: 0.0,
                 idle_ticks: 0,
                 menu_open: false,
                 menu_has_data: false,
+                alert: alert::AlertState::new(),
             });
         });
 
@@ -371,5 +489,36 @@ fn main() {
         });
 
         call0(app, sel("run"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_details_formats_summary_tops_and_pid() {
+        let app = sampler::AppStat {
+            name: "Chrome".to_string(),
+            cpu: 12.34,
+            mem_kb: 1024 * 1024 * 2,
+            count: 5,
+            main_pid: 4321,
+            tops: vec![(50.0, 100, "Chrome Helper".to_string())],
+            io_read: 0.0,
+            io_write: 0.0,
+            net_in: 2048.0,
+            net_out: 0.0,
+        };
+        let text = app_details(&app);
+        assert!(text.starts_with("Chrome  CPU 12.3%  Mem 2.00G  Proc 5p  Net 2K  Disk -  PID 4321"));
+        assert!(text.contains("\n  Chrome Helper  50.0%"));
+        // 无主进程（main_pid=0）时不写 PID 行
+        let no_pid = sampler::AppStat {
+            main_pid: 0,
+            tops: vec![],
+            ..app
+        };
+        assert!(!app_details(&no_pid).contains("PID"));
     }
 }
