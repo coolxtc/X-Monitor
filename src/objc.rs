@@ -152,7 +152,7 @@ extern "C" {
 
 // 状态栏圆点（●）几何（pt）：8x8 圆，紧贴文字左侧，随文本重新居中
 const DOT_SIZE: f64 = 8.0;
-const DOT_GAP: f64 = 5.0;
+const DOT_GAP: f64 = 4.0;
 const DOT_Y: f64 = 7.4; // 菜单栏项高 24pt：button.layer 的 y 轴向下，顶边 7.4pt 时圆心与 11pt 文字像素重心齐平
 
 #[repr(C)]
@@ -305,14 +305,15 @@ pub fn refresh_dot_color() {
 }
 
 // 设置呼吸周期（秒，一亮一灭为一轮）：duration 半程 + autoreverses 做无限往返，
-// 缓入缓出时序函数让两端自然停顿（呼吸感）。周期变化 <0.05s 不重建动画，避免相位跳变。
+// 缓入缓出时序函数让两端自然停顿（呼吸感）。周期变化 <0.12s 不重建动画：
+// 采样值小幅波动时不打断当前呼吸、不重置相位；负载明显变化才换节奏。
 pub fn update_breath_period(period: f64) {
     let Some(dot) = DOT_LAYER.get() else { return };
     let dot = *dot as Id;
     let period = period.max(0.2);
     {
         let mut guard = DOT_PERIOD.lock().unwrap_or_else(|e| e.into_inner());
-        if (*guard - period).abs() < 0.05 {
+        if (*guard - period).abs() < 0.12 {
             return;
         }
         *guard = period;
@@ -406,7 +407,8 @@ pub fn set_status_text(button: Id, text: &str) {
     call1(button, sel("setAttributedTitle:"), s);
     release(s);
 
-    let x = ((crate::layout::STATUS_WIDTH - size.w) / 2.0).max(2.0);
+    // 预算已扣掉左右保底边距与圆点占位，x 最小就是 SIDE_PAD（不能再按 2pt 钳，否则满预算文本会被右移溢出）
+    let x = ((crate::layout::STATUS_WIDTH - size.w) / 2.0).max(0.0);
 
     if let Some(dot) = DOT_LAYER.get() {
         // 关掉隐式动画：文字是瞬时切换，圆点不能慢半拍滑过去

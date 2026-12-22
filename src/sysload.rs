@@ -76,16 +76,29 @@ pub fn usage_from_ticks(prev: [u32; 4], cur: [u32; 4]) -> f64 {
     (value.clamp(0.0, 99.9) * 10.0).round() / 10.0
 }
 
-// 呼吸周期（秒，亮→灭→亮算一轮）：整机 CPU 0~5% 时为 3.0s，100% 时 1.0s，中间线性收窄。
-// 比 RunCat 的硬切闪烁慢很多倍：低频呼吸配合透明度渐变，人眼容易分辨快慢且不刺眼。
+// 呼吸周期（秒，亮→灭→亮算一轮）。整机 CPU 使用率在多核机器上日常只有 10%~40%，
+// 若 5%~100% 线性映射，日常区间周期几乎不变、快慢难以分辨。改为在常用区间拉满：
+//   ≤3%  → 3.0s（很慢的呼吸）
+//   3%~35% → 线性加快到 1.0s（日常负载都能明显分辨）
+//   35%~100% → 继续加快到 0.8s（重载急促）
 pub const BREATH_PERIOD_SLOW: f64 = 3.0;
 pub const BREATH_PERIOD_FAST: f64 = 1.0;
+pub const BREATH_PERIOD_FULL: f64 = 0.8;
+const BREATH_LIGHT_USAGE: f64 = 3.0;
+const BREATH_MID_USAGE: f64 = 35.0;
 // ● 最暗时的透明度（呼吸谷底）：不完全消失，保留一点存在感
 pub const BREATH_MIN_ALPHA: f64 = 0.15;
 
 pub fn breath_period(usage: f64) -> f64 {
-    let t = ((usage - 5.0) / 95.0).clamp(0.0, 1.0);
-    BREATH_PERIOD_SLOW - (BREATH_PERIOD_SLOW - BREATH_PERIOD_FAST) * t
+    if usage <= BREATH_LIGHT_USAGE {
+        return BREATH_PERIOD_SLOW;
+    }
+    if usage <= BREATH_MID_USAGE {
+        let t = (usage - BREATH_LIGHT_USAGE) / (BREATH_MID_USAGE - BREATH_LIGHT_USAGE);
+        return BREATH_PERIOD_SLOW - (BREATH_PERIOD_SLOW - BREATH_PERIOD_FAST) * t;
+    }
+    let t = ((usage - BREATH_MID_USAGE) / (100.0 - BREATH_MID_USAGE)).clamp(0.0, 1.0);
+    BREATH_PERIOD_FAST - (BREATH_PERIOD_FAST - BREATH_PERIOD_FULL) * t
 }
 
 #[cfg(test)]
@@ -117,13 +130,17 @@ mod tests {
     fn breath_period_shortens_with_load() {
         let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "got {}, want {}", got, want);
         near(breath_period(0.0), 3.0);
-        near(breath_period(5.0), 3.0);
-        near(breath_period(100.0), 1.0);
-        // 中点线性：52.5% → 约 2.0s
-        near(breath_period(52.5), 2.0);
+        near(breath_period(3.0), 3.0);
+        // 日常区间拉满：20% → 约 2.02s，30% → 约 1.28s，35% → 1.0s
+        near(breath_period(3.0 + 32.0 * 0.5), 2.0);
+        assert!((breath_period(20.0) - 1.94).abs() < 0.05);
+        assert!((breath_period(30.0) - 1.31).abs() < 0.05);
+        near(breath_period(35.0), 1.0);
+        // 重载继续加快到 0.8s
+        near(breath_period(100.0), 0.8);
         // 超出范围夹紧
         near(breath_period(-10.0), 3.0);
-        near(breath_period(250.0), 1.0);
+        near(breath_period(250.0), 0.8);
         // 单调不增
         let mut last = breath_period(0.0);
         for i in 1..=100 {

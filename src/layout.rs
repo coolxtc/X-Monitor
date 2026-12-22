@@ -11,7 +11,8 @@ pub const STATUS_WIDTH: f64 = 128.0;
 // 状态栏文本字号（pt）：比系统菜单栏默认 13pt 小一号，同样宽度能多显示几个字
 pub const STATUS_FONT_SIZE: f64 = 11.0;
 // 状态栏文本左右保底边距（pt）：截断预算 = STATUS_WIDTH - 2*边距 - 圆点 - 间距
-pub const STATUS_SIDE_PAD: f64 = 6.0;
+// 只留极小 padding，其余宽度尽量用于把应用名多显示几位
+pub const STATUS_SIDE_PAD: f64 = 0.5;
 
 pub struct Column {
     pub title: Msg,
