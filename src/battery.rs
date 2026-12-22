@@ -73,9 +73,10 @@ impl BatteryInfo {
         if !self.valid {
             return vec!["电池: 不可用".to_string()];
         }
+        // 三栏布局（与内存看板同 tabStops）：左=电池/最大容量，中=电源/循环次数，右=温度
         vec![
-            format!("电池: {}%    电源: {}", self.percent, self.source),
-            format!("最大容量: {}%    循环次数: {}    温度: {:.1}°C",
+            format!("电池: {}%\t电源: {}", self.percent, self.source),
+            format!("最大容量: {}%\t循环次数: {}\t温度: {:.1}°C",
                 self.max_capacity, self.cycles, self.temp_c),
         ]
     }

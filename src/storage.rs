@@ -68,10 +68,10 @@ impl StorageInfo {
         let filled = ((self.used_pct / 100.0) * 16.0).round() as usize;
         let filled = filled.min(16);
         let bar = format!("{}{}", "▰".repeat(filled), "▱".repeat(16 - filled));
+        // 三栏布局（与内存看板同 tabStops）：左=百分比，中=具体数值，右=进度条
         vec![
-            format!("储存: {:.1}% 已使用", self.used_pct),
-            format!("{:.1} GB / {:.1} GB", self.used_gb, self.total_gb),
-            bar,
+            format!("储存: {:.1}% 已使用\t{:.1} GB / {:.1} GB\t{}",
+                self.used_pct, self.used_gb, self.total_gb, bar),
         ]
     }
 }

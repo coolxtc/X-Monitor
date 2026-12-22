@@ -535,13 +535,21 @@ impl Snapshot {
         if !self.has_cpu {
             return format!("{}采集中…", warn);
         }
-        // 状态栏轮播 CPU 前3（不受面板排序键影响）：每次采样切一个
-        let mut top: Vec<&AppStat> = self.apps.iter().collect();
+        // 状态栏轮播：只轮播 CPU≥10% 的 app（低占用不值得显示）；
+        // 若全部低于 10%，固定显示最高的一个
+        let mut top: Vec<&AppStat> = self.apps.iter().filter(|a| a.cpu >= 10.0).collect();
         top.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+        if top.is_empty() {
+            top = self.apps.iter().collect();
+            top.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+            top.truncate(1);
+        } else {
+            top.truncate(3);
+        }
         let idx = self.title_idx.min(top.len().saturating_sub(1));
         match top.get(idx) {
-            Some(a) if a.cpu > 1.0 => format!("{}{} {:.0}%", warn, truncate(&a.name, 10), a.cpu),
-            _ => format!("{}0%", warn),
+            Some(a) => format!("{}{} {:.0}%", warn, truncate(&a.name, 10), a.cpu),
+            None => format!("{}0%", warn),
         }
     }
 
@@ -596,6 +604,7 @@ impl Snapshot {
         lines.push("电池状态".to_string());
         lines.extend(self.batt.render_lines());
         lines.push(SEP.to_string());
+        lines.push("存储状态".to_string());
         lines.extend(self.storage.render_lines());
         lines.push(SEP.to_string());
         lines.push(OPEN_ACTIVITY.to_string());

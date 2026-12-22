@@ -158,11 +158,15 @@ fn parse_line(line: &str) -> (&str, objc::Sel) {
 }
 
 fn is_mem_line(line: &str) -> bool {
+    // 内存/电池/存储看板都用同一套三栏 tabStops
     line.starts_with("内存压力:")
         || line.starts_with("\t物理内存:")
         || line.starts_with("\t已使用内存:")
         || line.starts_with("\t已缓存文件:")
         || line.starts_with("\t已用交换:")
+        || line.starts_with("电池:")
+        || line.starts_with("最大容量:")
+        || line.starts_with("储存:")
 }
 
 impl MenuBuilder {
