@@ -136,13 +136,13 @@ extern "C" {
 
 // 给菜单项设置等宽字体 + 固定 tab stops（按像素定位列，中英混排也精确对齐）
 pub fn set_monospace_title(item: Id, text: &str, size: f64) {
-    // 表格行：bar / name / CPU / 内存 / 进程 / 网络 / 磁盘
-    set_title_with_tabs(item, text, size, &[0.0, 58.0, 246.0, 318.0, 382.0, 440.0, 500.0]);
+    // 表格行：bar / name / CPU / 内存 / 进程 / 网络 / 磁盘（13pt 字号，列宽相应放大）
+    set_title_with_tabs(item, text, size, &[0.0, 64.0, 268.0, 348.0, 418.0, 484.0, 550.0]);
 }
 
 pub fn set_mem_title(item: Id, text: &str, size: f64) {
     // 内存看板：左栏(压力) / 中栏(物理·已用·缓存·交换) / 右栏(App·联动·压缩)
-    set_title_with_tabs(item, text, size, &[0.0, 210.0, 425.0]);
+    set_title_with_tabs(item, text, size, &[0.0, 230.0, 465.0]);
 }
 
 fn set_title_with_tabs(item: Id, text: &str, size: f64, locations: &[f64]) {

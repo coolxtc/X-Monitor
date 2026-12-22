@@ -6,13 +6,16 @@ use crate::sampler::{Snapshot, HEADER_PREFIX, MORE_PREFIX, OPEN_ACTIVITY, QUIT_S
 use std::ffi::c_void;
 
 // 表头列位置（与 objc.rs 的 tabStops 一一对应）：bar / name / CPU / 内存 / 进程 / 网络 / 磁盘
+// 列 x = 数据行 tabStops + 26px 补偿：
+// 数据行用 setAttributedTitle（菜单栏 text 区有左缩进），表头用 setView（AppKit 重置 view origin），
+// 故偏移必须加在每个 cell 的相对 x 上（实测 26px 才与数据列对齐）
 const HEADER_COLS: [(f64, f64); 6] = [
-    (70.0, 176.0),  // 应用（+12px 补偿 NSTextField 左 inset，与数据名对齐）
-    (246.0, 72.0),  // CPU
-    (318.0, 64.0),  // 内存
-    (382.0, 58.0),  // 进程
-    (440.0, 60.0),  // 网络
-    (500.0, 70.0),  // 磁盘
+    (75.0, 193.0),  // 应用
+    (279.0, 69.0),  // CPU
+    (359.0, 59.0),  // 内存
+    (429.0, 55.0),  // 进程
+    (495.0, 55.0),  // 网络
+    (561.0, 59.0),  // 磁盘
 ];
 
 static HEADER_LABELS: std::sync::OnceLock<std::sync::Mutex<[usize; 6]>> = std::sync::OnceLock::new();
@@ -191,7 +194,7 @@ impl MenuBuilder {
         unsafe {
             let title = format!("退出 {}", name);
             let item = objc::new_menu_item(&title);
-            objc::set_monospace_title(item, &title, 12.0);
+            objc::set_monospace_title(item, &title, 13.0);
             let num = objc::call_int_to_obj(class("NSNumber"), sel("numberWithInt:"), pid);
             call1(item, sel("setRepresentedObject:"), num);
             call1(item, sel("setTarget:"), self.target);
@@ -209,7 +212,7 @@ impl MenuBuilder {
             for (cpu, _rss, comm) in &app.tops {
                 let text = format!("{}  {:.1}%", comm, cpu);
                 let sub_item = objc::new_menu_item(&text);
-                objc::set_monospace_title(sub_item, &text, 11.0);
+                objc::set_monospace_title(sub_item, &text, 12.0);
                 call1(sub_item, sel("setTarget:"), self.target);
                 objc::call_with_sel(sub_item, sel("setAction:"), sel("noop:"));
                 call1(submenu, sel("addItem:"), sub_item);
@@ -239,19 +242,25 @@ impl MenuBuilder {
                     || footer
                     || line.starts_with("共 ")
                     || line.starts_with("内存压力")
-                    || line.starts_with("\t已缓存")
-                    || line.starts_with("\tApp 内存")
-                    || line == "内存详情";
-                let size = if footer { 10.0 } else if is_compact { 10.5 } else { 12.0 };
+                    || line == "内存详情"
+                    || line == "电池状态"
+                    || line.starts_with("电池:")
+                    || line.starts_with("电源:")
+                    || line.starts_with("最大容量:")
+                    || line.starts_with("循环次数:")
+                    || line.starts_with("温度:");
+                let size = if footer { 11.0 } else if is_compact { 11.5 } else { 13.0 };
                 let (text, action) = parse_line(line);
                 let item = objc::new_menu_item(text);
 
                 if line.starts_with(HEADER_PREFIX) {
                     // 表头容器：整行拦截点击（点空白也不关菜单）
+                    // 注意：setView: 后 AppKit 会重置 view 的 origin，
+                    // 所以对齐偏移加在每个 cell 的相对 x 上（见 HEADER_COLS）
                     let container = objc::init_with_frame(
                         call0(cell_cls as Id, sel("alloc")),
                         sel("initWithFrame:"),
-                        objc::CGRect { x: 0.0, y: 0.0, w: 580.0, h: 20.0 },
+                        objc::CGRect { x: 0.0, y: 0.0, w: 660.0, h: 20.0 },
                     );
                     let ivar = objc::class_getInstanceVariable(cell_cls as Id, c"col".as_ptr());
                     objc::object_setIvar(container, ivar, 0usize as Id);
@@ -270,7 +279,7 @@ impl MenuBuilder {
                         let label = objc::make_label_with_size(
                             &texts[idx],
                             objc::CGRect { x: 0.0, y: 0.0, w, h: 20.0 },
-                            11.0,
+                            12.0,
                         );
                         objc::call_obj_msg(cell, sel("addSubview:"), label);
                         objc::call_obj_msg(container, sel("addSubview:"), cell);
@@ -279,7 +288,7 @@ impl MenuBuilder {
                     let _ = HEADER_LABELS.set(std::sync::Mutex::new(labels));
                     objc::call_obj_msg(item, sel("setView:"), container);
                 } else if is_mem_line(line) {
-                    objc::set_mem_title(item, text, 10.5);
+                    objc::set_mem_title(item, text, 11.5);
                 } else {
                     objc::set_monospace_title(item, text, size);
                 }
@@ -322,7 +331,7 @@ impl MenuBuilder {
                         }
                     }
                 } else if is_mem_line(line) {
-                    objc::set_mem_title(item, text, 10.5);
+                    objc::set_mem_title(item, text, 11.5);
                 } else {
                     objc::set_monospace_title(item, text, size);
                 }

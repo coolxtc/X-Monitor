@@ -92,12 +92,9 @@ pub fn sort_apps(apps: &mut [AppStat]) {
             SortKey::Cpu => b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal),
             SortKey::Mem => b.rss_kb.cmp(&a.rss_kb),
             SortKey::Count => b.count.cmp(&a.count),
-            SortKey::Disk => (b.io_read + b.io_write)
-                .partial_cmp(&(a.io_read + a.io_write))
-                .unwrap_or(std::cmp::Ordering::Equal),
-            SortKey::Net => (b.net_in + b.net_out)
-                .partial_cmp(&(a.net_in + a.net_out))
-                .unwrap_or(std::cmp::Ordering::Equal),
+            // 与显示口径一致：有瞬时速率用速率，否则用累计值（显示逻辑见 render_lines）
+            SortKey::Disk => b.disk_value().partial_cmp(&a.disk_value()).unwrap_or(std::cmp::Ordering::Equal),
+            SortKey::Net => b.net_value().partial_cmp(&a.net_value()).unwrap_or(std::cmp::Ordering::Equal),
         };
         ord.then_with(|| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal))
     });
@@ -209,6 +206,18 @@ pub struct ProcMeta {
     comm: String,
 }
 
+impl AppStat {
+    // 网络显示值：有瞬时速率(>100B/s)用速率，否则用累计（与 render_lines 一致）
+    pub fn net_value(&self) -> f64 {
+        let rate = self.net_in + self.net_out;
+        if rate > 100.0 { rate } else { self.net_total as f64 }
+    }
+    pub fn disk_value(&self) -> f64 {
+        let rate = self.io_read + self.io_write;
+        if rate > 100.0 { rate } else { self.io_total as f64 }
+    }
+}
+
 pub struct AppStat {
     pub name: String,
     pub cpu: f64,
@@ -230,6 +239,7 @@ pub struct Snapshot {
     pub total_procs: usize,
     pub has_cpu: bool,
     pub mem: MemInfo,
+    pub batt: crate::battery::BatteryInfo,
     pub history: Vec<f64>, // 最近 N 次的总 CPU 采样
     pub alert: bool,       // 是否处于告警状态
 }
@@ -504,6 +514,7 @@ impl Aggregator {
             total_procs: pids.len(),
             has_cpu,
             mem,
+            batt: crate::battery::read(),
             history: self.history.clone(),
             alert,
         }
@@ -545,21 +556,9 @@ impl Snapshot {
         let scale = self.apps.iter().map(|a| a.cpu).fold(25.0, f64::max);
         let limit = 14;
         for a in self.apps.iter().take(limit) {
-            // 有速率显示速率，无速率显示累计（不带前缀，直接数值）
-            let net = if a.net_in + a.net_out > 100.0 {
-                human_rate(a.net_in + a.net_out)
-            } else if a.net_total > 0 {
-                human_rate(a.net_total as f64)
-            } else {
-                "·".to_string()
-            };
-            let disk = if a.io_read + a.io_write > 100.0 {
-                human_rate(a.io_read + a.io_write)
-            } else if a.io_total > 0 {
-                human_rate(a.io_total as f64)
-            } else {
-                "·".to_string()
-            };
+            // 显示口径与排序口径统一（net_value/disk_value）
+            let net = if a.net_value() > 0.0 { human_rate(a.net_value()) } else { "·".to_string() };
+            let disk = if a.disk_value() > 0.0 { human_rate(a.disk_value()) } else { "·".to_string() };
             lines.push(format!(
                 "{}\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
                 mini_bar(a.cpu / scale),
@@ -585,7 +584,9 @@ impl Snapshot {
         lines.push("内存详情".to_string());
         lines.extend(self.mem.render_lines());
         lines.push(SEP.to_string());
-        lines.push(format!("共 {} 进程 · CPU 双采样 · 内存 RSS", self.total_procs));
+        lines.push("电池状态".to_string());
+        lines.extend(self.batt.render_lines());
+        lines.push(SEP.to_string());
         lines.push(OPEN_ACTIVITY.to_string());
         lines.push(QUIT_SELF.to_string());
         lines

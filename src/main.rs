@@ -2,6 +2,7 @@
 // 架构：CFRunLoopTimer 在主线程定时采样（单次 ~10ms）+ 更新菜单栏标题。
 // 纯 C API + AppKit FFI，零 Objective-C 类注册，零 GCD，零 crate 依赖。
 
+mod battery;
 mod meminfo;
 mod menu;
 mod netinfo;
