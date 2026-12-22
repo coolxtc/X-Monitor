@@ -1,8 +1,7 @@
-// 界面布局唯一来源：列名、排序列、表头像素位置、tabStops。
-// 采样渲染（sampler）、菜单构建（menu）、富文本排版（objc）都从这里取常量。
+// 界面布局唯一来源：列名、排序列/排序键、表头像素位置、tabStops。
+// 采样渲染（sampler）、菜单构建（menu）、富文本排版（objc）、配置（config）都从这里取常量/类型。
 
 use crate::i18n::Msg;
-use crate::sampler::SortKey;
 
 pub const APP_ROWS: usize = 14;
 
@@ -17,25 +16,171 @@ pub const STATUS_FONT_SIZE_MIN: f64 = 9.0;
 // 只留极小 padding，其余宽度尽量用于把应用名多显示几位
 pub const STATUS_SIDE_PAD: f64 = 0.5;
 
+// 表头容器尺寸（pt）与表头文字相对数据列的右移偏移
+pub const HEADER_WIDTH: f64 = 660.0;
+pub const HEADER_HEIGHT: f64 = 20.0;
+// 表头文字起点比数据列起点右移 11pt（COLUMNS[i].x == TABLE_TABS[i + 1] + HEADER_TEXT_OFFSET）
+pub const HEADER_TEXT_OFFSET: f64 = 11.0;
+
+// 排序键：表头点击直接切换
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortKey {
+    Cpu,
+    Mem,
+    Count,
+    Disk,
+    Net,
+}
+
+impl SortKey {
+    pub fn from_index(i: usize) -> Option<Self> {
+        COLUMNS.get(i).and_then(|c| c.sort)
+    }
+
+    // 偏好设置持久化用的稳定标识
+    pub fn as_name(self) -> &'static str {
+        match self {
+            SortKey::Cpu => "cpu",
+            SortKey::Mem => "mem",
+            SortKey::Count => "count",
+            SortKey::Disk => "disk",
+            SortKey::Net => "net",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "cpu" => Some(SortKey::Cpu),
+            "mem" => Some(SortKey::Mem),
+            "count" => Some(SortKey::Count),
+            "disk" => Some(SortKey::Disk),
+            "net" => Some(SortKey::Net),
+            _ => None,
+        }
+    }
+}
+
+// 排序方向：默认降序（大的在前），再点同一列取反
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDir {
+    Asc,
+    Desc,
+}
+
+impl SortDir {
+    pub fn as_name(self) -> &'static str {
+        match self {
+            SortDir::Asc => "asc",
+            SortDir::Desc => "desc",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "asc" => Some(SortDir::Asc),
+            "desc" => Some(SortDir::Desc),
+            _ => None,
+        }
+    }
+
+    pub fn arrow(self) -> &'static str {
+        match self {
+            SortDir::Asc => "↑",
+            SortDir::Desc => "↓",
+        }
+    }
+}
+
 pub struct Column {
     pub title: Msg,
     pub sort: Option<SortKey>,
-    // 表头 view 内相对位置：x/w（menu.rs 的 HEADER_COLS）
+    // 表头 view 内相对位置：x/w
     pub x: f64,
     pub w: f64,
 }
-
-// 列顺序即表头顺序；表头相对数据行整体右移（setView 后 AppKit 重置 origin，偏移加在 cell 相对 x 上）
-pub const COLUMNS: [Column; 6] = [
-    Column { title: Msg::ColApp, sort: None, x: 75.0, w: 193.0 },
-    Column { title: Msg::ColCpu, sort: Some(SortKey::Cpu), x: 279.0, w: 69.0 },
-    Column { title: Msg::ColMem, sort: Some(SortKey::Mem), x: 359.0, w: 59.0 },
-    Column { title: Msg::ColProc, sort: Some(SortKey::Count), x: 429.0, w: 55.0 },
-    Column { title: Msg::ColNet, sort: Some(SortKey::Net), x: 495.0, w: 55.0 },
-    Column { title: Msg::ColDisk, sort: Some(SortKey::Disk), x: 561.0, w: 59.0 },
-];
 
 // 数据行（应用表格）tabStops：bar / name / CPU / 内存 / 进程 / 网络 / 磁盘
 pub const TABLE_TABS: [f64; 7] = [0.0, 64.0, 268.0, 348.0, 418.0, 484.0, 550.0];
 // 内存/电池/存储看板 tabStops：左 / 中 / 右
 pub const BOARD_TABS: [f64; 3] = [0.0, 230.0, 465.0];
+
+// 列顺序即表头顺序；表头相对数据行整体右移（setView 后 AppKit 重置 origin，偏移加在 cell 相对 x 上）。
+// 列起点由数据列 tabStop + HEADER_TEXT_OFFSET 推导，改 TABLE_TABS 时表头自动跟随。
+pub const COLUMNS: [Column; 6] = [
+    Column {
+        title: Msg::ColApp,
+        sort: None,
+        x: TABLE_TABS[1] + HEADER_TEXT_OFFSET,
+        w: 193.0,
+    },
+    Column {
+        title: Msg::ColCpu,
+        sort: Some(SortKey::Cpu),
+        x: TABLE_TABS[2] + HEADER_TEXT_OFFSET,
+        w: 69.0,
+    },
+    Column {
+        title: Msg::ColMem,
+        sort: Some(SortKey::Mem),
+        x: TABLE_TABS[3] + HEADER_TEXT_OFFSET,
+        w: 59.0,
+    },
+    Column {
+        title: Msg::ColProc,
+        sort: Some(SortKey::Count),
+        x: TABLE_TABS[4] + HEADER_TEXT_OFFSET,
+        w: 55.0,
+    },
+    Column {
+        title: Msg::ColNet,
+        sort: Some(SortKey::Net),
+        x: TABLE_TABS[5] + HEADER_TEXT_OFFSET,
+        w: 55.0,
+    },
+    Column {
+        title: Msg::ColDisk,
+        sort: Some(SortKey::Disk),
+        x: TABLE_TABS[6] + HEADER_TEXT_OFFSET,
+        w: 59.0,
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_columns_fit_within_header_width() {
+        let mut prev_end = 0.0;
+        for (i, col) in COLUMNS.iter().enumerate() {
+            assert!(col.x >= prev_end, "col {} overlaps previous", i);
+            assert!(col.x + col.w <= HEADER_WIDTH, "col {} overflow", i);
+            prev_end = col.x + col.w;
+        }
+    }
+
+    #[test]
+    fn sort_names_roundtrip_for_persistence() {
+        for key in [
+            SortKey::Cpu,
+            SortKey::Mem,
+            SortKey::Count,
+            SortKey::Disk,
+            SortKey::Net,
+        ] {
+            assert_eq!(SortKey::from_name(key.as_name()), Some(key));
+        }
+        assert_eq!(SortKey::from_name("unknown"), None);
+        assert_eq!(
+            SortDir::from_name(SortDir::Asc.as_name()),
+            Some(SortDir::Asc)
+        );
+        assert_eq!(
+            SortDir::from_name(SortDir::Desc.as_name()),
+            Some(SortDir::Desc)
+        );
+        assert_eq!(SortDir::from_name(""), None);
+        assert_eq!(SortDir::Asc.arrow(), "↑");
+        assert_eq!(SortDir::Desc.arrow(), "↓");
+    }
+}

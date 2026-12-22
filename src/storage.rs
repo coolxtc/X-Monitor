@@ -1,4 +1,4 @@
-// 存储状态：statfs("/System/Volumes/Data") 数据卷，纯 FFI 零子进程
+// 存储状态：statfs 数据卷 /System/Volumes/Data，失败回退根卷 /，纯 FFI 零子进程
 // 注意：链接的是 legacy `statfs` ABI（i16/i16 开头 + 8 字节 long 字段），不是 INODE64 新布局。
 // 缓冲区按 legacy struct statfs 完整大小 2168 字节分配，不依赖当前内核实际写入长度；
 // 改动布局前先对照 /usr/include/sys/mount.h 实测 sizeof/offset。
@@ -50,23 +50,34 @@ pub struct StorageInfo {
     pub valid: bool,
 }
 
-pub fn read() -> StorageInfo {
+// 单卷 statfs；返回失败或 f_blocks 为 0 视为无效
+fn statfs_volume(path: *const std::ffi::c_char) -> Option<StorageInfo> {
     let mut s = StatFs::zeroed();
-    let path = c"/System/Volumes/Data".as_ptr();
     let ret = unsafe { statfs(path, &mut s as *mut StatFs as *mut c_void) };
     if ret != 0 || s.f_blocks == 0 {
-        return StorageInfo::default();
+        return None;
     }
     let gb = 1_000_000_000.0; // 十进制 GB，与活动监视器一致（500GB 盘）
     let total = s.f_blocks as f64 * s.f_bsize as f64 / gb;
     let free = s.f_bavail as f64 * s.f_bsize as f64 / gb;
     let used = total - free;
-    StorageInfo {
+    Some(StorageInfo {
         total_gb: total,
         used_gb: used,
-        used_pct: if total > 0.0 { used / total * 100.0 } else { 0.0 },
+        used_pct: if total > 0.0 {
+            used / total * 100.0
+        } else {
+            0.0
+        },
         valid: true,
-    }
+    })
+}
+
+pub fn read() -> StorageInfo {
+    // 非标准 APFS 布局/单卷系统下数据卷可能不存在，回退根卷
+    statfs_volume(c"/System/Volumes/Data".as_ptr())
+        .or_else(|| statfs_volume(c"/".as_ptr()))
+        .unwrap_or_default()
 }
 
 impl StorageInfo {
@@ -111,7 +122,7 @@ mod tests {
     #[test]
     fn invalid_storage_renders_placeholder() {
         let lines = StorageInfo::default().render_lines(Lang::Zh);
-        assert_eq!(lines, vec!["储存: 不可用".to_string()]);
+        assert_eq!(lines, vec!["存储: 不可用".to_string()]);
         let en = StorageInfo::default().render_lines(Lang::En);
         assert_eq!(en, vec!["Storage: N/A".to_string()]);
     }

@@ -58,13 +58,13 @@ defaults write com.echo.x-monitor XMonSortDir -string asc          # 排序方�
 
 | 指标 | 来源 | 说明 |
 |---|---|---|
-| CPU | `proc_pidinfo(PROC_PIDTASKINFO)` 的 `pti_total_user + pti_total_system` | 与上次采样做差，按进程组求和；单核满载约 100% |
-| 内存 | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_phys_footprint` | 与活动监视器「内存」列同口径（物理占用，含压缩/换出内存）；按应用汇总主进程 + 全部 helper；取不到时回退 `pti_resident_size`（RSS） |
-| 网络 | `nettop -P -L 0 -s 1 -J bytes_in,bytes_out`（常驻流式读取，每秒一块快照） | 按相邻快照的真实间隔差分得到每个 pid 的实时速率（B/s），按应用汇总；无流量显示 `-` |
+| CPU | `proc_pid_rusage(RUSAGE_INFO_V3)` 的 `ri_user_time + ri_system_time` | 与上次采样做差，按进程组求和；单核满载约 100%（每进程每轮仅 1 次 syscall） |
+| 内存 | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_phys_footprint` | 与活动监视器「内存」列同口径（物理占用，含压缩/换出内存）；按应用汇总主进程 + 全部 helper；取不到时回退 `ri_resident_size`（RSS） |
+| 网络 | 私有 `NetworkStatistics.framework`（`src/netstat_shim.c`，TCP/UDP source 字节计数，1s 刷新） | 按相邻快照的真实间隔差分得到每个 pid 的实时速率（B/s），按应用汇总；无流量显示 `-` |
 | 磁盘 | `proc_pid_rusage(RUSAGE_INFO_V3)` 的 `ri_diskio_bytesread/written` | 每次采样按距上次采样的真实间隔差分得到实时速率（B/s）；无活动显示 `-` |
 | 内存看板 | `host_statistics64` + `sysctlbyname` | App = 匿名 - 可清除；已用 = 匿名 + 联动 + 压缩；交换取 `vm.swapusage`；内存压力档位（正常/警告/紧张）取内核 `kern.memorystatus_vm_pressure_level`（与活动监视器同源），不展示百分数——`kern.memorystatus_level` 虽被 `memory_pressure` 称为 free percentage，但内核公式包含 active/inactive 与文件缓存，并非真正空闲 RAM |
-| 电池 | `ioreg -r -c AppleSmartBattery`（后台 30s 刷新） | 最大容量 = MaxCapacity / DesignCapacity；温度单位 1/100 °C |
-| 存储 | 旧版 `statfs("/System/Volumes/Data")` | 十进制 GB（与活动监视器一致），16 格进度条 |
+| 电池 | `ioreg -r -c AppleSmartBattery`（后台 30s 刷新） | 最大容量：Apple Silicon 上 `MaxCapacity` 为 0–100 百分比时取 `AppleRawMaxCapacity / DesignCapacity`，其余取 `MaxCapacity / DesignCapacity`；温度单位 1/100 °C |
+| 存储 | 旧版 `statfs("/System/Volumes/Data")`（失败回退 `statfs("/")`） | 十进制 GB（与活动监视器一致），16 格进度条 |
 | 整机 CPU | `host_statistics(HOST_CPU_LOAD_INFO)` | RunCat 同口径，0~100%（所有核心平均）；驱动呼吸圆点与「整机负载」行 |
 | 整机内存 | `host_statistics64`（与内存看板同一份 `MemInfo`） | 整机「已使用内存」= 匿名 + 联动 + 压缩；与下方内存看板一致，不是各应用 footprint 之和（后者相加会重复计入共享/压缩/换出而超过物理内存） |
 
@@ -80,7 +80,7 @@ defaults write com.echo.x-monitor XMonSortDir -string asc          # 排序方�
 ## 开发与自检
 
 ```bash
-cargo test                     # 48 个单元测试（解析、排序与偏好、配置解析、i18n、负载与呼吸节奏、渲染、FFI 结构体布局）
+cargo test                     # 56 个单元测试（解析、排序与偏好、配置解析、i18n、负载与呼吸节奏、渲染、FFI 结构体布局）
 cargo clippy --all-targets     # 静态检查（应 0 警告）
 
 # 打印一份菜单文本行，用于核对对齐与指标
@@ -95,8 +95,8 @@ cargo run -- --selftest
 ```
 CFRunLoopTimer（主线程，5s / 10s 空闲降频；菜单展开不提频）
   └─ Aggregator::sample()
-       ├─ libproc：proc_listallpids + proc_pidinfo(taskinfo) + proc_pid_rusage
-       ├─ netinfo::read()    ← 后台线程常驻 nettop 流式读取（1s 一块，差分算速率）
+       ├─ libproc：proc_listallpids + proc_pid_rusage（进程元数据用 proc_pidinfo/proc_pidpath）
+       ├─ netinfo::read()    ← 后台线程每秒从 NetworkStatistics shim 取快照（差分算速率）
        ├─ battery::read()    ← 后台线程 30s 刷新（ioreg 文本解析）
        ├─ meminfo::read()    ← host_statistics64 + sysctlbyname
        └─ storage::read()    ← statfs("/System/Volumes/Data")
@@ -115,32 +115,34 @@ CFRunLoopTimer（主线程，5s / 10s 空闲降频；菜单展开不提频）
 | `src/meminfo.rs` | 内存统计与交换空间的纯 FFI 采集 |
 | `src/storage.rs` | 数据卷容量采集（旧版 `statfs` ABI） |
 | `src/menu.rs` | 有状态 `MenuBuilder`、动态注册 ObjC target 类、表头点击排序、应用子菜单缓存、设置子菜单 |
-| `src/config.rs` | 用户配置（看板开关、语言）读写与 `NSUserDefaults` 持久化 |
+| `src/config.rs` | 用户配置（看板开关、语言、排序偏好）读写与 `NSUserDefaults` 持久化 |
 | `src/i18n.rs` | 中英文文案表（编译期静态表，零运行时分配） |
 | `src/autostart.rs` | 开机自启（`SMAppService.mainAppService`，dlopen 延迟加载，非 bundle 自动禁用） |
 | `src/objc.rs` | Objective-C runtime / AppKit 最小 FFI 封装、等宽字体与 tab stops 富文本标题、`NSUserDefaults` 辅助 |
-| `src/layout.rs` | 列定义、表头坐标、状态栏固定宽度、两类 tab stops（布局唯一来源） |
+| `src/layout.rs` | 列定义、排序键/方向、表头坐标与尺寸、状态栏固定宽度、两类 tab stops（布局唯一来源） |
 | `build.sh` | 组装并 ad-hoc 签名 `X-Monitor.app`（整体替换 bundle，避免覆盖运行中进程的旧 inode） |
 
 ### 设计要点
 
 - **零 Objective-C 源码**：通过 `objc_msgSend` 直接发消息；仅动态注册 `XMonTarget`（菜单 action + `NSMenuDelegate`）与 `XMonHeaderCellView`（表头点击）两个类，并做幂等注册。
-- **内存管理**：每轮刷新、每个富文本标题各自包一层 `AutoreleasePool`，`alloc/new` 得到的 +1 对象用完即 `release`；等宽字体与两组 `NSParagraphStyle` 属性字典全局缓存，只构建一次。
+- **内存管理**：每轮刷新、每个富文本标题各自包一层 `AutoreleasePool`，`alloc/new` 得到的 +1 对象用完即 `release`；等宽字体与两组 `NSParagraphStyle` 属性字典按字号全局缓存，进程生命周期内长期持有。
+- **设置变更延迟生效**：切换设置后通过主 run loop 的一次性定时器在菜单 tracking 之外重建菜单，而不是在菜单 action 里同步替换正在被 AppKit 跟踪的 `NSMenu`。
 - **按需刷新**：通过 `NSMenuDelegate` 跟踪菜单展开状态；展开时随每轮采样原地更新菜单项，不额外提高采样频率（保持 5s/10s 空闲降频）；关闭时跳过菜单重建（只更新状态栏标题）。
 - **固定状态栏宽度与自适应字号**：`layout::STATUS_WIDTH`（128pt）固定 `NSStatusItem` 长度，轮播时菜单栏图标不跳动；字号按文本实测宽度在 9~13pt 间自适应（`objc::fit_status_name` / `fit_font_size`）：短文本放大到 13pt 有效利用固定宽度，长文本缩小到 9pt 多显示几个字，9pt 仍放不下才按实际字形宽度测量截断加「…」。左右仅保留极小保底边距（`layout::STATUS_SIDE_PAD` = 0.5pt）、圆点间距 4pt。
 - **负载呼吸圆点**：`●` 是挂在状态栏按钮 `layer` 上的独立 `CALayer` 圆点（8pt），用 `CABasicAnimation` 对 `opacity` 做 `1.0 ↔ 0.15`、`autoreverses`、`easeInEaseOut`、无限循环动画，由 Core Animation 在渲染进程合成——主线程零动画开销（实测 `top` CPU ≈ 0.0%；而 25Hz 逐帧改写文本透明度会拉到 ~9%，因为每次 `setAttributedTitle` 都触发菜单栏项约 3.4ms 的重排）。`sysload::breath_period` 沿用 RunCat 的“负载越高越快”思路，用单条 logistic 曲线 `0.335 + 2.465 / (1 + (usage/100 / 0.4748)^3.30)` 映射：0% → 2.8 秒、30% → 2.36 秒（≤30% 轻度负载维持 2.x 秒）、70% → 0.87 秒、80% → 0.71 秒、90% → 0.60 秒、100% → 0.53 秒，全程光滑无分段拐点；每次采样同步动画时长。周期变化小于 0.12 秒时不重建动画，避免采样小幅抖动重置呼吸相位。
 - **行下标映射**：菜单行数恒定（表头 1 + 应用槽位 14 + 看板固定行 + 操作行），`build` 与 `update` 用同一份 `Row` 序列，不依赖字符串匹配。
 - **配置与国际化**：配置（看板开关、语言、排序偏好）统一走 `NSUserDefaults`，界面默认英文，可在设置中切换简体中文（或 `XMonLang` 写入偏好）；切换语言或看板开关时按最新配置重建菜单，行数变化不影响下标映射。
 - **子应用归属父应用**：进程沿父进程链归属到最外层的用户应用；由某应用拉起的辅助进程及其独立子 app（如 WorkBuddy 与 WorkBuddy Computer Use）会合并到父应用统计。
-- **后台采集不阻塞主线程**：`nettop` 常驻子进程在后台线程流式读取、`ioreg` 定时刷新，主线程只读缓存。
+- **后台采集不阻塞主线程**：网络字节在后台线程从 `NetworkStatistics` shim 读取，`ioreg` 电池数据定时刷新并走缓存；注意首次电池读取会在首次采样时同步执行一次（仅启动瞬间）。
 - **事件都在主线程**：定时器回调、菜单 action、表头点击均运行在 AppKit 主线程，共享状态用 `thread_local` 无需锁。
-- **CI**：GitHub Actions 在 `macos-latest` 上运行 `cargo test`、`clippy -D warnings`、`--selftest`、`--dump` 和 release 构建。
+- **CI**：GitHub Actions 在 `macos-latest` 上运行 `cargo fmt --check`、`cargo test`、`clippy -D warnings`、`--selftest`、`--dump` 和 release 构建。
 
 ## 已知限制
 
 - 仅支持 macOS。
 - `storage.rs` 链接的是 legacy `statfs` ABI（非 INODE64 布局），缓冲区按完整 2168 字节分配；若未来系统移除该 ABI 需改用 `statfs$INODE64` 与对应结构体。
-- 网络依赖常驻 `nettop` 流式输出（每秒一块快照），存在少量常驻采样开销。
+- 网络监控依赖私有 `NetworkStatistics.framework`（与 nettop/活动监视器同源）；若未来 macOS 移除或改名其符号，网络列会静默显示 `-`（shim 失败时会输出一行诊断日志）。
+- 电池最大容量在 `MaxCapacity <= 100` 时按 Apple Silicon 的百分比口径解析（用 `AppleRawMaxCapacity / DesignCapacity`）；新硬件代际若 ioreg 字段变化需重新核对。
 - 「退出应用」对没有权限发信号或主进程识别失败（显示为无子菜单）的应用不可用。
 - 开机自启依赖 macOS 13+ 的 `SMAppService`，且应用必须以已签名的 `.app` 运行（`build.sh` 默认 ad-hoc 签名；`cargo run` 运行时该项自动禁用）。
 - 本地 ad-hoc 签名的构建对外分发时，首次打开可能被 Gatekeeper 拦截，需在「系统设置 → 隐私与安全性」放行，或使用 Developer ID 签名并公证。

@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 typedef struct __NStatManager *NStatManagerRef;
@@ -37,7 +38,6 @@ typedef struct XmSource {
     int32_t pid;
     uint64_t rx;
     uint64_t tx;
-    bool active;
     struct XmSource *next;
 } XmSource;
 
@@ -50,11 +50,22 @@ typedef struct {
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static XmSource *g_sources;
 static dispatch_queue_t g_queue;
-static dispatch_source_t g_timer;
-static bool g_started;
+static bool g_started; // 启动中或已启动；失败时回滚为 false 允许重试
 
 static void *load_fn(void *handle, const char *name) {
     return dlsym(handle, name);
+}
+
+// 启动失败：回滚 g_started 允许后续重试，失败原因只打印一次
+static void start_failed(const char *reason) {
+    pthread_mutex_lock(&g_lock);
+    g_started = false;
+    pthread_mutex_unlock(&g_lock);
+    static bool reported;
+    if (!reported) {
+        reported = true;
+        fprintf(stderr, "[x-monitor] netstat shim unavailable (%s)\n", reason);
+    }
 }
 
 static CFStringRef load_cfstring_symbol(void *handle, const char *name) {
@@ -95,7 +106,6 @@ static XmSource *get_or_add_locked(void *ref) {
     s = (XmSource *)calloc(1, sizeof(XmSource));
     if (!s) return NULL;
     s->ref = ref;
-    s->active = true;
     s->next = g_sources;
     g_sources = s;
     return s;
@@ -142,14 +152,14 @@ static void on_source_added(NStatSourceRef source) {
     p_source_query_description(source);
 }
 
-// 启动订阅（只生效一次）；失败时静默返回，快照为空
+// 启动订阅（只生效一次）；任何一步失败都回滚 g_started 并打印一次原因，快照为空
 void xm_netstat_start(void) {
     pthread_mutex_lock(&g_lock);
     if (g_started) {
         pthread_mutex_unlock(&g_lock);
         return;
     }
-    g_started = true;
+    g_started = true; // 先占位防止并发重复初始化，失败时由 start_failed 回滚
     pthread_mutex_unlock(&g_lock);
 
     void *handle = dlopen(
@@ -160,7 +170,10 @@ void xm_netstat_start(void) {
             "/System/Library/PrivateFrameworks/NetworkStatistics.framework/NetworkStatistics",
             RTLD_LAZY | RTLD_LOCAL);
     }
-    if (!handle) return;
+    if (!handle) {
+        start_failed("dlopen NetworkStatistics failed");
+        return;
+    }
 
     g_key_pid = load_cfstring_symbol(handle, "kNStatSrcKeyPID");
     g_key_rx_bytes = load_cfstring_symbol(handle, "kNStatSrcKeyRxBytes");
@@ -184,29 +197,39 @@ void xm_netstat_start(void) {
         !p_manager_add_all_tcp || !p_manager_add_all_udp || !p_manager_query_all_updates ||
         !p_source_query_description || !p_source_set_description_block ||
         !p_source_set_counts_block || !p_source_set_removed_block) {
+        start_failed("missing required symbols");
         return;
     }
 
     g_queue = dispatch_queue_create("com.echo.x-monitor.netstat", DISPATCH_QUEUE_SERIAL);
-    if (!g_queue) return;
+    if (!g_queue) {
+        start_failed("dispatch_queue_create failed");
+        return;
+    }
     NStatManagerRef manager = p_manager_create(kCFAllocatorDefault, g_queue, ^(NStatSourceRef source) {
         on_source_added(source);
     });
-    if (!manager) return;
+    if (!manager) {
+        start_failed("NStatManagerCreate failed");
+        return;
+    }
     p_manager_add_all_tcp(manager);
     p_manager_add_all_udp(manager);
 
-    // 每秒触发一次全量 source 更新（counts 回调随数据变化到达）
-    g_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_queue);
-    if (g_timer) {
-        dispatch_source_set_timer(g_timer, dispatch_time(DISPATCH_TIME_NOW, 0),
-                                  1ull * NSEC_PER_SEC, 100ull * NSEC_PER_MSEC);
-        dispatch_source_set_event_handler(g_timer, ^{
-            p_manager_query_all_updates(manager, ^{
-            });
-        });
-        dispatch_resume(g_timer);
+    // 每秒触发一次全量 source 更新（counts 回调随数据变化到达）；
+    // 局部变量即可：resume 后系统持有该 timer source
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_queue);
+    if (!timer) {
+        start_failed("dispatch_source_create failed");
+        return;
     }
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0),
+                              1ull * NSEC_PER_SEC, 100ull * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        p_manager_query_all_updates(manager, ^{
+        });
+    });
+    dispatch_resume(timer);
 }
 
 // 当前所有活跃 source 按 pid 汇总后的累计字节；返回条目数
@@ -215,7 +238,7 @@ int xm_netstat_snapshot(XmNetEntry *out, int max) {
     int n = 0;
     pthread_mutex_lock(&g_lock);
     for (XmSource *s = g_sources; s; s = s->next) {
-        if (!s->active || s->pid <= 0 || (s->rx == 0 && s->tx == 0)) continue;
+        if (s->pid <= 0 || (s->rx == 0 && s->tx == 0)) continue;
         int idx = -1;
         for (int i = 0; i < n; i++) {
             if (out[i].pid == s->pid) {

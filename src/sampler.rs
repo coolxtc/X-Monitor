@@ -1,8 +1,7 @@
-// 采样与聚合核心：libproc 直读，稳态每进程 2 次 syscall（taskinfo + rusage）。
+// 采样与聚合核心：libproc 直读，稳态每进程 1 次 syscall（rusage）。
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::config;
@@ -13,128 +12,16 @@ use crate::netinfo;
 use crate::objc;
 use crate::sysload;
 
+// 排序类型定义已迁至 layout（config 负责偏好读写），此处重导出兼容旧路径
+pub use crate::layout::{SortDir, SortKey};
+
 // 内部聚合用的系统/后台分组名（不随界面语言变化，仅用于归类，显示时走 i18n）
 const SYSTEM_APP: &str = "系统/后台";
-
-// 排序键：表头点击直接切换
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SortKey {
-    Cpu,
-    Mem,
-    Count,
-    Disk,
-    Net,
-}
-
-impl SortKey {
-    pub fn from_index(i: usize) -> Option<Self> {
-        layout::COLUMNS.get(i).and_then(|c| c.sort)
-    }
-
-    // 偏好设置持久化用的稳定标识
-    fn as_name(self) -> &'static str {
-        match self {
-            SortKey::Cpu => "cpu",
-            SortKey::Mem => "mem",
-            SortKey::Count => "count",
-            SortKey::Disk => "disk",
-            SortKey::Net => "net",
-        }
-    }
-
-    fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "cpu" => Some(SortKey::Cpu),
-            "mem" => Some(SortKey::Mem),
-            "count" => Some(SortKey::Count),
-            "disk" => Some(SortKey::Disk),
-            "net" => Some(SortKey::Net),
-            _ => None,
-        }
-    }
-}
-
-// 排序方向：默认降序（大的在前），再点同一列取反
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SortDir {
-    Asc,
-    Desc,
-}
-
-impl SortDir {
-    fn as_name(self) -> &'static str {
-        match self {
-            SortDir::Asc => "asc",
-            SortDir::Desc => "desc",
-        }
-    }
-
-    fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "asc" => Some(SortDir::Asc),
-            "desc" => Some(SortDir::Desc),
-            _ => None,
-        }
-    }
-
-    fn arrow(self) -> &'static str {
-        match self {
-            SortDir::Asc => "↑",
-            SortDir::Desc => "↓",
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct SortPref {
-    key: SortKey,
-    dir: SortDir,
-}
-
-static SORT: OnceLock<Mutex<SortPref>> = OnceLock::new();
-
-// 上次排序偏好写入 NSUserDefaults，重启后保留；无记录时默认 CPU 降序
-fn load_sort_pref() -> SortPref {
-    let key = objc::defaults_string("XMonSortKey")
-        .and_then(|s| SortKey::from_name(&s))
-        .unwrap_or(SortKey::Cpu);
-    let dir = objc::defaults_string("XMonSortDir")
-        .and_then(|s| SortDir::from_name(&s))
-        .unwrap_or(SortDir::Desc);
-    SortPref { key, dir }
-}
-
-fn sort_pref() -> SortPref {
-    *SORT.get_or_init(|| Mutex::new(load_sort_pref())).lock().unwrap()
-}
-
-// 点击表头：点同一列切换升降序，点新列重置为降序，并立即持久化
-fn next_sort_pref(cur: SortPref, clicked: SortKey) -> SortPref {
-    if clicked == cur.key {
-        let dir = match cur.dir {
-            SortDir::Asc => SortDir::Desc,
-            SortDir::Desc => SortDir::Asc,
-        };
-        SortPref { key: clicked, dir }
-    } else {
-        SortPref { key: clicked, dir: SortDir::Desc }
-    }
-}
-
-pub fn click_header(clicked: SortKey) {
-    let cell = SORT.get_or_init(|| Mutex::new(load_sort_pref()));
-    let mut guard = cell.lock().unwrap();
-    let next = next_sort_pref(*guard, clicked);
-    *guard = next;
-    drop(guard);
-    objc::defaults_set_string("XMonSortKey", next.key.as_name());
-    objc::defaults_set_string("XMonSortDir", next.dir.as_name());
-}
 
 // 表头各列的显示文本（供自定义 view 的独立 label 更新，与数据列像素对齐）
 // 排序列在文案后加空格 + 方向箭头（macOS Finder 风格），不贴着文字
 pub fn header_labels(lang: Lang) -> Vec<String> {
-    let pref = sort_pref();
+    let pref = config::sort_pref();
     layout::COLUMNS
         .iter()
         .map(|col| match col.sort {
@@ -146,26 +33,39 @@ pub fn header_labels(lang: Lang) -> Vec<String> {
 
 // 抽出的排序逻辑：sample 与点击后立即重排共用
 pub fn sort_apps(apps: &mut [AppStat]) {
-    let pref = sort_pref();
+    let pref = config::sort_pref();
     sort_apps_by(apps, pref.key, pref.dir);
 }
 
 fn sort_apps_by(apps: &mut [AppStat], key: SortKey, dir: SortDir) {
     apps.sort_by(|a, b| {
         let desc = match key {
-            SortKey::Cpu => b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal),
+            SortKey::Cpu => b
+                .cpu
+                .partial_cmp(&a.cpu)
+                .unwrap_or(std::cmp::Ordering::Equal),
             SortKey::Mem => b.mem_kb.cmp(&a.mem_kb),
             SortKey::Count => b.count.cmp(&a.count),
             // 与显示口径一致：实时速率（B/s）
-            SortKey::Disk => b.disk_rate().partial_cmp(&a.disk_rate()).unwrap_or(std::cmp::Ordering::Equal),
-            SortKey::Net => b.net_rate().partial_cmp(&a.net_rate()).unwrap_or(std::cmp::Ordering::Equal),
+            SortKey::Disk => b
+                .disk_rate()
+                .partial_cmp(&a.disk_rate())
+                .unwrap_or(std::cmp::Ordering::Equal),
+            SortKey::Net => b
+                .net_rate()
+                .partial_cmp(&a.net_rate())
+                .unwrap_or(std::cmp::Ordering::Equal),
         };
         let ord = match dir {
             SortDir::Desc => desc,
             SortDir::Asc => desc.reverse(),
         };
-        ord.then_with(|| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal))
-            .then_with(|| a.name.cmp(&b.name))
+        ord.then_with(|| {
+            b.cpu
+                .partial_cmp(&a.cpu)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .then_with(|| a.name.cmp(&b.name))
     });
 }
 
@@ -186,6 +86,7 @@ extern "C" {
 
 const RUSAGE_INFO_V3: i32 = 3;
 
+// 字段仅为 C ABI 布局占位（部分未读取），不可增删或调整顺序
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 #[allow(dead_code)]
@@ -221,9 +122,9 @@ struct RusageInfoV3 {
 }
 
 const PROC_PIDT_SHORTBSDINFO: i32 = 13;
-const PROC_PIDTASKINFO: i32 = 4;
 const MAXCOMLEN: usize = 16;
-const PATH_MAX: u32 = 1024;
+// proc_pidpath 缓冲区上限：sys/proc_info.h 定义 PROC_PIDPATHINFO_MAXSIZE = 4 * MAXPATHLEN = 4096
+const PROC_PIDPATHINFO_MAXSIZE: u32 = 4096;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -243,33 +144,23 @@ struct ProcBsdShortInfo {
     pbsi_rfu: u32,
 }
 
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct ProcTaskInfo {
-    pti_virtual_size: u64,
-    pti_resident_size: u64,
-    pti_total_user: u64,
-    pti_total_system: u64,
-    pti_threads_user: u64,
-    pti_threads_system: u64,
-    pti_policy: i32,
-    pti_faults: i32,
-    pti_pageins: i32,
-    pti_cow_faults: i32,
-    pti_messages_sent: i32,
-    pti_messages_received: i32,
-    pti_syscalls_mach: i32,
-    pti_syscalls_unix: i32,
-    pti_csw: i32,
-    pti_threadnum: i32,
-    pti_numrunning: i32,
-    pti_priority: i32,
-}
-
 pub struct ProcMeta {
     ppid: i32,
     app: String,
     comm: String,
+    resolved: bool, // ppid 与可执行路径均已解析成功；false 时每轮采样重试
+}
+
+// 解析进程元数据：ppid 获取成功且路径非空才算解析成功（否则不参与 main_pids，下轮重试）
+fn parse_proc_meta(ppid: Option<i32>, path: &str) -> ProcMeta {
+    let comm = path.rsplit('/').next().unwrap_or("").to_string();
+    let app = Aggregator::app_from_path(path).unwrap_or_else(|| SYSTEM_APP.to_string());
+    ProcMeta {
+        ppid: ppid.unwrap_or(0),
+        app,
+        comm,
+        resolved: ppid.is_some() && !path.is_empty(),
+    }
 }
 
 impl AppStat {
@@ -292,8 +183,8 @@ pub struct AppStat {
     pub tops: Vec<(f64, u64, String)>,
     pub io_read: f64,  // B/s
     pub io_write: f64, // B/s
-    pub net_in: f64,  // B/s
-    pub net_out: f64, // B/s
+    pub net_in: f64,   // B/s
+    pub net_out: f64,  // B/s
 }
 
 pub struct Snapshot {
@@ -304,8 +195,8 @@ pub struct Snapshot {
     pub mem: MemInfo,
     pub batt: crate::battery::BatteryInfo,
     pub storage: crate::storage::StorageInfo,
-    pub sys_cpu: f64, // 整机 CPU 使用率（0..100，RunCat 口径）
-    pub title_idx: usize, // 状态栏轮播索引（前3）
+    pub sys_cpu: f64,               // 整机 CPU 使用率（0..100，RunCat 口径）
+    pub title_idx: usize,           // 状态栏轮播索引（前3）
     pub settings: config::Settings, // 采样时的界面配置（看板开关、语言）
 }
 
@@ -317,13 +208,19 @@ pub enum RowAction {
 }
 
 pub enum Row {
-    Header(String),                                // 表头（菜单用自定义 view；文本仅供 --dump）
+    Header(String), // 表头（菜单用自定义 view；文本仅供 --dump）
     Sep,
-    App { idx: usize, text: String },              // idx → Snapshot.apps
-    Mem(String),                                   // 三栏看板行（内存/电池/存储）
-    Text(String),                                  // 普通等宽行
-    Settings(&'static str),                        // 设置子菜单入口（内容由 menu.rs 构建）
-    Action { text: &'static str, action: RowAction },
+    App {
+        idx: usize,
+        text: String,
+    }, // idx → Snapshot.apps
+    Mem(String),            // 三栏看板行（内存/电池/存储）
+    Text(String),           // 普通等宽行
+    Settings(&'static str), // 设置子菜单入口（内容由 menu.rs 构建）
+    Action {
+        text: &'static str,
+        action: RowAction,
+    },
 }
 
 impl Row {
@@ -339,9 +236,29 @@ impl Row {
 
 struct Prev {
     cpu_ns: u64,
+    mem_kb: u64,
     io_read: u64,
     io_write: u64,
     at: Instant,
+}
+
+// 单次 rusage 取回的进程样本
+struct ProcSample {
+    cpu_ns: u64,
+    mem_kb: u64,
+    io_read: u64,
+    io_write: u64,
+}
+
+// rusage 失败时的兜底样本：沿用上一轮 CPU/内存/IO 基线（差分为 0）。
+// 调用方保持旧 Prev（含旧 at）不变，下轮按真实间隔求平均，避免 IO 基线清零造成尖峰
+fn carry_over(prev: &Prev) -> ProcSample {
+    ProcSample {
+        cpu_ns: prev.cpu_ns,
+        mem_kb: prev.mem_kb,
+        io_read: prev.io_read,
+        io_write: prev.io_write,
+    }
 }
 
 pub struct Aggregator {
@@ -382,7 +299,8 @@ impl Aggregator {
         buf
     }
 
-    fn get_ppid(pid: i32) -> i32 {
+    // 获取失败返回 None（不伪造 ppid=1，避免被误判为应用主进程）
+    fn get_ppid(pid: i32) -> Option<i32> {
         let mut info = ProcBsdShortInfo::default();
         let ret = unsafe {
             proc_pidinfo(
@@ -394,63 +312,43 @@ impl Aggregator {
             )
         };
         if ret <= 0 {
-            1
+            None
         } else {
-            info.pbsi_ppid as i32
+            Some(info.pbsi_ppid as i32)
         }
     }
 
     fn get_path(pid: i32) -> String {
-        let mut buf = vec![0u8; PATH_MAX as usize];
-        let ret = unsafe { proc_pidpath(pid, buf.as_mut_ptr() as *mut c_void, PATH_MAX) };
+        let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE as usize];
+        let ret = unsafe {
+            proc_pidpath(
+                pid,
+                buf.as_mut_ptr() as *mut c_void,
+                PROC_PIDPATHINFO_MAXSIZE,
+            )
+        };
         if ret <= 0 {
             return String::new();
         }
         String::from_utf8_lossy(&buf[..ret as usize]).into_owned()
     }
 
-    // 返回 (cpu_ns, resident_kb)；resident 只在 rusage 拿不到 footprint 时兜底
-    fn get_sample(pid: i32) -> Option<(u64, u64)> {
-        let mut info = ProcTaskInfo::default();
-        let ret = unsafe {
-            proc_pidinfo(
-                pid,
-                PROC_PIDTASKINFO,
-                0,
-                &mut info as *mut _ as *mut c_void,
-                std::mem::size_of::<ProcTaskInfo>() as i32,
-            )
-        };
-        if ret <= 0 {
+    // 单次 rusage 取齐 CPU 时间(ns)、内存(KB)与磁盘累计字节；
+    // 内存口径对齐活动监视器「内存」列：ri_phys_footprint（含已压缩/换出的内存），
+    // 拿不到 footprint 时回退常驻集 ri_resident_size
+    fn get_rusage(pid: i32) -> Option<ProcSample> {
+        let mut info = RusageInfoV3::default();
+        let ret =
+            unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V3, &mut info as *mut _ as *mut c_void) };
+        if ret != 0 {
             return None;
         }
-        Some((
-            info.pti_total_user.saturating_add(info.pti_total_system),
-            info.pti_resident_size / 1024,
-        ))
-    }
-
-    // 返回 (io_read, io_write, phys_footprint_bytes)；
-    // 内存口径对齐活动监视器「内存」列：ri_phys_footprint（含已压缩/换出的内存），
-    // 而非常驻集 resident_size（RSS）
-    fn get_rusage(pid: i32) -> Option<(u64, u64, u64)> {
-        let mut info = RusageInfoV3::default();
-        let ret = unsafe {
-            proc_pid_rusage(
-                pid,
-                RUSAGE_INFO_V3,
-                &mut info as *mut _ as *mut c_void,
-            )
-        };
-        if ret == 0 {
-            Some((
-                info.ri_diskio_bytesread,
-                info.ri_diskio_byteswritten,
-                info.ri_phys_footprint,
-            ))
-        } else {
-            None
-        }
+        Some(ProcSample {
+            cpu_ns: info.ri_user_time.saturating_add(info.ri_system_time),
+            mem_kb: memory_kb(info.ri_phys_footprint, info.ri_resident_size / 1024),
+            io_read: info.ri_diskio_bytesread,
+            io_write: info.ri_diskio_byteswritten,
+        })
     }
 
     fn app_from_path(path: &str) -> Option<String> {
@@ -467,9 +365,17 @@ impl Aggregator {
 
     // 归属应用：从自身向上找父进程链，最终归属链上最外层的用户应用（如 WorkBuddy 拉起的
     // 独立 Computer Use.app 归到 WorkBuddy）；自身不是应用时向上找最近的应用
+    // 仅测试用包装：采样主循环走复用 scratch 的 resolve_app_with
+    #[cfg(test)]
     fn resolve_app(&self, pid: i32) -> String {
-        let mut current = pid;
         let mut seen = HashSet::new();
+        self.resolve_app_with(pid, &mut seen)
+    }
+
+    // 复用调用方传入的 scratch 集合，避免每 pid 每次采样都新建 HashSet
+    fn resolve_app_with(&self, pid: i32, seen: &mut HashSet<i32>) -> String {
+        seen.clear();
+        let mut current = pid;
         let mut app: Option<String> = None;
         while seen.insert(current) {
             match self.meta.get(&current) {
@@ -490,20 +396,36 @@ impl Aggregator {
         let net = netinfo::read();
         // (cpu_ns, mem_kb, io_read, io_write)
         let mut samples: HashMap<i32, (u64, u64, u64, u64)> = HashMap::with_capacity(pids.len());
+        // 本轮 rusage 失败、沿用旧基线的 pid：不刷新 Prev，下轮按真实间隔求平均
+        let mut carried: HashSet<i32> = HashSet::new();
 
         for &pid in &pids {
-            self.meta.entry(pid).or_insert_with(|| {
+            let sample = match Self::get_rusage(pid) {
+                Some(s) => s,
+                // 首次就失败（无权读取的 root 进程、进程刚退出等）则跳过本轮，不把 0 计入合计
+                None => match self.prev.get(&pid) {
+                    Some(prev) => {
+                        carried.insert(pid);
+                        carry_over(prev)
+                    }
+                    None => continue,
+                },
+            };
+            // 首次解析或此前解析失败（ppid 获取失败/刚 fork-exec 路径为空）时本轮重试
+            if !self.meta.get(&pid).is_some_and(|m| m.resolved) {
                 let ppid = Self::get_ppid(pid);
                 let path = Self::get_path(pid);
-                let comm = path.rsplit('/').next().unwrap_or("").to_string();
-                let app = Self::app_from_path(&path).unwrap_or_else(|| SYSTEM_APP.to_string());
-                ProcMeta { ppid, app, comm }
-            });
-            if let Some((cpu_ns, resident_kb)) = Self::get_sample(pid) {
-                let (io_read, io_write, footprint_bytes) = Self::get_rusage(pid).unwrap_or((0, 0, 0));
-                let mem_kb = memory_kb(footprint_bytes, resident_kb);
-                samples.insert(pid, (cpu_ns, mem_kb, io_read, io_write));
+                self.meta.insert(pid, parse_proc_meta(ppid, &path));
             }
+            samples.insert(
+                pid,
+                (
+                    sample.cpu_ns,
+                    sample.mem_kb,
+                    sample.io_read,
+                    sample.io_write,
+                ),
+            );
         }
 
         self.meta.retain(|pid, _| samples.contains_key(pid));
@@ -516,11 +438,11 @@ impl Aggregator {
         let has_cpu = (0.5..=120.0).contains(&dt);
         self.last_sample = Some(now);
 
-        // 一次遍历建 app → 最小主进程 pid 映射（ppid==1 中取最小，不拿 helper 顶替），
+        // 一次遍历建 app → 最小主进程 pid 映射（解析成功且 ppid==1 中取最小，不拿 helper 顶替），
         // 避免每个新 app 分组时都全量扫一遍 meta
         let mut main_pids: HashMap<&str, i32> = HashMap::new();
         for (&pid, m) in &self.meta {
-            if m.ppid == 1 {
+            if m.resolved && m.ppid == 1 {
                 main_pids
                     .entry(m.app.as_str())
                     .and_modify(|p| {
@@ -532,26 +454,35 @@ impl Aggregator {
             }
         }
 
-        let mut groups: HashMap<String, AppStat> = HashMap::new();
+        // 聚合中间态：tops 先存 pid，排序截断后只对入选的 3 个进程取 comm
+        struct GroupAcc {
+            stat: AppStat,
+            tops: Vec<(f64, u64, i32)>,
+        }
+        let mut scratch: HashSet<i32> = HashSet::new();
+        let mut groups: HashMap<String, GroupAcc> = HashMap::new();
         for (&pid, &(cpu_ns, mem_kb, io_read, io_write)) in &samples {
-            let app = self.resolve_app(pid);
+            let app = self.resolve_app_with(pid, &mut scratch);
             let g = groups.entry(app.clone()).or_insert_with(|| {
                 let main_pid = main_pids.get(app.as_str()).copied().unwrap_or(0);
-                AppStat {
-                    name: app,
-                    cpu: 0.0,
-                    mem_kb: 0,
-                    count: 0,
-                    main_pid,
+                GroupAcc {
+                    stat: AppStat {
+                        name: app,
+                        cpu: 0.0,
+                        mem_kb: 0,
+                        count: 0,
+                        main_pid,
+                        tops: Vec::new(),
+                        io_read: 0.0,
+                        io_write: 0.0,
+                        net_in: 0.0,
+                        net_out: 0.0,
+                    },
                     tops: Vec::new(),
-                    io_read: 0.0,
-                    io_write: 0.0,
-                    net_in: 0.0,
-                    net_out: 0.0,
                 }
             });
-            g.mem_kb += mem_kb;
-            g.count += 1;
+            g.stat.mem_kb += mem_kb;
+            g.stat.count += 1;
             let mut cpu = 0.0;
             let mut read_rate = 0.0;
             let mut write_rate = 0.0;
@@ -573,28 +504,52 @@ impl Aggregator {
             }
             // 网络速率为 netinfo 每秒差分好的 B/s，直接取用
             let (net_in_rate, net_out_rate) = net.get(&pid).copied().unwrap_or((0.0, 0.0));
-            g.cpu += cpu;
-            g.io_read += read_rate;
-            g.io_write += write_rate;
-            g.net_in += net_in_rate;
-            g.net_out += net_out_rate;
-            let comm = self
-                .meta
-                .get(&pid)
-                .map(|m| m.comm.clone())
-                .unwrap_or_default();
-            g.tops.push((cpu, mem_kb, comm));
-            self.prev.insert(pid, Prev { cpu_ns, io_read, io_write, at: now });
+            g.stat.cpu += cpu;
+            g.stat.io_read += read_rate;
+            g.stat.io_write += write_rate;
+            g.stat.net_in += net_in_rate;
+            g.stat.net_out += net_out_rate;
+            g.tops.push((cpu, mem_kb, pid));
+            // 沿用旧基线的 pid 保留原 Prev（含旧 at），正常样本才刷新基线
+            if !carried.contains(&pid) {
+                self.prev.insert(
+                    pid,
+                    Prev {
+                        cpu_ns,
+                        mem_kb,
+                        io_read,
+                        io_write,
+                        at: now,
+                    },
+                );
+            }
         }
 
-        for g in groups.values_mut() {
-            g.tops.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        // tops 排序截断后再查 meta 取 comm，避免每个 pid 每轮都 clone 一次
+        let mut ranked: Vec<AppStat> = Vec::with_capacity(groups.len());
+        for (_, mut g) in groups {
+            g.tops
+                .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             g.tops.truncate(3);
+            g.stat.tops = g
+                .tops
+                .into_iter()
+                .map(|(cpu, mem_kb, pid)| {
+                    let comm = self
+                        .meta
+                        .get(&pid)
+                        .map(|m| m.comm.clone())
+                        .unwrap_or_default();
+                    (cpu, mem_kb, comm)
+                })
+                .collect();
+            ranked.push(g.stat);
         }
-
-        let mut ranked: Vec<AppStat> = groups.into_values().collect();
         sort_apps(&mut ranked);
-        let system = ranked.iter().position(|a| a.name == SYSTEM_APP).map(|i| ranked.remove(i));
+        let system = ranked
+            .iter()
+            .position(|a| a.name == SYSTEM_APP)
+            .map(|i| ranked.remove(i));
         let mem = meminfo::read();
         // 整机 CPU 使用率（决定状态栏指示点闪烁频率）
         let sys_cpu = self.host_cpu.usage();
@@ -616,28 +571,43 @@ impl Aggregator {
 }
 
 impl Snapshot {
-    // 状态栏文本：不含圆点（● 由 objc::setup_status_dot 创建的独立 CALayer 绘制，走 CA 呼吸动画）
-    pub fn title(&self) -> String {
+    // 状态栏文本与选定字号（不含圆点；● 由 objc::setup_status_dot 创建的独立 CALayer 绘制）
+    pub fn title_size(&self) -> (String, f64) {
         let lang = self.settings.lang;
         if !self.has_cpu {
-            return tr(lang, Msg::Sampling).to_string();
+            let sampling = tr(lang, Msg::Sampling);
+            return (sampling.to_string(), objc::fit_font_size(sampling));
         }
         // 状态栏轮播：只轮播 CPU≥10% 的 app（低占用不值得显示）；
         // 若全部低于 10%，固定显示最高的一个
         let mut top: Vec<&AppStat> = self.apps.iter().filter(|a| a.cpu >= 10.0).collect();
-        top.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+        top.sort_by(|a, b| {
+            b.cpu
+                .partial_cmp(&a.cpu)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         if top.is_empty() {
             top = self.apps.iter().collect();
-            top.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+            top.sort_by(|a, b| {
+                b.cpu
+                    .partial_cmp(&a.cpu)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
             top.truncate(1);
         } else {
             top.truncate(3);
         }
         let idx = self.title_idx.min(top.len().saturating_sub(1));
         match top.get(idx) {
-            Some(a) => crate::objc::fit_status_name(&a.name, &format!(" {:.0}%", a.cpu)),
-            None => "0%".to_string(),
+            Some(a) => objc::fit_status_name(&a.name, &format!(" {:.0}%", a.cpu)),
+            None => ("0%".to_string(), objc::fit_font_size("0%")),
         }
+    }
+
+    // 仅测试引用：返回状态栏文本（界面走 title_size 同时拿字号）
+    #[cfg(test)]
+    pub fn title(&self) -> String {
+        self.title_size().0
     }
 
     // 生成菜单行模型：行数恒定（表头/应用段固定 APP_ROWS 行/看板无效也占位），
@@ -743,8 +713,14 @@ impl Snapshot {
         }
         rows.push(Row::Sep);
         rows.push(Row::Settings(tr(lang, Msg::Settings)));
-        rows.push(Row::Action { text: tr(lang, Msg::OpenActivity), action: RowAction::OpenActivity });
-        rows.push(Row::Action { text: tr(lang, Msg::QuitSelf), action: RowAction::QuitSelf });
+        rows.push(Row::Action {
+            text: tr(lang, Msg::OpenActivity),
+            action: RowAction::OpenActivity,
+        });
+        rows.push(Row::Action {
+            text: tr(lang, Msg::QuitSelf),
+            action: RowAction::QuitSelf,
+        });
         rows
     }
 }
@@ -770,7 +746,6 @@ fn char_width(c: char) -> usize {
         1
     }
 }
-
 
 fn truncate(s: &str, max_width: usize) -> String {
     let mut out = String::new();
@@ -868,6 +843,7 @@ mod tests {
             ppid,
             app: app.to_string(),
             comm: String::new(),
+            resolved: true,
         };
         agg.meta.insert(200, meta(1, "WorkBuddy"));
         agg.meta.insert(300, meta(200, "WorkBuddy Computer Use"));
@@ -924,8 +900,14 @@ mod tests {
             "排序列应带方向箭头，实际: {}",
             cpu
         );
-        assert_eq!(labels[4].trim_end_matches(" ↓").trim_end_matches(" ↑"), "网络");
-        assert_eq!(labels[5].trim_end_matches(" ↓").trim_end_matches(" ↑"), "磁盘");
+        assert_eq!(
+            labels[4].trim_end_matches(" ↓").trim_end_matches(" ↑"),
+            "网络"
+        );
+        assert_eq!(
+            labels[5].trim_end_matches(" ↓").trim_end_matches(" ↑"),
+            "磁盘"
+        );
 
         let en = header_labels(Lang::En);
         assert_eq!(en[0], "App");
@@ -935,29 +917,39 @@ mod tests {
     }
 
     #[test]
-    fn sort_dir_toggles_and_resets_on_new_column() {
-        let def = SortPref { key: SortKey::Cpu, dir: SortDir::Desc };
-        // 点当前列切换方向
-        let asc = next_sort_pref(def, SortKey::Cpu);
-        assert_eq!((asc.key, asc.dir), (SortKey::Cpu, SortDir::Asc));
-        let desc = next_sort_pref(asc, SortKey::Cpu);
-        assert_eq!((desc.key, desc.dir), (SortKey::Cpu, SortDir::Desc));
-        // 点新列重置为降序
-        let mem = next_sort_pref(asc, SortKey::Mem);
-        assert_eq!((mem.key, mem.dir), (SortKey::Mem, SortDir::Desc));
+    fn proc_meta_requires_ppid_and_path_to_resolve() {
+        // ppid 获取失败不再伪造 1：ppid 记 0 且标记未解析（不参与 main_pids，下轮重试）
+        let m = parse_proc_meta(None, "/Applications/Safari.app/Contents/MacOS/Safari");
+        assert_eq!(m.ppid, 0);
+        assert!(!m.resolved);
+        assert_eq!(m.app, "Safari");
+        // 路径为空（刚 fork/exec 的竞态）也算未解析
+        let m = parse_proc_meta(Some(1), "");
+        assert_eq!(m.ppid, 1);
+        assert!(!m.resolved);
+        assert_eq!(m.comm, "");
+        assert_eq!(m.app, SYSTEM_APP);
+        // ppid 与路径都拿到才算解析成功，comm 取路径末段
+        let m = parse_proc_meta(Some(1), "/Applications/Safari.app/Contents/MacOS/Safari");
+        assert!(m.resolved);
+        assert_eq!(m.ppid, 1);
+        assert_eq!(m.comm, "Safari");
+        assert_eq!(m.app, "Safari");
     }
 
     #[test]
-    fn sort_names_roundtrip_for_persistence() {
-        for key in [SortKey::Cpu, SortKey::Mem, SortKey::Count, SortKey::Disk, SortKey::Net] {
-            assert_eq!(SortKey::from_name(key.as_name()), Some(key));
-        }
-        assert_eq!(SortKey::from_name("unknown"), None);
-        assert_eq!(SortDir::from_name(SortDir::Asc.as_name()), Some(SortDir::Asc));
-        assert_eq!(SortDir::from_name(SortDir::Desc.as_name()), Some(SortDir::Desc));
-        assert_eq!(SortDir::from_name(""), None);
-        assert_eq!(SortDir::Asc.arrow(), "↑");
-        assert_eq!(SortDir::Desc.arrow(), "↓");
+    fn rusage_failure_carries_over_previous_baseline() {
+        // rusage 失败时沿用上一轮 CPU/内存/IO 基线，不把 IO 清零（否则下轮会出现尖峰）
+        let prev = Prev {
+            cpu_ns: 100,
+            mem_kb: 512,
+            io_read: 4096,
+            io_write: 8192,
+            at: Instant::now(),
+        };
+        let s = carry_over(&prev);
+        assert_eq!((s.cpu_ns, s.mem_kb), (100, 512));
+        assert_eq!((s.io_read, s.io_write), (4096, 8192));
     }
 
     #[test]
@@ -1062,7 +1054,7 @@ mod tests {
         assert_eq!(names(&apps), vec!["B", "C", "A"]);
         sort_apps_by(&mut apps, SortKey::Disk, SortDir::Desc);
         assert_eq!(names(&apps), vec!["B", "C", "A"]); // 磁盘/网络全 0 时按 CPU 兜底
-        // tie-break：同内存按 CPU 降序
+                                                       // tie-break：同内存按 CPU 降序
         let mut tie = vec![
             sample_app("low", 5.0, 100, 1, 0.0, 0.0),
             sample_app("high", 25.0, 100, 1, 0.0, 0.0),
@@ -1120,8 +1112,16 @@ mod tests {
         let snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         let rows = snap.render_rows();
         assert_eq!(rows.iter().filter(|r| !matches!(r, Row::Sep)).count(), 31);
-        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Header(_))).count(), 1);
-        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Settings(_))).count(), 1);
+        assert_eq!(
+            rows.iter().filter(|r| matches!(r, Row::Header(_))).count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| matches!(r, Row::Settings(_)))
+                .count(),
+            1
+        );
         let app_idxs: Vec<usize> = rows
             .iter()
             .filter_map(|r| match r {
@@ -1140,7 +1140,9 @@ mod tests {
             4 + 2 + 1 // 内存 4 行 + 电池固定 2 行 + 存储固定 1 行
         );
         assert_eq!(
-            rows.iter().filter(|r| matches!(r, Row::Action { .. })).count(),
+            rows.iter()
+                .filter(|r| matches!(r, Row::Action { .. }))
+                .count(),
             2
         );
     }
@@ -1163,18 +1165,26 @@ mod tests {
         assert_eq!(row.matches('\t').count(), 6); // 与表格其余行同样 7 列
         snap.settings.lang = Lang::En;
         let rows = snap.render_rows();
-        assert!(rows.iter().any(|r| matches!(r, Row::Text(t) if t.contains("Overall Load") && t.contains("43.7%"))));
+        assert!(rows.iter().any(
+            |r| matches!(r, Row::Text(t) if t.contains("Overall Load") && t.contains("43.7%"))
+        ));
     }
 
     #[test]
     fn hiding_panels_removes_their_rows() {
         let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
-        let full = snap.render_rows().iter().filter(|r| !matches!(r, Row::Sep)).count();
+        let full = snap
+            .render_rows()
+            .iter()
+            .filter(|r| !matches!(r, Row::Sep))
+            .count();
         snap.settings.show_battery = false;
         let no_batt = snap.render_rows();
         let no_batt_count = no_batt.iter().filter(|r| !matches!(r, Row::Sep)).count();
         assert_eq!(no_batt_count, full - 3); // 标题 + 2 行数据
-        assert!(!no_batt.iter().any(|r| matches!(r, Row::Text(t) if t == "电池状态")));
+        assert!(!no_batt
+            .iter()
+            .any(|r| matches!(r, Row::Text(t) if t == "电池状态")));
 
         snap.settings.show_storage = false;
         let no_storage = snap.render_rows();
@@ -1182,10 +1192,18 @@ mod tests {
             no_storage.iter().filter(|r| !matches!(r, Row::Sep)).count(),
             no_batt_count - 2 // 标题 + 1 行数据
         );
-        assert!(!no_storage.iter().any(|r| matches!(r, Row::Text(t) if t == "存储状态")));
+        assert!(!no_storage
+            .iter()
+            .any(|r| matches!(r, Row::Text(t) if t == "存储状态")));
         // 核心内容与操作项仍在
         assert!(no_storage.iter().any(|r| matches!(r, Row::Settings(_))));
-        assert_eq!(no_storage.iter().filter(|r| matches!(r, Row::Action { .. })).count(), 2);
+        assert_eq!(
+            no_storage
+                .iter()
+                .filter(|r| matches!(r, Row::Action { .. }))
+                .count(),
+            2
+        );
     }
 
     #[test]
@@ -1193,11 +1211,19 @@ mod tests {
         let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         snap.settings.lang = Lang::En;
         let rows = snap.render_rows();
-        assert!(rows.iter().any(|r| matches!(r, Row::Text(t) if t == "Memory")));
-        assert!(rows.iter().any(|r| matches!(r, Row::Text(t) if t == "Battery")));
-        assert!(rows.iter().any(|r| matches!(r, Row::Text(t) if t == "Storage")));
+        assert!(rows
+            .iter()
+            .any(|r| matches!(r, Row::Text(t) if t == "Memory")));
+        assert!(rows
+            .iter()
+            .any(|r| matches!(r, Row::Text(t) if t == "Battery")));
+        assert!(rows
+            .iter()
+            .any(|r| matches!(r, Row::Text(t) if t == "Storage")));
         assert!(rows.iter().any(|r| matches!(r, Row::Settings("Settings"))));
-        assert!(rows.iter().any(|r| matches!(r, Row::Action { text, .. } if *text == "Quit X-Monitor")));
+        assert!(rows
+            .iter()
+            .any(|r| matches!(r, Row::Action { text, .. } if *text == "Quit X-Monitor")));
         let header = rows.iter().find_map(|r| match r {
             Row::Header(t) => Some(t.clone()),
             _ => None,

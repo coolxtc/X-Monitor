@@ -5,11 +5,11 @@ use std::time::Duration;
 
 #[derive(Default, Clone, Copy)]
 pub struct BatteryInfo {
-    pub percent: u32,          // 当前电量百分比
-    pub external: bool,        // 是否外接电源（文案由 i18n 决定）
-    pub max_capacity: u32,     // 最大容量百分比 (CurrentCapacity/DesignCapacity)
-    pub cycles: u32,           // 循环次数
-    pub temp_c: f64,           // 温度 Celsius
+    pub percent: u32,      // 当前电量百分比
+    pub external: bool,    // 是否外接电源（文案由 i18n 决定）
+    pub max_capacity: u32, // 最大容量百分比 (CurrentCapacity/DesignCapacity)
+    pub cycles: u32,       // 循环次数
+    pub temp_c: f64,       // 温度 Celsius
     pub valid: bool,
 }
 
@@ -56,7 +56,14 @@ fn parse_ioreg(out: &str) -> BatteryInfo {
     let max = get("MaxCapacity").unwrap_or(0);
     let design = get("DesignCapacity").unwrap_or(0);
     let percent = current.saturating_mul(100).checked_div(max).unwrap_or(0) as u32;
-    let max_capacity = max.saturating_mul(100).checked_div(design).unwrap_or(100) as u32;
+    // Apple Silicon 上 MaxCapacity 已是 0–100 的百分比（DesignCapacity 仍是 mAh），
+    // 需改用 AppleRawMaxCapacity / DesignCapacity 计算最大容量；x86 沿用原公式
+    let raw = get("AppleRawMaxCapacity").unwrap_or(0);
+    let max_capacity = if max <= 100 && raw > 0 && design > 0 {
+        raw.saturating_mul(100) / design
+    } else {
+        max.saturating_mul(100).checked_div(design).unwrap_or(100)
+    } as u32;
     let cycles = get("CycleCount").unwrap_or(0) as u32;
     // Temperature 单位是 1/100 °C
     let temp = get("Temperature").unwrap_or(0) as f64 / 100.0;
@@ -77,7 +84,11 @@ impl BatteryInfo {
         use crate::i18n::{tr, Msg};
         if !self.valid {
             return vec![
-                format!("{}: {}", tr(lang, Msg::Battery), tr(lang, Msg::NotAvailable)),
+                format!(
+                    "{}: {}",
+                    tr(lang, Msg::Battery),
+                    tr(lang, Msg::NotAvailable)
+                ),
                 format!(
                     "{}: -\t{}: -\t{}: -",
                     tr(lang, Msg::MaxCapacity),
@@ -89,7 +100,7 @@ impl BatteryInfo {
         let source = if self.external {
             tr(lang, Msg::PowerAdapter)
         } else {
-            tr(lang, Msg::BatteryPower)
+            tr(lang, Msg::Battery)
         };
         // 三栏布局（与内存看板同 tabStops）：左=电池/最大容量，中=电源/循环次数，右=温度
         vec![
@@ -135,6 +146,33 @@ mod tests {
         assert_eq!(info.cycles, 780);
         assert_eq!(info.temp_c, 31.0);
         assert!(info.external);
+    }
+
+    // Apple Silicon 形态：MaxCapacity/CurrentCapacity 是百分比，DesignCapacity 是 mAh
+    const IOREG_APPLE_SILICON_SAMPLE: &str = "\
+      \"MaxCapacity\" = 100
+      \"CurrentCapacity\" = 87
+      \"AppleRawMaxCapacity\" = 4380
+      \"DesignCapacity\" = 4380
+      \"CycleCount\" = 12
+      \"Temperature\" = 3050
+";
+
+    #[test]
+    fn parse_ioreg_apple_silicon_max_capacity_uses_raw_capacity() {
+        let info = parse_ioreg(IOREG_APPLE_SILICON_SAMPLE);
+        assert!(info.valid);
+        assert_eq!(info.percent, 87); // 百分比口径：current * 100 / max
+        assert_eq!(info.max_capacity, 100); // AppleRawMaxCapacity * 100 / DesignCapacity
+        assert_eq!(info.cycles, 12);
+        assert_eq!(info.temp_c, 30.5);
+
+        // 容量衰减时按 raw / design 计算（3900 / 4380 ≈ 89%）
+        let aged = IOREG_APPLE_SILICON_SAMPLE.replace(
+            "\"AppleRawMaxCapacity\" = 4380",
+            "\"AppleRawMaxCapacity\" = 3900",
+        );
+        assert_eq!(parse_ioreg(&aged).max_capacity, 89);
     }
 
     #[test]

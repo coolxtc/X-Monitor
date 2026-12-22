@@ -2,12 +2,7 @@
 // 通过 dlopen 加载 ServiceManagement 框架，旧系统或非 bundle 运行环境自动降级为不可用。
 
 use crate::objc::{self, call0, call_i64_msg, class, sel, Id};
-use std::ffi::c_void;
 use std::sync::OnceLock;
-
-extern "C" {
-    fn dlopen(path: *const std::ffi::c_char, flags: i32) -> *mut c_void;
-}
 
 // SMAppServiceStatus
 const STATUS_ENABLED: i64 = 1;
@@ -32,9 +27,10 @@ fn framework_loaded() -> bool {
         if !in_app_bundle() {
             return false;
         }
-        // RTLD_LAZY = 1；ServiceManagement 从 macOS 13 起提供
-        let path = c"/System/Library/Frameworks/ServiceManagement.framework/ServiceManagement";
-        unsafe { dlopen(path.as_ptr(), 1) };
+        // ServiceManagement 从 macOS 13 起提供
+        objc::dlopen_framework(
+            "/System/Library/Frameworks/ServiceManagement.framework/ServiceManagement",
+        );
         !class("SMAppService").is_null()
     })
 }
@@ -68,13 +64,15 @@ pub fn is_enabled() -> bool {
     enabled_from_status(call_i64_msg(svc, sel("status")))
 }
 
-// 尝试切换登录项状态，返回切换后系统实际状态是否与目标一致。
+// 尝试切换登录项状态，返回是否切换成功。
+// 以系统实际状态为准：调用成功且实际状态等于目标才算成功，失败返回 false。
 // 注意：SMAppService 要求 .app bundle 有有效签名（build.sh 默认做 ad-hoc 签名）。
 pub fn set_enabled(on: bool) -> bool {
     let svc = main_app_service();
     if svc.is_null() {
         return false;
     }
+    let _pool = objc::AutoreleasePool::new();
     let selector = if on {
         "registerAndReturnError:"
     } else {
@@ -83,8 +81,8 @@ pub fn set_enabled(on: bool) -> bool {
     let mut err: Id = std::ptr::null_mut();
     type F = unsafe extern "C" fn(Id, objc::Sel, *mut Id) -> i8;
     let f: F = unsafe { std::mem::transmute(objc::objc_msgSend as *const ()) };
-    unsafe { f(svc, sel(selector), &mut err) };
-    is_enabled() == on
+    let ok = unsafe { f(svc, sel(selector), &mut err) } != 0;
+    ok && is_enabled() == on
 }
 
 #[cfg(test)]

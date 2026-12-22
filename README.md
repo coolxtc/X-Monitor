@@ -65,13 +65,13 @@ defaults write com.echo.x-monitor XMonSortDir -string asc          # sort direct
 
 | Metric | Source | Notes |
 |---|---|---|
-| CPU | `proc_pidinfo(PROC_PIDTASKINFO)` → `pti_total_user + pti_total_system` | Delta from previous sample, summed per process group; one fully loaded core ≈ 100% |
-| Memory | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_phys_footprint` | Same basis as Activity Monitor's Memory column (physical footprint, including compressed/swapped memory); summed per app across the main process and all helpers; falls back to `pti_resident_size` (RSS) when unavailable |
-| Network | `nettop -P -L 0 -s 1 -J bytes_in,bytes_out` (long-lived streaming, one snapshot per second) | Per-pid real-time rate (B/s) from deltas over the actual interval, summed per app; `-` when idle |
+| CPU | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_user_time + ri_system_time` | Delta from previous sample, summed per process group; one fully loaded core ≈ 100% (one syscall per process per tick) |
+| Memory | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_phys_footprint` | Same basis as Activity Monitor's Memory column (physical footprint, including compressed/swapped memory); summed per app across the main process and all helpers; falls back to `ri_resident_size` (RSS) when unavailable |
+| Network | private `NetworkStatistics.framework` via `src/netstat_shim.c` (per-source TCP/UDP byte counters, 1 s refresh) | Per-pid real-time rate (B/s) from deltas over the actual interval, summed per app; `-` when idle |
 | Disk | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_diskio_bytesread/written` | Real-time rate (B/s) from each sample's delta over the actual elapsed time; `-` when idle |
 | Memory dashboard | `host_statistics64` + `sysctlbyname` | App = anonymous − purgeable; Used = anonymous + wired + compressed; swap from `vm.swapusage`; pressure band (Normal/Warning/Critical) comes from the kernel's `kern.memorystatus_vm_pressure_level` (same basis as Activity Monitor) and no percentage is shown — although `memory_pressure` calls `kern.memorystatus_level` a free percentage, the kernel formula counts active/inactive pages and file cache, so it is not truly free RAM |
-| Battery | `ioreg -r -c AppleSmartBattery` (background refresh every 30s) | Max capacity = MaxCapacity / DesignCapacity; temperature unit is 1/100 °C |
-| Storage | legacy `statfs("/System/Volumes/Data")` | Decimal GB (matching Activity Monitor), 16-cell progress bar |
+| Battery | `ioreg -r -c AppleSmartBattery` (background refresh every 30s) | Max capacity = `AppleRawMaxCapacity / DesignCapacity` on Apple Silicon (where `MaxCapacity` is reported as 0–100%), otherwise `MaxCapacity / DesignCapacity`; temperature unit is 1/100 °C |
+| Storage | legacy `statfs("/System/Volumes/Data")` (falls back to `statfs("/")`) | Decimal GB (matching Activity Monitor), 16-cell progress bar |
 | Whole-machine CPU | `host_statistics(HOST_CPU_LOAD_INFO)` | RunCat basis, 0–100% across all cores; drives the breathing dot and the Overall Load row |
 | Whole-machine memory | `host_statistics64` (same `MemInfo` as the Memory dashboard) | Whole-machine "Memory Used" = anonymous + wired + compressed, matching the Memory dashboard; not the sum of per-app footprints (those include shared/compressed/swapped pages and can exceed physical RAM when summed) |
 
@@ -80,7 +80,7 @@ defaults write com.echo.x-monitor XMonSortDir -string asc          # sort direct
 ## Development & Self-test
 
 ```bash
-cargo test                     # 48 unit tests (parsing, sorting/prefs, config, i18n, load/breath pacing, rendering, FFI struct layouts)
+cargo test                     # 56 unit tests (parsing, sorting/prefs, config, i18n, load/breath pacing, rendering, FFI struct layouts)
 cargo clippy --all-targets     # should report 0 warnings
 
 # Print one menu snapshot as text lines for alignment/metric checks
@@ -95,8 +95,8 @@ cargo run -- --selftest
 ```
 CFRunLoopTimer (main thread: 5s / 10s idle back-off; no speed-up while menu is open)
   └─ Aggregator::sample()
-       ├─ libproc: proc_listallpids + proc_pidinfo(taskinfo) + proc_pid_rusage
-       ├─ netinfo::read()    ← background thread, long-lived nettop stream (1s blocks, delta rates)
+       ├─ libproc: proc_listallpids + proc_pid_rusage (+ proc_pidinfo/proc_pidpath for process metadata)
+       ├─ netinfo::read()    ← background thread, 1s snapshot from NetworkStatistics shim (delta rates)
        ├─ battery::read()    ← background thread, 30s refresh (ioreg text parsing)
        ├─ meminfo::read()    ← host_statistics64 + sysctlbyname
        └─ storage::read()    ← statfs("/System/Volumes/Data")
@@ -115,32 +115,34 @@ CFRunLoopTimer (main thread: 5s / 10s idle back-off; no speed-up while menu is o
 | `src/meminfo.rs` | Memory statistics and swap collection via pure FFI |
 | `src/storage.rs` | Data volume capacity collection (legacy `statfs` ABI) |
 | `src/menu.rs` | Stateful `MenuBuilder`, dynamically registered ObjC target class, header sorting, app submenu cache, settings submenu |
-| `src/config.rs` | User settings (dashboard toggles, language) and `NSUserDefaults` persistence |
+| `src/config.rs` | User settings (dashboard toggles, language) and sort preference, persisted in `NSUserDefaults` |
 | `src/i18n.rs` | English / Simplified Chinese message tables (compile-time static tables, no runtime allocation) |
 | `src/autostart.rs` | Launch at Login (`SMAppService.mainAppService`, lazy `dlopen`, auto-disabled outside a bundle) |
 | `src/objc.rs` | Minimal Objective-C runtime / AppKit FFI wrapper, monospaced tab-stop rich titles, `NSUserDefaults` helpers |
-| `src/layout.rs` | Column definitions, header coordinates, fixed status bar width, tab stops (single source of layout truth) |
+| `src/layout.rs` | Column definitions, sort keys/direction, header coordinates/size, fixed status bar width, tab stops (single source of layout truth) |
 | `build.sh` | Assembles and ad-hoc signs `X-Monitor.app` (replaces the bundle atomically to avoid overwriting a running binary's inode) |
 
 ### Design Notes
 
 - **Zero Objective-C source**: messages are sent directly via `objc_msgSend`; only two classes are registered dynamically (`XMonTarget` for menu actions + `NSMenuDelegate`, and `XMonHeaderCellView` for header clicks), idempotently.
-- **Memory management**: each refresh and each rich-text title runs inside an `AutoreleasePool`, and `alloc`/`new` (+1) objects are released when done; the monospaced font and both `NSParagraphStyle` attribute dictionaries are cached globally and built once.
+- **Memory management**: each refresh and each rich-text title runs inside an `AutoreleasePool`, and `alloc`/`new` (+1) objects are released when done; the monospaced font and both `NSParagraphStyle` attribute dictionaries are cached globally per font size and owned for the process lifetime.
+- **Settings changes are deferred**: toggling a setting schedules a one-shot main-run-loop timer that rebuilds the menu outside AppKit menu tracking, instead of replacing the tracked `NSMenu` synchronously from inside a menu action.
 - **On-demand refresh**: `NSMenuDelegate` tracks whether the menu is open. While open, items update in place on each sample without raising the sampling cadence (idle back-off 5s/10s is kept); while closed, rebuilding the menu is skipped (only the status bar title updates).
 - **Fixed status bar width with adaptive font size**: `layout::STATUS_WIDTH` (128pt) pins the `NSStatusItem` length so menu bar icons never shift during rotation. The font size adapts between 9 and 13 pt to the measured text width (`objc::fit_status_name` / `fit_font_size`): short text grows to 13 pt to use the fixed width, long text shrinks to 9 pt to show more characters, and only text still too wide at 9 pt is truncated by measured glyph width with "…". Only a tiny guaranteed side padding (`layout::STATUS_SIDE_PAD` = 0.5 pt) and a 4 pt dot gap are kept.
 - **Breathing load dot**: the `●` is a standalone `CALayer` (8 pt circle) added as a sublayer of the status item's button, animated with a `CABasicAnimation` on `opacity` (`1.0 ↔ 0.15`, `autoreverses`, `easeInEaseOut`, infinite repeat) composed by Core Animation — zero main-thread animation cost (measured `top` CPU ≈ 0.0%, versus ~9% when the text alpha was rewritten at 25 Hz; every `setAttributedTitle` triggers a ~3.4 ms status bar relayout). `sysload::breath_period` follows RunCat's idea of "faster with heavier load", using a single logistic curve `0.335 + 2.465 / (1 + (usage/100 / 0.4748)^3.30)`: 2.8 s per cycle at 0%, 2.36 s at 30% (light load ≤ 30% stays in the 2.x-second range), 0.87 s at 70%, 0.71 s at 80%, 0.60 s at 90%, and 0.53 s at 100%, smooth with no piecewise kink; the animation duration is updated on each sample, and changes smaller than 0.12 s are ignored so small sampling jitter doesn't reset the breath phase. The dot is positioned to the left of the centered title using the measured text width.
 - **Row index mapping**: the menu has a fixed row shape (1 header + 14 app slots + fixed dashboard rows + actions); `build` and `update` consume the same `Row` sequence, never matching on strings.
 - **Config & i18n**: settings (dashboard toggles, language, sort preference) live in `NSUserDefaults`; UI defaults to English and can switch to Simplified Chinese in Settings or via `XMonLang`.
 - **Child apps follow their parent**: a process is attributed to the outermost user application in its parent chain, so helper processes and sub-apps launched by an app (e.g. WorkBuddy and its Computer Use helper app) aggregate into the parent app.
-- **Background collection never blocks the main thread**: a long-lived `nettop` child is streamed on a background thread and `ioreg` refreshes on a timer; the main thread only reads cached values.
+- **Background collection does not block the main thread**: network bytes are sampled on a background thread from the `NetworkStatistics` shim, and `ioreg` battery data is refreshed on a timer and served from cache. Note the first battery read happens synchronously on the first sample (startup only).
 - **Single-threaded UI**: timer callbacks, menu actions and header clicks all run on the AppKit main thread; shared state uses `thread_local` with no locks.
-- **CI**: GitHub Actions runs `cargo test`, `clippy -D warnings`, `--selftest`, `--dump` and a release build on `macos-latest`.
+- **CI**: GitHub Actions runs `cargo fmt --check`, `cargo test`, `clippy -D warnings`, `--selftest`, `--dump` and a release build on `macos-latest`.
 
 ## Known Limitations
 
 - macOS only.
 - `storage.rs` links the legacy `statfs` ABI (non-INODE64 layout) and allocates the full 2168-byte buffer; if macOS ever removes that ABI, switch to `statfs$INODE64` and its struct.
-- Network monitoring relies on a long-lived `nettop` stream (one snapshot per second), which has a small constant background cost.
+- Network monitoring relies on the private `NetworkStatistics.framework` (same source as nettop/Activity Monitor); if a future macOS removes or renames its symbols, the Network column silently shows `-` (the shim logs one diagnostic line on failure).
+- Battery max-capacity parsing assumes the Apple Silicon `MaxCapacity` (percent) vs `DesignCapacity` (mAh) layout when `MaxCapacity <= 100`; verify on new hardware generations if the ioreg schema changes.
 - "Quit App" is unavailable for apps where the main process cannot be identified or the current user cannot signal it (row shows no submenu).
 - Launch at Login requires macOS 13+ and a signed `.app` bundle (`build.sh` ad-hoc signs by default; it is automatically disabled when run via `cargo run`).
 - Ad-hoc signed local builds may be blocked by Gatekeeper on first launch; allow them in System Settings → Privacy & Security, or build with Developer ID signing + notarization.

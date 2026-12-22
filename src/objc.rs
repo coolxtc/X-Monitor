@@ -1,7 +1,10 @@
 // Objective-C runtime 最小 FFI：只声明用到的函数与类型。
 
+use crate::i18n::{tr, Lang, Msg};
 use crate::layout;
-use std::ffi::{c_char, c_void};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void, CStr};
+use std::sync::{Mutex, OnceLock};
 
 pub type Id = *mut c_void;
 pub type Sel = *const c_void;
@@ -25,7 +28,8 @@ extern "C" {
     // 不能声明成变参（...）：Apple Silicon 的变参 ABI 会把参数放到栈上，与 objc_msgSend 期望的寄存器传参不符，会直接崩溃。
     pub fn objc_msgSend();
     pub fn objc_allocateClassPair(superclass: Cls, name: *const c_char, extra_bytes: usize) -> Cls;
-    pub fn class_addMethod(cls: Cls, name: Sel, imp: extern "C" fn(), types: *const c_char) -> bool;
+    pub fn class_addMethod(cls: Cls, name: Sel, imp: extern "C" fn(), types: *const c_char)
+        -> bool;
     pub fn objc_registerClassPair(cls: Cls);
     pub fn class_respondsToSelector(cls: Cls, name: Sel) -> bool;
     pub fn class_getInstanceVariable(cls: Cls, name: *const c_char) -> *const c_void;
@@ -73,6 +77,15 @@ pub fn class(name: &str) -> Id {
     unsafe { objc_getClass(c.as_ptr()) }
 }
 
+// C 字符串常量版本：零堆分配，供高频路径使用
+fn sel_c(name: &CStr) -> Sel {
+    unsafe { sel_registerName(name.as_ptr()) }
+}
+
+fn class_c(name: &CStr) -> Id {
+    unsafe { objc_getClass(name.as_ptr()) }
+}
+
 // 按方法签名发送 Objective-C 消息（x86_64 / arm64 通用）
 macro_rules! msg_send {
     ($fnty:ty, $receiver:expr, $selector:expr $(, $arg:expr)*) => {{
@@ -84,11 +97,10 @@ macro_rules! msg_send {
 // 返回 autoreleased NSString（调用方需处于 AutoreleasePool 内）
 pub fn str_to_ns(s: &str) -> Id {
     let c = std::ffi::CString::new(s).unwrap();
-    let cls = class("NSString");
     msg_send!(
         unsafe extern "C" fn(Id, Sel, *const c_char) -> Id,
-        cls,
-        sel("stringWithUTF8String:"),
+        class_c(c"NSString"),
+        sel_c(c"stringWithUTF8String:"),
         c.as_ptr()
     )
 }
@@ -98,19 +110,40 @@ pub fn call0(receiver: Id, selector: Sel) -> Id {
 }
 
 pub fn call1(receiver: Id, selector: Sel, arg: Id) -> Id {
-    msg_send!(unsafe extern "C" fn(Id, Sel, Id) -> Id, receiver, selector, arg)
+    msg_send!(
+        unsafe extern "C" fn(Id, Sel, Id) -> Id,
+        receiver,
+        selector,
+        arg
+    )
 }
 
 pub fn call1f(receiver: Id, selector: Sel, arg: f64) -> Id {
-    msg_send!(unsafe extern "C" fn(Id, Sel, f64) -> Id, receiver, selector, arg)
+    msg_send!(
+        unsafe extern "C" fn(Id, Sel, f64) -> Id,
+        receiver,
+        selector,
+        arg
+    )
 }
 
 pub fn call1ll(receiver: Id, selector: Sel, arg: i64) -> Id {
-    msg_send!(unsafe extern "C" fn(Id, Sel, i64) -> Id, receiver, selector, arg)
+    msg_send!(
+        unsafe extern "C" fn(Id, Sel, i64) -> Id,
+        receiver,
+        selector,
+        arg
+    )
 }
 
 pub fn call2(receiver: Id, selector: Sel, a: Id, b: Id) -> Id {
-    msg_send!(unsafe extern "C" fn(Id, Sel, Id, Id) -> Id, receiver, selector, a, b)
+    msg_send!(
+        unsafe extern "C" fn(Id, Sel, Id, Id) -> Id,
+        receiver,
+        selector,
+        a,
+        b
+    )
 }
 
 pub fn call3(receiver: Id, selector: Sel, a: Id, b: Id, c: Id) -> Id {
@@ -147,7 +180,21 @@ extern "C" {
     static NSParagraphStyleAttributeName: Id;
     static NSBaselineOffsetAttributeName: Id;
     static NSKernAttributeName: Id;
-    fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
+}
+
+extern "C" {
+    fn dlopen(path: *const c_char, flags: i32) -> *mut c_void;
+}
+
+const RTLD_LAZY: i32 = 1;
+
+// 按路径动态加载 framework（直接链接不会自动注册其中的 ObjC 类）；成功返回 true
+pub fn dlopen_framework(path: &str) -> bool {
+    let Ok(c_path) = std::ffi::CString::new(path) else {
+        return false;
+    };
+    let handle = unsafe { dlopen(c_path.as_ptr(), RTLD_LAZY) };
+    !handle.is_null()
 }
 
 // 状态栏圆点（●）几何（pt）：8x8 圆，紧贴文字左侧，随文本重新居中
@@ -196,7 +243,8 @@ fn status_measure(text: &str, attrs: Id) -> f64 {
 
 // 状态栏文本可用宽度（pt）：固定项宽减去左右边距与「圆点 + 间距」占位
 fn status_text_budget() -> f64 {
-    (crate::layout::STATUS_WIDTH - 2.0 * crate::layout::STATUS_SIDE_PAD - DOT_SIZE - DOT_GAP).max(0.0)
+    (crate::layout::STATUS_WIDTH - 2.0 * crate::layout::STATUS_SIDE_PAD - DOT_SIZE - DOT_GAP)
+        .max(0.0)
 }
 
 // 在给定字号下量文本实际渲染宽度（pt）
@@ -211,7 +259,7 @@ fn measure_at_size(text: &str, size: f64) -> f64 {
 // 按文本实测宽度在 [MIN, MAX] 内选字号：取能让整段文本放下的最大字号。
 // 短文本（五六个字符）长到 MAX 有效利用固定宽度；长文本逐步缩到 MIN 尽量多显示字；
 // 连 MIN 都放不下时返回 MIN，由 fit_status_name 在 MIN 字号下截断加省略号。
-fn fit_font_size(text: &str) -> f64 {
+pub fn fit_font_size(text: &str) -> f64 {
     let budget = status_text_budget();
     let (min, max) = (
         crate::layout::STATUS_FONT_SIZE_MIN,
@@ -240,7 +288,8 @@ fn fit_font_size(text: &str) -> f64 {
 // 按真实字形宽截断应用名：整名在选定字号下放得下原样返回，否则取最长可容纳前缀
 // + 「…」+ suffix（字号取到 MIN 仍放不下时按 MIN 截断）。
 // 比例字体下不按字符格估算，避免窄字符浪费预算、宽字符溢出。
-pub fn fit_status_name(name: &str, suffix: &str) -> String {
+// 返回（显示文本, 选定字号）：字号由调用方传给 set_status_text，避免二次测量。
+pub fn fit_status_name(name: &str, suffix: &str) -> (String, f64) {
     let _pool = AutoreleasePool::new();
     let full = format!("{name}{suffix}");
     let size = fit_font_size(&full);
@@ -249,7 +298,7 @@ pub fn fit_status_name(name: &str, suffix: &str) -> String {
     let budget = status_text_budget();
     if status_measure(&full, attrs) <= budget {
         release(attrs);
-        return full;
+        return (full, size);
     }
     // 二分最大前缀长度：候选 = 前缀 + 「…」+ suffix
     let chars: Vec<char> = name.chars().collect();
@@ -267,22 +316,21 @@ pub fn fit_status_name(name: &str, suffix: &str) -> String {
     }
     release(attrs);
     let prefix: String = chars[..lo].iter().collect();
-    format!("{prefix}…{suffix}")
+    (format!("{prefix}…{suffix}"), size)
 }
 
 // CALayer 对象（+1，进程生命周期内不释放）与当前呼吸周期
-static DOT_LAYER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-static DOT_PERIOD: std::sync::Mutex<f64> = std::sync::Mutex::new(0.0);
+static DOT_LAYER: OnceLock<usize> = OnceLock::new();
+static DOT_PERIOD: Mutex<f64> = Mutex::new(0.0);
+// 上次设置到圆点的 CGColor 指针（0 表示尚未设置）
+static LAST_DOT_COLOR: Mutex<usize> = Mutex::new(0);
 
 // 在状态栏按钮上安装独立 CALayer 圆点，呼吸透明度动画交给 Core Animation（渲染进程合成）。
 // 不能用文本改透明度做动画：实测每次 setTitle/setAttributedTitle 触发菜单栏项重排约 3.4ms，
 // 25Hz 会把本进程自身 CPU 拉到 ~9%（8 核机器）。
 pub fn setup_status_dot(button: Id) {
     let _pool = AutoreleasePool::new();
-    unsafe {
-        let path = c"/System/Library/Frameworks/QuartzCore.framework/QuartzCore".as_ptr();
-        dlopen(path, 1); // RTLD_LAZY
-    }
+    dlopen_framework("/System/Library/Frameworks/QuartzCore.framework/QuartzCore");
     // 转为 layer-backed，button.layer 才非空
     call1ll(button, sel("setWantsLayer:"), 1);
     let parent = call0(button, sel("layer"));
@@ -298,7 +346,12 @@ pub fn setup_status_dot(button: Id) {
         w: DOT_SIZE,
         h: DOT_SIZE,
     };
-    msg_send!(unsafe extern "C" fn(Id, Sel, CGRect), dot, sel("setFrame:"), frame);
+    msg_send!(
+        unsafe extern "C" fn(Id, Sel, CGRect),
+        dot,
+        sel("setFrame:"),
+        frame
+    );
     call1f(dot, sel("setCornerRadius:"), DOT_SIZE / 2.0);
     call1(parent, sel("addSublayer:"), dot);
     if DOT_LAYER.set(dot as usize).is_err() {
@@ -311,18 +364,22 @@ pub fn setup_status_dot(button: Id) {
 
 // 安装最小主菜单：仅提供「退出」的 Command+Q 键位。菜单栏应用无主菜单时需要它，
 // 否则菜单展开（tracking 模式）下 Command+Q 不会分发。
-pub fn setup_main_menu() {
+pub fn setup_main_menu(lang: Lang) {
     let _pool = AutoreleasePool::new();
     let app = call0(class("NSApplication"), sel("sharedApplication"));
     let main = call0(class("NSMenu"), sel("new")); // +1
     let app_item = new_menu_item("X-Monitor");
     let app_menu = call0(class("NSMenu"), sel("new")); // +1
-    let quit = new_menu_item("Quit X-Monitor");
+    let quit = new_menu_item(tr(lang, Msg::QuitSelf));
     call1(quit, sel("setAction:"), sel("terminate:") as Id);
     call1(quit, sel("setTarget:"), app);
     call1(quit, sel("setKeyEquivalent:"), str_to_ns("q"));
     const NSEVENT_MODIFIER_FLAG_COMMAND: i64 = 1 << 20;
-    call1ll(quit, sel("setKeyEquivalentModifierMask:"), NSEVENT_MODIFIER_FLAG_COMMAND);
+    call1ll(
+        quit,
+        sel("setKeyEquivalentModifierMask:"),
+        NSEVENT_MODIFIER_FLAG_COMMAND,
+    );
     call1(app_menu, sel("addItem:"), quit);
     release(quit);
     call1(app_item, sel("setSubmenu:"), app_menu);
@@ -339,9 +396,22 @@ pub fn refresh_dot_color() {
     let _pool = AutoreleasePool::new();
     let base = call0(class("NSColor"), sel("labelColor"));
     let cg = call0(base, sel("CGColor"));
-    if !cg.is_null() {
-        call1(*dot as Id, sel("setBackgroundColor:"), cg);
+    if cg.is_null() {
+        return;
     }
+    // 颜色未变直接返回，避免每 tick 触发图层属性写入与重绘
+    {
+        let mut guard = LAST_DOT_COLOR.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == cg as usize {
+            return;
+        }
+        *guard = cg as usize;
+    }
+    // 关掉隐式动画：颜色切换瞬时生效
+    call0(class("CATransaction"), sel("begin"));
+    call1ll(class("CATransaction"), sel("setDisableActions:"), 1);
+    call1(*dot as Id, sel("setBackgroundColor:"), cg);
+    call0(class("CATransaction"), sel("commit"));
 }
 
 // 设置呼吸周期（秒，一亮一灭为一轮）：duration 半程 + autoreverses 做无限往返，
@@ -397,10 +467,10 @@ pub fn update_breath_period(period: f64) {
 
 // 状态栏文字（不含圆点）：沿用 button 系统居中标题（高亮自动反色、无裁剪），
 // 量出文本排版宽后把 ● 圆点 layer 摆到文字左侧并整体居中。
-pub fn set_status_text(button: Id, text: &str) {
+// font_size 由 fit_status_name 选定，这里不再重复测量选字号。
+pub fn set_status_text(button: Id, text: &str, font_size: f64) {
     let _pool = AutoreleasePool::new();
-    // 按文本实测宽度动态选字号：[MIN, MAX]，短文本放大、长文本缩小
-    let font = status_font(fit_font_size(text));
+    let font = status_font(font_size);
     let dict = status_attrs(font); // +1
 
     // 先量一个普通空格在该字体下的宽度，用于给前导空格补齐到「圆点+间距」总宽
@@ -441,7 +511,15 @@ pub fn set_status_text(button: Id, text: &str) {
     add_attr(s, para_key, para, range);
     release(para);
     let kern_val = call1f(class("NSNumber"), sel("numberWithDouble:"), kern);
-    add_attr(s, kern_key, kern_val, NSRange { location: 0, length: 1 });
+    add_attr(
+        s,
+        kern_key,
+        kern_val,
+        NSRange {
+            location: 0,
+            length: 1,
+        },
+    );
 
     let size: CGSize = msg_send!(unsafe extern "C" fn(Id, Sel) -> CGSize, s, sel("size"));
     call1(button, sel("setAttributedTitle:"), s);
@@ -518,12 +596,12 @@ pub fn set_mem_title(item: Id, text: &str, size: f64) {
     set_title_with_attrs(item, text, attrs);
 }
 
-// 字体与属性字典（font + paragraphStyle）全局只构建一次：
-// 菜单每 tick 更新约 30~50 个标题，之前每次都重建 font/tabs/paragraphStyle 是主要热点。
-// 对象为 +1 长期持有，只在主线程访问，进程生命周期内不释放。
-static TABLE_ATTRS: std::sync::OnceLock<(u64, usize)> = std::sync::OnceLock::new();
-static BOARD_ATTRS: std::sync::OnceLock<(u64, usize)> = std::sync::OnceLock::new();
-static FONT: std::sync::OnceLock<(u64, usize)> = std::sync::OnceLock::new();
+// 字体与属性字典按字号缓存：菜单每 tick 更新约 30~50 个标题，
+// 之前每次都重建 font/tabs/paragraphStyle 是主要热点。
+// 缓存值为 +1 长期持有（仅主线程访问，进程生命周期内不释放），命中直接复用。
+static TABLE_ATTRS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+static BOARD_ATTRS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+static FONTS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
 
 fn create_font(size: f64) -> Id {
     unsafe {
@@ -539,16 +617,24 @@ fn create_font(size: f64) -> Id {
     }
 }
 
+// 返回 +1 且由 FONTS 长期持有的字体对象
 fn mono_font(size: f64) -> Id {
-    let bits = size.to_bits();
-    match FONT.get_or_init(|| (bits, create_font(size) as usize)) {
-        &(b, p) if b == bits => p as Id,
-        // 非常规尺寸不缓存（调用方处于 AutoreleasePool 内）
-        _ => create_font(size),
+    let key = size.to_bits();
+    let cache = FONTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&p) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return p as Id;
     }
+    let font = create_font(size); // +1
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let p = *guard.entry(key).or_insert(font as usize);
+    if p != font as usize {
+        release(font);
+    }
+    p as Id
 }
 
-// 构建 +1 属性字典（font + paragraphStyle），tab stops 按像素定位列
+// 构建 +1 属性字典（font + paragraphStyle），tab stops 按像素定位列；
+// 字体由 mono_font 长期持有（字典会 retain），这里不释放
 fn create_attrs(locations: &[f64], size: f64) -> Id {
     let _pool = AutoreleasePool::new();
     unsafe {
@@ -583,34 +669,43 @@ fn create_attrs(locations: &[f64], size: f64) -> Id {
         // 可变字典逐个设置，避开 variadic 多参数
         let dict = call0(class("NSMutableDictionary"), sel("new")); // +1
         call2(dict, sel("setObject:forKey:"), font, NSFontAttributeName);
-        call2(dict, sel("setObject:forKey:"), para, NSParagraphStyleAttributeName);
+        call2(
+            dict,
+            sel("setObject:forKey:"),
+            para,
+            NSParagraphStyleAttributeName,
+        );
         release(para);
         dict
     }
 }
 
-fn cached_attrs(
-    cell: &std::sync::OnceLock<(u64, usize)>,
-    locations: &[f64],
-    size: f64,
-) -> Id {
-    let bits = size.to_bits();
-    match cell.get_or_init(|| (bits, create_attrs(locations, size) as usize)) {
-        &(b, p) if b == bits => p as Id,
-        _ => create_attrs(locations, size),
+// 返回 +1 且由缓存（TABLE_ATTRS / BOARD_ATTRS）长期持有的属性字典
+fn cached_attrs(which: &OnceLock<Mutex<HashMap<u64, usize>>>, locations: &[f64], size: f64) -> Id {
+    let key = size.to_bits();
+    let cache = which.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&p) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return p as Id;
     }
+    let attrs = create_attrs(locations, size); // +1
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let p = *guard.entry(key).or_insert(attrs as usize);
+    if p != attrs as usize {
+        release(attrs);
+    }
+    p as Id
 }
 
 // 复用缓存的属性字典：每次只新建 NSString 与 NSAttributedString
 fn set_title_with_attrs(item: Id, text: &str, attrs: Id) {
     let _pool = AutoreleasePool::new();
     let attr_str = call2(
-        call0(class("NSAttributedString"), sel("alloc")),
-        sel("initWithString:attributes:"),
+        call0(class_c(c"NSAttributedString"), sel_c(c"alloc")),
+        sel_c(c"initWithString:attributes:"),
         str_to_ns(text),
         attrs,
     ); // +1
-    call1(item, sel("setAttributedTitle:"), attr_str);
+    call1(item, sel_c(c"setAttributedTitle:"), attr_str);
     release(attr_str);
 }
 
@@ -635,16 +730,38 @@ pub fn make_label_with_size(text: &str, frame: CGRect, size: f64) -> Id {
     tf
 }
 
-// NSString -> Rust String（obj 为 nil 或无 UTF-8 内容时返回 None）
-pub fn ns_to_string(obj: Id) -> Option<String> {
+// 查询对象是否为指定类（或其子类）的实例；obj 为空或类不存在返回 false
+pub fn is_kind_of_class(obj: Id, class_name: &str) -> bool {
     if obj.is_null() {
+        return false;
+    }
+    let cls = class(class_name);
+    if cls.is_null() {
+        return false;
+    }
+    msg_send!(
+        unsafe extern "C" fn(Id, Sel, Id) -> i8,
+        obj,
+        sel("isKindOfClass:"),
+        cls
+    ) != 0
+}
+
+// NSString -> Rust String（obj 为 nil 或不是 NSString 时返回 None）
+pub fn ns_to_string(obj: Id) -> Option<String> {
+    if obj.is_null() || !is_kind_of_class(obj, "NSString") {
         return None;
     }
     let c = call0(obj, sel("UTF8String")) as *const c_char;
     if c.is_null() {
         return None;
     }
-    unsafe { std::ffi::CStr::from_ptr(c).to_str().ok().map(|s| s.to_owned()) }
+    unsafe {
+        std::ffi::CStr::from_ptr(c)
+            .to_str()
+            .ok()
+            .map(|s| s.to_owned())
+    }
 }
 
 // NSUserDefaults 读写（偏好设置，持久化到应用域 plist）
@@ -655,12 +772,16 @@ pub fn defaults_string(key: &str) -> Option<String> {
     ns_to_string(obj)
 }
 
-// 系统首选语言（BCP 47，如 "zh-Hans-CN"）；AppKit 未加载时返回 None
+// 写入偏好（NSUserDefaults 自动持久化，无需 synchronize）
 pub fn defaults_set_string(key: &str, value: &str) {
     let _pool = AutoreleasePool::new();
     let defaults = call0(class("NSUserDefaults"), sel("standardUserDefaults"));
-    call2(defaults, sel("setObject:forKey:"), str_to_ns(value), str_to_ns(key));
-    call0(defaults, sel("synchronize"));
+    call2(
+        defaults,
+        sel("setObject:forKey:"),
+        str_to_ns(value),
+        str_to_ns(key),
+    );
 }
 
 // 返回 +1 NSMenuItem
@@ -691,7 +812,7 @@ mod tests {
     fn set_status_text_keeps_text() {
         let _app = call0(class("NSApplication"), sel("sharedApplication"));
         let btn = call0(class("NSButton"), sel("new"));
-        set_status_text(btn, "Safari 12%");
+        set_status_text(btn, "Safari 12%", crate::layout::STATUS_FONT_SIZE_MAX);
         let att = call0(btn, sel("attributedTitle"));
         assert_eq!(
             ns_to_string(call0(att, sel("string"))).as_deref(),
@@ -701,21 +822,38 @@ mod tests {
     }
 
     #[test]
+    fn ns_to_string_rejects_non_string() {
+        let _pool = AutoreleasePool::new();
+        assert_eq!(ns_to_string(std::ptr::null_mut()), None);
+        let num = call_int_to_obj(class("NSNumber"), sel("numberWithInt:"), 1);
+        assert_eq!(ns_to_string(num), None);
+        assert_eq!(ns_to_string(str_to_ns("ok")).as_deref(), Some("ok"));
+    }
+
+    #[test]
     fn fit_status_name_truncates_by_measured_pixel_width() {
+        let (min, max) = (
+            crate::layout::STATUS_FONT_SIZE_MIN,
+            crate::layout::STATUS_FONT_SIZE_MAX,
+        );
         // 短名放得下：原样返回，不加省略号
-        assert_eq!(fit_status_name("A", " 50%"), "A 50%");
+        let (short, size) = fit_status_name("A", " 50%");
+        assert_eq!(short, "A 50%");
+        assert_eq!(size, max);
         // 超长名：截断后保留后缀、带省略号，且实测宽度不超过预算
         let long = "AnExtremelyLongApplicationNameThatCannotFit";
-        let out = fit_status_name(long, " 100%");
+        let (out, size) = fit_status_name(long, " 100%");
         assert!(out.ends_with("… 100%"));
         assert!(out.len() < long.len() + 6);
+        assert!((min..=max).contains(&size), "size {}", size);
         let _pool = AutoreleasePool::new();
-        let attrs = status_attrs(status_font(crate::layout::STATUS_FONT_SIZE_MIN));
+        let attrs = status_attrs(status_font(size));
         assert!(status_measure(&out, attrs) <= status_text_budget());
         release(attrs);
         // 中文名同样按实测宽度截断
-        let zh = fit_status_name("活动监视器测试应用名称", " 42%");
+        let (zh, zh_size) = fit_status_name("活动监视器测试应用名称", " 42%");
         assert!(zh.ends_with("… 42%"));
+        assert!((min..=max).contains(&zh_size), "size {}", zh_size);
     }
 
     #[test]
@@ -726,7 +864,10 @@ mod tests {
         );
         // 短文本放大到上限，长文本缩到下限，中等长度落在区间内
         assert_eq!(fit_font_size("A 50%"), max);
-        assert_eq!(fit_font_size("AnExtremelyLongApplicationNameThatCannotFit 100%"), min);
+        assert_eq!(
+            fit_font_size("AnExtremelyLongApplicationNameThatCannotFit 100%"),
+            min
+        );
         let mid = fit_font_size("Visual Studio Code 25%");
         assert!((min..=max).contains(&mid), "size {}", mid);
         // 选定字号下整段文本一定不超过预算

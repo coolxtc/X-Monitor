@@ -1,8 +1,10 @@
 // 内存详情采集：host_statistics64 + sysctlbyname 纯 FFI，零子进程。
 // 对应活动监视器内存看板的字段。
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_void, CStr};
+use std::sync::OnceLock;
 
+// 字段仅为 C ABI 布局占位（部分未读取），不可增删或调整顺序
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 #[allow(dead_code)]
@@ -46,12 +48,7 @@ struct XswUsage {
 #[link(name = "System", kind = "dylib")]
 extern "C" {
     fn mach_host_self() -> u32;
-    fn host_statistics64(
-        host: u32,
-        flavor: i32,
-        info: *mut c_void,
-        count: *mut u32,
-    ) -> i32;
+    fn host_statistics64(host: u32, flavor: i32, info: *mut c_void, count: *mut u32) -> i32;
     fn sysctlbyname(
         name: *const c_char,
         oldp: *mut c_void,
@@ -69,11 +66,11 @@ const HOST_VM_INFO64: i32 = 4;
 // 但 XNU 实际口径是 (active + inactive + free + speculative) / 总页数——包含活跃应用内存
 // 与文件缓存，并非真正空闲 RAM（实际 free 页常不足 1%），显示出来会让人误以为内存大量空闲，
 // 因此不再展示，仅在读不到内核档位（0）时用于兜底分档。
-pub const PRESSURE_STATE_NORMAL: u64 = 1;
-pub const PRESSURE_STATE_WARNING: u64 = 2;
-pub const PRESSURE_STATE_CRITICAL: u64 = 4;
-pub const PRESSURE_WARN: u64 = 60;
-pub const PRESSURE_CRITICAL: u64 = 30;
+const PRESSURE_STATE_NORMAL: u64 = 1;
+const PRESSURE_STATE_WARNING: u64 = 2;
+const PRESSURE_STATE_CRITICAL: u64 = 4;
+const PRESSURE_WARN: u64 = 60;
+const PRESSURE_CRITICAL: u64 = 30;
 
 pub struct MemInfo {
     pub pressure_free: u64, // 内核可用非压缩内存比例（kern.memorystatus_level，非真正空闲 RAM）
@@ -87,20 +84,40 @@ pub struct MemInfo {
     pub compressed_gb: f64,
 }
 
-fn sysctl_u64(name: &str) -> Option<u64> {
-    let c = std::ffi::CString::new(name).ok()?;
+// 仅接受内核回写长度恰好等于目标类型宽度的结果，不依赖端序/零初始化
+fn sysctl_u64(name: &CStr) -> Option<u64> {
     let mut value: u64 = 0;
     let mut len = std::mem::size_of::<u64>();
     let ret = unsafe {
         sysctlbyname(
-            c.as_ptr(),
+            name.as_ptr(),
             &mut value as *mut _ as *mut c_void,
             &mut len,
             std::ptr::null_mut(),
             0,
         )
     };
-    if ret == 0 {
+    if ret == 0 && len == std::mem::size_of::<u64>() {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+// 读 int 型 sysctl（kern.memorystatus_level / kern.memorystatus_vm_pressure_level 均为 4 字节）
+fn sysctl_i32(name: &CStr) -> Option<i32> {
+    let mut value: i32 = 0;
+    let mut len = std::mem::size_of::<i32>();
+    let ret = unsafe {
+        sysctlbyname(
+            name.as_ptr(),
+            &mut value as *mut _ as *mut c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ret == 0 && len == std::mem::size_of::<i32>() {
         Some(value)
     } else {
         None
@@ -108,8 +125,19 @@ fn sysctl_u64(name: &str) -> Option<u64> {
 }
 
 fn page_size() -> u64 {
-    static PAGE_SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PAGE_SIZE.get_or_init(|| sysctl_u64("hw.pagesize").unwrap_or(4096))
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| sysctl_u64(c"hw.pagesize").unwrap_or(4096))
+}
+
+// 物理内存恒定不变，读一次缓存
+fn physical_gb() -> f64 {
+    static PHYSICAL_GB: OnceLock<f64> = OnceLock::new();
+    *PHYSICAL_GB.get_or_init(|| {
+        sysctl_u64(c"hw.memsize").unwrap_or(16 * 1024 * 1024 * 1024) as f64
+            / 1024.0
+            / 1024.0
+            / 1024.0
+    })
 }
 
 fn pages_to_gb(pages: u64, page: u64) -> f64 {
@@ -143,8 +171,8 @@ fn read_swap_used_gb() -> f64 {
 }
 
 // 缓存 host port：mach_host_self() 每次调用都会递增 send right 引用，不能每周期重复取
-fn host_port() -> u32 {
-    static HOST_PORT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+pub fn host_port() -> u32 {
+    static HOST_PORT: OnceLock<u32> = OnceLock::new();
     *HOST_PORT.get_or_init(|| unsafe { mach_host_self() })
 }
 
@@ -166,11 +194,28 @@ fn vm_stats() -> Option<VmStatistics64> {
     }
 }
 
+// 返回 (used_gb, cached_gb, wired_gb, app_gb, compressed_gb)，纯函数便于单测
+fn compute_usage(st: &VmStatistics64, page: u64) -> (f64, f64, f64, f64, f64) {
+    let wired = pages_to_gb(st.wire_count as u64, page);
+    let compressed = pages_to_gb(st.compressor_page_count as u64, page);
+    let anon = pages_to_gb(st.internal_page_count as u64, page);
+    let purge = pages_to_gb(st.purgeable_count as u64, page);
+    let app = (anon - purge).max(0.0);
+    let cached = pages_to_gb(st.external_page_count as u64, page) + purge;
+    // 关键：已用含完整 anonymous，不扣 purgeable
+    let used = anon + wired + compressed;
+    (used, cached, wired, app, compressed)
+}
+
 pub fn read() -> MemInfo {
-    let physical = sysctl_u64("hw.memsize").unwrap_or(16 * 1024 * 1024 * 1024) as f64
-        / 1024.0 / 1024.0 / 1024.0;
-    let pressure_free = sysctl_u64("kern.memorystatus_level").unwrap_or(100);
-    let pressure_state = sysctl_u64("kern.memorystatus_vm_pressure_level").unwrap_or(0);
+    let physical = physical_gb();
+    // int 型 sysctl 负值视为无效，走现有兜底（level 缺省 100、state 缺省 0）
+    let pressure_free = sysctl_i32(c"kern.memorystatus_level")
+        .filter(|&v| v >= 0)
+        .map_or(100, |v| v as u64);
+    let pressure_state = sysctl_i32(c"kern.memorystatus_vm_pressure_level")
+        .filter(|&v| v >= 0)
+        .map_or(0, |v| v as u64);
     let page = page_size();
 
     // 活动监视器精确口径（实测对齐）：
@@ -178,19 +223,9 @@ pub fn read() -> MemInfo {
     //   已缓存文件 = 文件页(external) + 可清除页(purgeable)
     //   已使用内存 = 匿名页(internal, **不减 purgeable**) + 联动(wired) + 压缩(compressor_page_count)
     //   压缩器显示 = compressor_page_count × 页大小（非 compressor_bytes_used）
-    let (used_gb, cached_gb, wired_gb, app_gb, compressed_gb) = if let Some(st) = vm_stats() {
-        let wired = pages_to_gb(st.wire_count as u64, page);
-        let compressed = pages_to_gb(st.compressor_page_count as u64, page);
-        let anon = pages_to_gb(st.internal_page_count as u64, page);
-        let purge = pages_to_gb(st.purgeable_count as u64, page);
-        let app = (anon - purge).max(0.0);
-        let cached = pages_to_gb(st.external_page_count as u64, page) + purge;
-        // 关键：已用含完整 anonymous，不扣 purgeable
-        let used = anon + wired + compressed;
-        (used, cached, wired, app, compressed)
-    } else {
-        (0.0, 0.0, 0.0, 0.0, 0.0)
-    };
+    let (used_gb, cached_gb, wired_gb, app_gb, compressed_gb) = vm_stats()
+        .map(|st| compute_usage(&st, page))
+        .unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
     let swap_used = read_swap_used_gb();
 
     MemInfo {
@@ -273,7 +308,10 @@ mod tests {
         assert_eq!(level_name(PRESSURE_STATE_NORMAL, 70, Lang::Zh), "正常");
         assert_eq!(level_name(PRESSURE_STATE_WARNING, 70, Lang::Zh), "警告");
         assert_eq!(level_name(PRESSURE_STATE_CRITICAL, 70, Lang::Zh), "紧张");
-        assert_eq!(level_name(PRESSURE_STATE_CRITICAL, 70, Lang::En), "Critical");
+        assert_eq!(
+            level_name(PRESSURE_STATE_CRITICAL, 70, Lang::En),
+            "Critical"
+        );
         // 档位缺失（0）时按空闲百分比兜底
         assert_eq!(level_name(0, PRESSURE_WARN + 10, Lang::Zh), "正常");
         assert_eq!(level_name(0, PRESSURE_WARN, Lang::Zh), "正常");
@@ -286,6 +324,49 @@ mod tests {
     fn pages_to_gb_uses_page_size() {
         assert_eq!(pages_to_gb(262_144, 4096), 1.0);
         assert_eq!(pages_to_gb(0, 4096), 0.0);
+    }
+
+    #[test]
+    fn compute_usage_matches_activity_monitor_formulas() {
+        // page = 4096 时 262144 页 = 1 GiB
+        let st = VmStatistics64 {
+            wire_count: 131_072,           // 0.5 GiB
+            purgeable_count: 65_536,       // 0.25 GiB
+            compressor_page_count: 32_768, // 0.125 GiB
+            external_page_count: 131_072,  // 0.5 GiB
+            internal_page_count: 262_144,  // 1 GiB
+            ..Default::default()
+        };
+        let (used, cached, wired, app, compressed) = compute_usage(&st, 4096);
+        assert!((used - 1.625).abs() < 1e-9); // 匿名 + 联动 + 压缩（不扣 purgeable）
+        assert!((cached - 0.75).abs() < 1e-9); // 文件页 + 可清除页
+        assert!((wired - 0.5).abs() < 1e-9);
+        assert!((app - 0.75).abs() < 1e-9); // 匿名 - 可清除页
+        assert!((compressed - 0.125).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compute_usage_clamps_app_when_purgeable_exceeds_anon() {
+        // 可清除页大于匿名页时 App 内存钳到 0，已用与缓存仍按各自公式计算
+        let st = VmStatistics64 {
+            purgeable_count: 65_536,      // 0.25 GiB
+            internal_page_count: 32_768,  // 0.125 GiB
+            external_page_count: 131_072, // 0.5 GiB
+            ..Default::default()
+        };
+        let (used, cached, _, app, _) = compute_usage(&st, 4096);
+        assert_eq!(app, 0.0);
+        assert!((cached - 0.75).abs() < 1e-9);
+        assert!((used - 0.125).abs() < 1e-9); // 已用不减 purgeable
+    }
+
+    #[test]
+    fn sysctl_helpers_accept_real_kernel_keys() {
+        // 长度校验后，u64 键（8 字节）与 int 键（4 字节）都应读成功
+        assert!(sysctl_u64(c"hw.memsize").is_some_and(|v| v > 0));
+        assert!(sysctl_u64(c"hw.pagesize").is_some_and(|v| v > 0));
+        assert!(sysctl_i32(c"kern.memorystatus_level").is_some());
+        assert!(sysctl_i32(c"kern.memorystatus_vm_pressure_level").is_some());
     }
 
     #[test]

@@ -6,7 +6,6 @@ const HOST_CPU_LOAD_INFO_COUNT: u32 = 4; // user, system, idle, nice
 
 #[link(name = "System")]
 extern "C" {
-    fn mach_host_self() -> u32;
     fn host_statistics(
         host_priv: u32,
         flavor: i32,
@@ -15,8 +14,9 @@ extern "C" {
     ) -> i32;
 }
 
+// 字段仅为 C ABI 布局对应，不可增删或调整顺序
 #[repr(C)]
-#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Default, Clone, Copy)]
 struct HostCpuLoad {
     ticks: [u32; 4],
 }
@@ -26,7 +26,8 @@ fn host_load() -> Option<HostCpuLoad> {
     let mut count = HOST_CPU_LOAD_INFO_COUNT;
     let kr = unsafe {
         host_statistics(
-            mach_host_self(),
+            // 复用 meminfo 缓存的 host port，避免每次采样重复 mach_host_self() 泄漏 send right
+            crate::meminfo::host_port(),
             HOST_CPU_LOAD_INFO,
             load.ticks.as_mut_ptr() as *mut i32,
             &mut count,
@@ -125,7 +126,8 @@ mod tests {
 
     #[test]
     fn breath_period_shortens_with_load() {
-        let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "got {}, want {}", got, want);
+        let near =
+            |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "got {}, want {}", got, want);
         near(breath_period(0.0), 2.8);
         // ≤30% 轻度负载维持 2.x 秒
         assert!((breath_period(10.0) - 2.79).abs() < 0.02);
@@ -155,8 +157,7 @@ mod tests {
         }
         // 平滑：任意 1% 步长的二阶差分有界，曲线没有分段拐点
         for i in 1..100 {
-            let d2 = breath_period((i + 1) as f64)
-                - 2.0 * breath_period(i as f64)
+            let d2 = breath_period((i + 1) as f64) - 2.0 * breath_period(i as f64)
                 + breath_period((i - 1) as f64);
             assert!(d2.abs() < 0.01, "curvature spike at {}%: {}", i, d2);
         }

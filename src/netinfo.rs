@@ -26,9 +26,9 @@ extern "C" {
 }
 
 static CACHE: OnceLock<Mutex<Arc<NetRates>>> = OnceLock::new();
-static STARTED: OnceLock<()> = OnceLock::new();
 
 pub fn read() -> Arc<NetRates> {
+    // CACHE 的 get_or_init 保证刷新线程只启动一次
     let cache = CACHE.get_or_init(|| {
         start_refresher();
         Mutex::new(Arc::new(NetRates::new()))
@@ -37,27 +37,29 @@ pub fn read() -> Arc<NetRates> {
 }
 
 fn start_refresher() {
-    STARTED.get_or_init(|| {
-        std::thread::spawn(|| {
-            unsafe { xm_netstat_start() };
-            // 等 source 回调完成初始建表后取基线
-            std::thread::sleep(Duration::from_millis(200));
-            let mut prev = snapshot();
-            let mut prev_at = Instant::now();
-            loop {
-                std::thread::sleep(Duration::from_secs(1));
-                let cur = snapshot();
-                let now = Instant::now();
-                publish(compute_rates(&prev, prev_at, &cur, now));
-                prev = cur;
-                prev_at = now;
-            }
-        });
+    std::thread::spawn(|| {
+        unsafe { xm_netstat_start() };
+        // 等 source 回调完成初始建表后取基线
+        std::thread::sleep(Duration::from_millis(200));
+        let mut prev = snapshot();
+        let mut prev_at = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let cur = snapshot();
+            let now = Instant::now();
+            publish(compute_rates(&prev, prev_at, &cur, now));
+            prev = cur;
+            prev_at = now;
+        }
     });
 }
 
 fn snapshot() -> NetBytes {
-    let mut buf = [NetEntry { pid: 0, rx: 0, tx: 0 }; MAX_ENTRIES];
+    let mut buf = [NetEntry {
+        pid: 0,
+        rx: 0,
+        tx: 0,
+    }; MAX_ENTRIES];
     let n = unsafe { xm_netstat_snapshot(buf.as_mut_ptr(), MAX_ENTRIES as i32) };
     let n = n.clamp(0, MAX_ENTRIES as i32) as usize;
     buf[..n].iter().map(|e| (e.pid, (e.rx, e.tx))).collect()
@@ -72,12 +74,7 @@ fn publish(rates: NetRates) {
 }
 
 // 用相邻两次快照的真实时间间隔算每个 pid 的速率；无基线、计数器回退或窗口过小则跳过
-fn compute_rates(
-    prev: &NetBytes,
-    prev_at: Instant,
-    cur: &NetBytes,
-    now: Instant,
-) -> NetRates {
+fn compute_rates(prev: &NetBytes, prev_at: Instant, cur: &NetBytes, now: Instant) -> NetRates {
     let dt = now.duration_since(prev_at).as_secs_f64();
     if dt <= 0.1 {
         return NetRates::new();
@@ -133,6 +130,8 @@ mod tests {
         let t0 = Instant::now();
         let prev: NetBytes = [(1, (0, 0))].into_iter().collect();
         let cur: NetBytes = [(1, (100, 100))].into_iter().collect();
-        assert!(compute_rates(&prev, t0, &cur, t0 + std::time::Duration::from_millis(50)).is_empty());
+        assert!(
+            compute_rates(&prev, t0, &cur, t0 + std::time::Duration::from_millis(50)).is_empty()
+        );
     }
 }
