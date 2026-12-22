@@ -19,7 +19,7 @@
 
 ## 环境与构建
 
-要求 macOS（LP64），Xcode Command Line Tools，Rust stable（edition 2021）。开机自启依赖 macOS 13+ 的 `SMAppService`，其余功能无版本限制。
+要求 macOS（Intel 或 Apple Silicon），Xcode Command Line Tools，Rust stable（edition 2021）。开机自启依赖 macOS 13+ 的 `SMAppService`，其余功能无版本限制。
 
 ```bash
 # 直接运行（调试）

@@ -19,7 +19,7 @@ A macOS menu-bar performance monitor that aggregates CPU, memory, processes, dis
 
 ## Requirements & Build
 
-Requires macOS (LP64), Xcode Command Line Tools, Rust stable (edition 2021). Launch at Login uses `SMAppService` (macOS 13+); everything else has no version requirement.
+Requires macOS (Intel or Apple Silicon), Xcode Command Line Tools, Rust stable (edition 2021). Launch at Login uses `SMAppService` (macOS 13+); everything else has no version requirement.
 
 ```bash
 # Run directly (dev)

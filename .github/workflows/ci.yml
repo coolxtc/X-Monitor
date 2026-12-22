@@ -5,10 +5,6 @@ on:
     branches: [master, main]
   pull_request:
 
-permissions:
-  contents: read
-  checks: write
-
 jobs:
   test:
     runs-on: macos-latest
@@ -18,44 +14,7 @@ jobs:
         with:
           components: clippy
       - name: Unit tests
-        run: |
-          set +e
-          cargo test --no-fail-fast 2>&1 | tee test-output.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            grep -E "panicked at|FAILED|failures:|error\[|error:|left:|right:" test-output.log | head -40 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
-            exit "$status"
-          fi
-      - name: Report test failure
-        if: failure()
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          if [ -f test-output.log ]; then
-            python3 - <<'PY'
-          import json, os, urllib.request
-          log = open("test-output.log", errors="replace").read()
-          tail = log[-60000:]
-          body = json.dumps({
-              "name": "test-log",
-              "head_sha": os.environ["GITHUB_SHA"],
-              "status": "completed",
-              "conclusion": "failure",
-              "output": {"title": "Unit test failure", "summary": "```\n" + tail.replace("```", "'''") + "\n```"},
-          }).encode()
-          req = urllib.request.Request(
-              "https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + "/check-runs",
-              data=body,
-              headers={
-                  "Authorization": "Bearer " + os.environ["TOKEN"],
-                  "Accept": "application/vnd.github+json",
-              },
-          )
-          urllib.request.urlopen(req).read()
-          PY
-          fi
+        run: cargo test
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Selftest and dump

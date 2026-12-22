@@ -21,7 +21,9 @@ extern "C" {
     pub fn objc_getClass(name: *const c_char) -> Id;
     pub fn object_getClass(object: Id) -> Id;
     pub fn sel_registerName(name: *const c_char) -> Sel;
-    pub fn objc_msgSend(receiver: Id, selector: Sel, ...) -> Id;
+    // 只取符号地址：调用时必须按方法的具体签名 transmute 成函数指针。
+    // 不能声明成变参（...）：Apple Silicon 的变参 ABI 会把参数放到栈上，与 objc_msgSend 期望的寄存器传参不符，会直接崩溃。
+    pub fn objc_msgSend();
     pub fn objc_allocateClassPair(superclass: Cls, name: *const c_char, extra_bytes: usize) -> Cls;
     pub fn class_addMethod(cls: Cls, name: Sel, imp: extern "C" fn(), types: *const c_char) -> bool;
     pub fn objc_registerClassPair(cls: Cls);
@@ -71,55 +73,72 @@ pub fn class(name: &str) -> Id {
     unsafe { objc_getClass(c.as_ptr()) }
 }
 
+// 按方法签名发送 Objective-C 消息（x86_64 / arm64 通用）
+macro_rules! msg_send {
+    ($fnty:ty, $receiver:expr, $selector:expr $(, $arg:expr)*) => {{
+        let f: $fnty = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f($receiver, $selector $(, $arg)*) }
+    }};
+}
+
 // 返回 autoreleased NSString（调用方需处于 AutoreleasePool 内）
 pub fn str_to_ns(s: &str) -> Id {
     let c = std::ffi::CString::new(s).unwrap();
-    unsafe {
-        let cls = class("NSString");
-        objc_msgSend(cls, sel("stringWithUTF8String:"), c.as_ptr())
-    }
+    let cls = class("NSString");
+    msg_send!(
+        unsafe extern "C" fn(Id, Sel, *const c_char) -> Id,
+        cls,
+        sel("stringWithUTF8String:"),
+        c.as_ptr()
+    )
 }
 
 pub fn call0(receiver: Id, selector: Sel) -> Id {
-    unsafe { objc_msgSend(receiver, selector) }
+    msg_send!(unsafe extern "C" fn(Id, Sel) -> Id, receiver, selector)
 }
 
 pub fn call1(receiver: Id, selector: Sel, arg: Id) -> Id {
-    unsafe { objc_msgSend(receiver, selector, arg) }
+    msg_send!(unsafe extern "C" fn(Id, Sel, Id) -> Id, receiver, selector, arg)
 }
 
 pub fn call1f(receiver: Id, selector: Sel, arg: f64) -> Id {
-    unsafe { objc_msgSend(receiver, selector, arg) }
+    msg_send!(unsafe extern "C" fn(Id, Sel, f64) -> Id, receiver, selector, arg)
 }
 
 pub fn call1ll(receiver: Id, selector: Sel, arg: i64) -> Id {
-    unsafe { objc_msgSend(receiver, selector, arg) }
+    msg_send!(unsafe extern "C" fn(Id, Sel, i64) -> Id, receiver, selector, arg)
 }
 
 pub fn call2(receiver: Id, selector: Sel, a: Id, b: Id) -> Id {
-    unsafe { objc_msgSend(receiver, selector, a, b) }
+    msg_send!(unsafe extern "C" fn(Id, Sel, Id, Id) -> Id, receiver, selector, a, b)
 }
 
 pub fn call3(receiver: Id, selector: Sel, a: Id, b: Id, c: Id) -> Id {
-    unsafe { objc_msgSend(receiver, selector, a, b, c) }
+    msg_send!(
+        unsafe extern "C" fn(Id, Sel, Id, Id, Id) -> Id,
+        receiver,
+        selector,
+        a,
+        b,
+        c
+    )
 }
 
 pub fn call_int_msg(receiver: Id, selector: Sel) -> i32 {
-    type F = unsafe extern "C" fn(Id, Sel) -> i32;
-    let f: F = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-    unsafe { f(receiver, selector) }
+    msg_send!(unsafe extern "C" fn(Id, Sel) -> i32, receiver, selector)
 }
 
 pub fn call_i64_msg(receiver: Id, selector: Sel) -> i64 {
-    type F = unsafe extern "C" fn(Id, Sel) -> i64;
-    let f: F = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-    unsafe { f(receiver, selector) }
+    msg_send!(unsafe extern "C" fn(Id, Sel) -> i64, receiver, selector)
 }
 
 pub fn call_int_to_obj(receiver: Id, selector: Sel, value: i32) -> Id {
-    type F = unsafe extern "C" fn(Id, Sel, i32) -> Id;
-    let f: F = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-    unsafe { f(receiver, selector, value) }
+    msg_send!(
+        unsafe extern "C" fn(Id, Sel, i32) -> Id,
+        receiver,
+        selector,
+        value
+    )
 }
 
 #[link(name = "AppKit", kind = "framework")]
