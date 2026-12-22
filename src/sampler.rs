@@ -692,11 +692,22 @@ impl Snapshot {
             human_mem(smem),
             scnt
         )));
-        // 整机 CPU 使用率（host_statistics 口径，与 RunCat 相同）；与上面两行进程合计口径不同
+        // 整机性能行：CPU 为 host_statistics 整机口径（0~100%，与呼吸圆点同源），
+        // 其余列是上方表格所有行的合计（用户应用 + 系统/后台）
+        let sys_net = self.system.as_ref().map(|s| s.net_value()).unwrap_or(0.0);
+        let sys_disk = self.system.as_ref().map(|s| s.disk_value()).unwrap_or(0.0);
+        let net_sum: f64 = self.apps.iter().map(|a| a.net_value()).sum::<f64>() + sys_net;
+        let disk_sum: f64 = self.apps.iter().map(|a| a.disk_value()).sum::<f64>() + sys_disk;
+        let net_cell = if net_sum > 0.0 { human_rate(net_sum) } else { "-".to_string() };
+        let disk_cell = if disk_sum > 0.0 { human_rate(disk_sum) } else { "-".to_string() };
         rows.push(Row::Text(format!(
-            "\t{}\t{:.1}%\t\t\t\t",
-            tr(lang, Msg::TotalCpu),
-            self.sys_cpu
+            "\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
+            tr(lang, Msg::TotalPerformance),
+            self.sys_cpu,
+            human_mem(umem + smem),
+            ucount + scnt,
+            net_cell,
+            disk_cell
         )));
         rows.push(Row::Sep);
         // 内存详情看板（对应活动监视器内存面板）
@@ -1086,18 +1097,23 @@ mod tests {
     }
 
     #[test]
-    fn render_rows_shows_whole_machine_cpu() {
+    fn render_rows_shows_overall_system_metrics() {
         let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0, 0)]);
         snap.sys_cpu = 43.7;
         let rows = snap.render_rows();
-        assert!(
-            rows.iter().any(|r| matches!(r, Row::Text(t) if t.contains("整机 CPU") && t.contains("43.7%")))
-        );
+        let row = rows
+            .iter()
+            .find_map(|r| match r {
+                Row::Text(t) if t.contains("整机性能") => Some(t.clone()),
+                _ => None,
+            })
+            .expect("缺少整机性能行");
+        assert!(row.contains("43.7%"));
+        assert!(row.contains("2p"));
+        assert_eq!(row.matches('\t').count(), 6); // 与表格其余行同样 7 列
         snap.settings.lang = Lang::En;
         let rows = snap.render_rows();
-        assert!(
-            rows.iter().any(|r| matches!(r, Row::Text(t) if t.contains("Total CPU") && t.contains("43.7%")))
-        );
+        assert!(rows.iter().any(|r| matches!(r, Row::Text(t) if t.contains("Overall System") && t.contains("43.7%"))));
     }
 
     #[test]

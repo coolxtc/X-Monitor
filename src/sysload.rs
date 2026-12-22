@@ -76,23 +76,26 @@ pub fn usage_from_ticks(prev: [u32; 4], cur: [u32; 4]) -> f64 {
     (value.clamp(0.0, 99.9) * 10.0).round() / 10.0
 }
 
-// 呼吸周期（秒，亮→灭→亮算一轮）。沿用 RunCat 的思路（速度随负载平滑增长），
-// 但低负载平台更宽：≤30% 是轻度负载，周期维持在约 2.4~2.8 秒，30% 之后才明显加快到满载 0.8 秒。
-//   period = A / (1 + k * u^p)
-//   A = 2.8（0%），k = A/0.8 - 1 = 2.5，p = 2.25 → 30% ≈ 2.40s
-//   0% → 2.80s   10% → 2.76s   20% → 2.63s   30% → 2.40s
-//   50% → 1.84s  70% → 1.32s   90% → 0.94s  100% → 0.80s
-// 单公式、导数连续，0% 处导数为 0（缓慢起步），没有分段拐点。
+// 呼吸周期（秒，亮→灭→亮算一轮）。沿用 RunCat 的“负载越高越快”思路，
+// 用一条 logistic 曲线：轻载平台稳、30%~70% 明显加速、满载收窄到 0.8s。
+//   period = FLOOR + (SLOW - FLOOR) / (1 + (u / MID)^STEEP)，u = usage/100
+//   FLOOR = 0.75（满载渐近），SLOW = 2.8，MID = 0.419，STEEP = 4.24
+//   0% → 2.80s   10% → 2.80s   20% → 2.72s   30% → 2.40s
+//   40% → 1.88s  50% → 1.41s   60% → 1.12s   70% → 0.96s
+//   80% → 0.87s  90% → 0.83s  100% → 0.80s
+// 全程单公式、无限光滑，无分段拐点。
 pub const BREATH_PERIOD_SLOW: f64 = 2.8;
-pub const BREATH_PERIOD_FULL: f64 = 0.8;
-const BREATH_CURVE_EXPONENT: f64 = 2.25;
+// 渐近底：低于满载目标 0.8s，使 u=1 时曲线恰好落到 0.8s
+const BREATH_FLOOR: f64 = 0.75;
+const BREATH_MID_USAGE: f64 = 0.419;
+const BREATH_STEEPNESS: f64 = 4.24;
 // ● 最暗时的透明度（呼吸谷底）：不完全消失，保留一点存在感
 pub const BREATH_MIN_ALPHA: f64 = 0.15;
 
 pub fn breath_period(usage: f64) -> f64 {
     let u = (usage / 100.0).clamp(0.0, 1.0);
-    let k = BREATH_PERIOD_SLOW / BREATH_PERIOD_FULL - 1.0;
-    BREATH_PERIOD_SLOW / (1.0 + k * u.powf(BREATH_CURVE_EXPONENT))
+    let span = BREATH_PERIOD_SLOW - BREATH_FLOOR;
+    BREATH_FLOOR + span / (1.0 + (u / BREATH_MID_USAGE).powf(BREATH_STEEPNESS))
 }
 
 #[cfg(test)]
@@ -124,38 +127,36 @@ mod tests {
     fn breath_period_shortens_with_load() {
         let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "got {}, want {}", got, want);
         near(breath_period(0.0), 2.8);
-        // ≤30% 轻度负载维持在 2.x 秒
-        assert!((breath_period(30.0) - 2.4).abs() < 0.01);
-        assert!(breath_period(10.0) > 2.7);
-        assert!(breath_period(20.0) > 2.6);
-        // 30% 之后明显加速到满载 0.8s
-        assert!((breath_period(50.0) - 1.835).abs() < 0.01);
-        assert!((breath_period(70.0) - 1.321).abs() < 0.01);
-        near(breath_period(100.0), 0.8);
+        // ≤30% 轻度负载维持 2.x 秒
+        assert!((breath_period(10.0) - 2.80).abs() < 0.02);
+        assert!((breath_period(20.0) - 2.72).abs() < 0.02);
+        assert!((breath_period(30.0) - 2.40).abs() < 0.02);
+        for i in 0..=30 {
+            let p = breath_period(i as f64);
+            assert!((2.39..=2.81).contains(&p), "usage {}% period {}", i, p);
+        }
+        // 30%~70% 明显加速，70% 约 1s
+        assert!((breath_period(40.0) - 1.88).abs() < 0.03);
+        assert!((breath_period(50.0) - 1.41).abs() < 0.03);
+        assert!((breath_period(70.0) - 0.96).abs() < 0.03);
+        // 满载 0.8s
+        assert!((breath_period(100.0) - 0.8).abs() < 0.01);
         // 超出范围夹紧
         near(breath_period(-10.0), 2.8);
-        near(breath_period(250.0), 0.8);
-        // 单调不增
+        near(breath_period(250.0), breath_period(100.0));
+        // 严格单调递减
         let mut last = breath_period(0.0);
         for i in 1..=100 {
             let cur = breath_period(i as f64);
-            assert!(cur <= last);
+            assert!(cur < last, "usage {}% not strictly faster", i);
             last = cur;
         }
-        // 30% 之后持续加速（严格递减）
-        for i in 31..=100 {
-            assert!(breath_period(i as f64) < breath_period((i - 1) as f64));
-        }
-        // 平滑：速度（频率）随负载单调上升；10% 之后每 1% 的速度增量彼此接近，无分段拐点
-        // （0~10% 处 u^2.25 起步，频率增量极小，属预期的低速平台）
-        let freq = |u: f64| 1.0 / breath_period(u);
+        // 平滑：任意 1% 步长的二阶差分有界，曲线没有分段拐点
         for i in 1..100 {
-            let left = freq(i as f64) - freq((i - 1) as f64);
-            let right = freq((i + 1) as f64) - freq(i as f64);
-            assert!(left > 0.0 && right > 0.0);
-            if i >= 10 {
-                assert!(right / left < 1.2, "frequency step jump at {}%: {} -> {}", i, left, right);
-            }
+            let d2 = breath_period((i + 1) as f64)
+                - 2.0 * breath_period(i as f64)
+                + breath_period((i - 1) as f64);
+            assert!(d2.abs() < 0.01, "curvature spike at {}%: {}", i, d2);
         }
     }
 
