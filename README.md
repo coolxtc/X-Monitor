@@ -10,7 +10,7 @@ A macOS menu-bar performance monitor that aggregates CPU, memory, processes, dis
 
 ## Features
 
-- **Status bar title**: fixed width, so rotating between different app names never makes the menu bar jump. Rotates through the top 3 apps with CPU ≥ 10% (app name + CPU%); when all are below 10%, shows the single highest one. Sustained high load (CPU > 80% for 6 consecutive samples) or critical memory pressure prefixes the title with a `●` alert for 30 minutes before it can trigger again. `●` is a global alert marker, not a per-app indicator.
+- **Status bar title**: fixed width (144pt), so rotating between different app names never makes the menu bar jump. Rotates through the top 3 apps with CPU ≥ 10% (app name + CPU%); when all are below 10%, shows the single highest one. The leading `●` blinks at a pace driven by whole-machine CPU usage (same `host_statistics(HOST_CPU_LOAD_INFO)` basis and frame-interval curve as RunCat): slow at low load (about 0.4 Hz), fast under heavy load (up to about 8 Hz). `●` reflects system-wide load, not a specific app.
 - **App ranking**: aggregates CPU, memory, process count, network and disk per application (Helper processes included). Defaults to CPU descending; click any column header to sort by it, click the same column again to toggle ascending/descending (arrow marks direction). Sort preference is persisted in `NSUserDefaults`. Sampling interval backs off from 5s to 10s when idle.
 - **App submenu**: each app row opens a submenu with its top 3 CPU-burning processes (process name + CPU%) and a "Quit <App>" action (`SIGTERM` to the main process).
 - **System dashboards**: Memory (pressure, physical/used/cached/swap, App/Wired/Compressed), Battery (charge, power source, max capacity, cycle count, temperature), Storage (usage, used/total, progress bar), aligned with Activity Monitor definitions.
@@ -76,7 +76,7 @@ defaults write com.echo.x-monitor XMonSortDir -string asc          # sort direct
 ## Development & Self-test
 
 ```bash
-cargo test                     # 40 unit tests (parsing, sorting/prefs, config, i18n, alert state machine, rendering, FFI struct layouts)
+cargo test                     # 43 unit tests (parsing, sorting/prefs, config, i18n, load/blink pacing, rendering, FFI struct layouts)
 cargo clippy --all-targets     # should report 0 warnings
 
 # Print one menu snapshot as text lines for alignment/metric checks
@@ -103,7 +103,8 @@ CFRunLoopTimer (main thread, 5s / 10s adaptive)
 | File | Responsibility |
 |---|---|
 | `src/main.rs` | CFRunLoop timer, adaptive interval, `AppState` (`thread_local` on main thread), `--dump` / `--selftest` |
-| `src/sampler.rs` | Process sampling & per-app aggregation, sorting, alert state machine, `Row` model and text rendering |
+| `src/sampler.rs` | Process sampling & per-app aggregation, sorting, `Row` model and text rendering |
+| `src/sysload.rs` | Whole-machine CPU usage via `host_statistics(HOST_CPU_LOAD_INFO)` (RunCat basis) and blink pacing from load |
 | `src/netinfo.rs` | `nettop` output parsing, background cache, rate calculation over real snapshot intervals |
 | `src/battery.rs` | `ioreg` output parsing, background cache |
 | `src/meminfo.rs` | Memory statistics and swap collection via pure FFI |
@@ -121,7 +122,8 @@ CFRunLoopTimer (main thread, 5s / 10s adaptive)
 - **Zero Objective-C source**: messages are sent directly via `objc_msgSend`; only two classes are registered dynamically (`XMonTarget` for menu actions + `NSMenuDelegate`, and `XMonHeaderCellView` for header clicks), idempotently.
 - **Memory management**: each refresh and each rich-text title runs inside an `AutoreleasePool`, and `alloc`/`new` (+1) objects are released when done; the monospaced font and both `NSParagraphStyle` attribute dictionaries are cached globally and built once.
 - **On-demand refresh**: `NSMenuDelegate` tracks whether the menu is open. While open, items update in place on each sample; while closed, rebuilding the menu is skipped (only the status bar title updates). The sampling cadence never changes.
-- **Fixed status bar width**: `layout::STATUS_WIDTH` pins the `NSStatusItem` length wide enough for "● + 10-cell app name + 100%", so menu bar icons never shift while rotating.
+- **Fixed status bar width**: `layout::STATUS_WIDTH` (144pt) pins the `NSStatusItem` length wide enough for "● + 10-cell app name + three-digit percent", so menu bar icons never shift while rotating.
+- **Blinking load dot**: the leading `●` is a separate attributed segment whose alpha toggles between opaque and transparent (placeholder width unchanged, so the text never moves). A dedicated run-loop timer re-schedules itself with a half period from `sysload::blink_half_period`, which shares RunCat's `0.2 / clamp(usage/5, 1, 20)` frame-interval curve scaled ×6 to a perceptible blink range.
 - **Row index mapping**: the menu has a fixed row shape (1 header + 14 app slots + fixed dashboard rows + actions); `build` and `update` consume the same `Row` sequence, never matching on strings.
 - **Config & i18n**: settings (dashboard toggles, language, sort preference) live in `NSUserDefaults`; UI defaults to English and can switch to Simplified Chinese in Settings or via `XMonLang`.
 - **Child apps follow their parent**: a process is attributed to the outermost user application in its parent chain, so helper processes and sub-apps launched by an app (e.g. WorkBuddy and its Computer Use helper app) aggregate into the parent app.

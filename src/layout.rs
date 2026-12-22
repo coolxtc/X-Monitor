@@ -6,8 +6,10 @@ use crate::sampler::SortKey;
 
 pub const APP_ROWS: usize = 14;
 
-// 状态栏项固定宽度（pt）：足够容纳「● + 10 格应用名 + 100%」，轮播时宽度不变
-pub const STATUS_WIDTH: f64 = 132.0;
+// 状态栏项固定宽度（pt）：容纳「● + 10 格应用名 + 三位数百分比」，轮播时宽度不变。
+// 实测 13pt 下「● WorkBuddy 146%」排版宽 123.6pt，132 时按钮内容区溢出只显示尾部，
+// 144 留出内边距余量。
+pub const STATUS_WIDTH: f64 = 144.0;
 
 pub struct Column {
     pub title: Msg,

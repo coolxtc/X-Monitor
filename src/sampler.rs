@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::config;
 use crate::i18n::{tr, Lang, Msg};
@@ -11,6 +11,7 @@ use crate::layout;
 use crate::meminfo::{self, MemInfo};
 use crate::netinfo;
 use crate::objc;
+use crate::sysload;
 
 // 内部聚合用的系统/后台分组名（不随界面语言变化，仅用于归类，显示时走 i18n）
 const SYSTEM_APP: &str = "系统/后台";
@@ -305,7 +306,7 @@ pub struct Snapshot {
     pub mem: MemInfo,
     pub batt: crate::battery::BatteryInfo,
     pub storage: crate::storage::StorageInfo,
-    pub alert: bool,     // 是否处于告警状态
+    pub sys_cpu: f64, // 整机 CPU 使用率（0..100，RunCat 口径）
     pub title_idx: usize, // 状态栏轮播索引（前3）
     pub settings: config::Settings, // 采样时的界面配置（看板开关、语言）
 }
@@ -345,48 +346,11 @@ struct Prev {
     at: Instant,
 }
 
-// 告警状态机：某 app CPU>80% 连续 HOT_TICKS_ENTER 次（30~60 秒，取决于降频）才进入告警；
-// 内存压力紧张立即进入；恢复需低于阈值（hot_ticks 每次 -2 的迟滞）才退出；
-// 告警期间状态保持，冷却结束且恢复后再次恶化才重新触发。
-const HOT_TICKS_ENTER: u32 = 6;
-const ALERT_COOLDOWN: Duration = Duration::from_secs(1800);
-
-#[derive(Default)]
-struct AlertState {
-    hot_ticks: u32,
-    last_alert: Option<Instant>,
-    alerting: bool,
-}
-
-impl AlertState {
-    fn observe(&mut self, hot: bool, pressure_level: u64, now: Instant) -> bool {
-        self.hot_ticks = if hot {
-            (self.hot_ticks + 1).min(8)
-        } else {
-            self.hot_ticks.saturating_sub(2) // 迟滞：降2而非清零
-        };
-        let hot_now = self.hot_ticks >= HOT_TICKS_ENTER || pressure_level < meminfo::PRESSURE_CRITICAL;
-        if !hot_now {
-            self.alerting = false;
-        } else if !self.alerting {
-            let cooldown_ok = self
-                .last_alert
-                .map(|t| now.duration_since(t) > ALERT_COOLDOWN)
-                .unwrap_or(true);
-            if cooldown_ok {
-                self.alerting = true;
-                self.last_alert = Some(now);
-            }
-        }
-        self.alerting
-    }
-}
-
 pub struct Aggregator {
     meta: HashMap<i32, ProcMeta>,
     prev: HashMap<i32, Prev>,
     last_sample: Option<Instant>,
-    alert: AlertState,
+    host_cpu: sysload::HostCpu,
     title_idx: usize, // 状态栏轮播索引（前3名 CPU 占用者）
 }
 
@@ -396,7 +360,7 @@ impl Aggregator {
             meta: HashMap::new(),
             prev: HashMap::new(),
             last_sample: None,
-            alert: AlertState::default(),
+            host_cpu: sysload::HostCpu::new(),
             title_idx: 0,
         }
     }
@@ -630,9 +594,8 @@ impl Aggregator {
         sort_apps(&mut ranked);
         let system = ranked.iter().position(|a| a.name == SYSTEM_APP).map(|i| ranked.remove(i));
         let mem = meminfo::read();
-        // 告警：连续高 CPU 或内存压力紧张；状态机细节见 AlertState
-        let hot = ranked.iter().any(|a| a.cpu > 80.0);
-        let alert = self.alert.observe(hot, mem.pressure_level, now);
+        // 整机 CPU 使用率（决定状态栏指示点闪烁频率）
+        let sys_cpu = self.host_cpu.usage();
         // 状态栏轮播：每次采样切到 CPU 前3中的下一个
         self.title_idx = (self.title_idx + 1) % 3;
         Snapshot {
@@ -643,7 +606,7 @@ impl Aggregator {
             mem,
             batt: crate::battery::read(),
             storage: crate::storage::read(),
-            alert,
+            sys_cpu,
             title_idx: self.title_idx,
             settings: config::settings(),
         }
@@ -651,11 +614,11 @@ impl Aggregator {
 }
 
 impl Snapshot {
+    // 状态栏文本：固定以「● 」开头，● 的亮灭闪烁由 main 的闪烁定时器按 sys_cpu 驱动
     pub fn title(&self) -> String {
         let lang = self.settings.lang;
-        let warn = if self.alert { "● " } else { "" };
         if !self.has_cpu {
-            return format!("{}{}", warn, tr(lang, Msg::Sampling));
+            return format!("● {}", tr(lang, Msg::Sampling));
         }
         // 状态栏轮播：只轮播 CPU≥10% 的 app（低占用不值得显示）；
         // 若全部低于 10%，固定显示最高的一个
@@ -670,8 +633,8 @@ impl Snapshot {
         }
         let idx = self.title_idx.min(top.len().saturating_sub(1));
         match top.get(idx) {
-            Some(a) => format!("{}{} {:.0}%", warn, truncate(&a.name, 10), a.cpu),
-            None => format!("{}0%", warn),
+            Some(a) => format!("● {} {:.0}%", truncate(&a.name, 10), a.cpu),
+            None => "● 0%".to_string(),
         }
     }
 
@@ -1020,7 +983,7 @@ mod tests {
             },
             batt: crate::battery::BatteryInfo::default(),
             storage: crate::storage::StorageInfo::default(),
-            alert: false,
+            sys_cpu: 20.0,
             title_idx: 0,
             settings: config::Settings {
                 show_battery: true,
@@ -1083,33 +1046,6 @@ mod tests {
         assert_eq!(a.disk_value(), 9.0);
         a.io_write = 150.0;
         assert_eq!(a.disk_value(), 150.0);
-    }
-
-    #[test]
-    fn alert_needs_sustained_hot_cpu_and_keeps_dot() {
-        let mut st = AlertState::default();
-        let t0 = Instant::now();
-        for i in 0..5 {
-            assert!(!st.observe(true, 100, t0 + Duration::from_secs(i)));
-        }
-        let t5 = t0 + Duration::from_secs(5);
-        assert!(st.observe(true, 100, t5)); // 第 6 次连续高负载触发
-        // 冷却期内持续高负载：告警保持，不再闪断
-        assert!(st.observe(true, 100, t5 + Duration::from_secs(5)));
-        assert!(st.observe(true, 100, t5 + Duration::from_secs(600)));
-        // 两次低负载后退出（迟滞：8→6→4）
-        assert!(st.observe(false, 100, t5 + Duration::from_secs(605)));
-        assert!(!st.observe(false, 100, t5 + Duration::from_secs(610)));
-    }
-
-    #[test]
-    fn alert_cooldown_blocks_retrigger_after_recovery() {
-        let mut st = AlertState::default();
-        let t0 = Instant::now();
-        assert!(st.observe(false, 20, t0)); // 内存紧张立即触发
-        assert!(!st.observe(false, 80, t0 + Duration::from_secs(5))); // 压力恢复即退出
-        assert!(!st.observe(false, 20, t0 + Duration::from_secs(600))); // 冷却内不重触发
-        assert!(st.observe(false, 20, t0 + Duration::from_secs(1801))); // 冷却后重新触发
     }
 
     #[test]
@@ -1182,19 +1118,17 @@ mod tests {
     }
 
     #[test]
-    fn title_rotates_and_marks_alert() {
+    fn title_rotates_and_always_shows_dot() {
         let mut snap = sample_snap(vec![
             sample_app("A", 50.0, 0, 1, 0, 0),
             sample_app("B", 20.0, 0, 1, 0, 0),
             sample_app("C", 80.0, 0, 1, 0, 0),
         ]);
         snap.title_idx = 0;
-        assert_eq!(snap.title(), "C 80%");
+        assert_eq!(snap.title(), "● C 80%");
         snap.title_idx = 1;
-        assert_eq!(snap.title(), "A 50%");
+        assert_eq!(snap.title(), "● A 50%");
         snap.title_idx = 2;
-        assert_eq!(snap.title(), "B 20%");
-        snap.alert = true;
         assert_eq!(snap.title(), "● B 20%");
         snap.has_cpu = false;
         assert_eq!(snap.title(), "● 采集中…");
@@ -1209,6 +1143,6 @@ mod tests {
             sample_app("B", 7.0, 0, 1, 0, 0),
         ]);
         snap.title_idx = 2;
-        assert_eq!(snap.title(), "B 7%"); // 仅 1 项时索引钳到 0
+        assert_eq!(snap.title(), "● B 7%"); // 仅 1 项时索引钳到 0
     }
 }

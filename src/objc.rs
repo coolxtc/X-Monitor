@@ -145,6 +145,67 @@ pub fn call_int_to_obj(receiver: Id, selector: Sel, value: i32) -> Id {
 extern "C" {
     static NSFontAttributeName: Id;
     static NSParagraphStyleAttributeName: Id;
+    static NSForegroundColorAttributeName: Id;
+}
+
+// 状态栏标题：首字符「●」单独一段，按 on 控制透明度（亮/灭），占位宽度不变；
+// 文字沿用 button 当前字体，其余文字走系统默认前景色。
+pub fn set_status_title(button: Id, text: &str, on: bool) {
+    let _pool = AutoreleasePool::new();
+    let mut chars = text.char_indices();
+    let (_, dot_ch) = match chars.next() {
+        Some(v) => v,
+        None => return,
+    };
+    let split = dot_ch.len_utf8();
+    let font = call0(button, sel("font"));
+    let font_key: Id = unsafe { NSFontAttributeName };
+    let color_key: Id = unsafe { NSForegroundColorAttributeName };
+
+    let text_dict = call0(class("NSMutableDictionary"), sel("new")); // +1
+    let dot_dict = call0(class("NSMutableDictionary"), sel("new")); // +1
+    if !font.is_null() {
+        call2(text_dict, sel("setObject:forKey:"), font, font_key);
+        call2(dot_dict, sel("setObject:forKey:"), font, font_key);
+    }
+    let base = call0(class("NSColor"), sel("labelColor"));
+    let dot_color = if on {
+        base
+    } else {
+        call1f(base, sel("colorWithAlphaComponent:"), 0.0)
+    };
+    call2(
+        dot_dict,
+        sel("setObject:forKey:"),
+        dot_color,
+        color_key,
+    );
+
+    let dot = call2(
+        call0(class("NSAttributedString"), sel("alloc")),
+        sel("initWithString:attributes:"),
+        str_to_ns(&text[..split]),
+        dot_dict,
+    ); // +1
+    let rest = call2(
+        call0(class("NSAttributedString"), sel("alloc")),
+        sel("initWithString:attributes:"),
+        str_to_ns(&text[split..]),
+        text_dict,
+    ); // +1
+    let result = call1(
+        call0(class("NSMutableAttributedString"), sel("alloc")),
+        sel("initWithAttributedString:"),
+        dot,
+    ); // +1
+    call1(result, sel("appendAttributedString:"), rest);
+    call1(button, sel("setAttributedTitle:"), result);
+
+    release(result);
+    release(rest);
+    release(dot);
+    release(dot_dict);
+    release(text_dict);
 }
 
 // 给菜单项设置等宽字体 + 固定 tab stops（按像素定位列，中英混排也精确对齐）
@@ -321,4 +382,29 @@ pub fn call_bool(receiver: Id, selector: Sel, value: i8) {
     type F = unsafe extern "C" fn(Id, Sel, i8);
     let f: F = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
     unsafe { f(receiver, selector, value) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_status_title_keeps_text_for_both_blink_states() {
+        let _app = call0(class("NSApplication"), sel("sharedApplication"));
+        let btn = call0(class("NSButton"), sel("new"));
+        set_status_title(btn, "● Safari 12%", true);
+        let att = call0(btn, sel("attributedTitle"));
+        assert_eq!(
+            ns_to_string(call0(att, sel("string"))).as_deref(),
+            Some("● Safari 12%")
+        );
+        // 灭态只是透明度变化，字符串与占位不变，保证闪烁时文字不位移
+        set_status_title(btn, "● Safari 12%", false);
+        let att = call0(btn, sel("attributedTitle"));
+        assert_eq!(
+            ns_to_string(call0(att, sel("string"))).as_deref(),
+            Some("● Safari 12%")
+        );
+        release(btn);
+    }
 }

@@ -1,0 +1,139 @@
+// 整机 CPU 使用率：口径参考 RunCat，基于 host_statistics(HOST_CPU_LOAD_INFO) 两次差分。
+// 只读 host 统计，仅在采样主线程调用。
+
+const HOST_CPU_LOAD_INFO: i32 = 3;
+const HOST_CPU_LOAD_INFO_COUNT: u32 = 4; // user, system, idle, nice
+
+#[link(name = "System")]
+extern "C" {
+    fn mach_host_self() -> u32;
+    fn host_statistics(
+        host_priv: u32,
+        flavor: i32,
+        host_info_out: *mut i32,
+        host_info_out_cnt: *mut u32,
+    ) -> i32;
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+struct HostCpuLoad {
+    ticks: [u32; 4],
+}
+
+fn host_load() -> Option<HostCpuLoad> {
+    let mut load = HostCpuLoad::default();
+    let mut count = HOST_CPU_LOAD_INFO_COUNT;
+    let kr = unsafe {
+        host_statistics(
+            mach_host_self(),
+            HOST_CPU_LOAD_INFO,
+            load.ticks.as_mut_ptr() as *mut i32,
+            &mut count,
+        )
+    };
+    if kr == 0 {
+        Some(load)
+    } else {
+        None
+    }
+}
+
+pub struct HostCpu {
+    prev: HostCpuLoad,
+}
+
+impl HostCpu {
+    pub fn new() -> Self {
+        Self {
+            prev: host_load().unwrap_or_default(),
+        }
+    }
+
+    // 0.0..=99.9 的整机 CPU 使用率（0.1 精度），与 RunCat 相同口径
+    pub fn usage(&mut self) -> f64 {
+        let Some(cur) = host_load() else {
+            return 0.0;
+        };
+        let usage = usage_from_ticks(self.prev.ticks, cur.ticks);
+        self.prev = cur;
+        usage
+    }
+}
+
+// usage = (user + system) / (user + system + idle + nice)，nice 只进分母（同 RunCat）
+pub fn usage_from_ticks(prev: [u32; 4], cur: [u32; 4]) -> f64 {
+    let diff = |i: usize| cur[i].wrapping_sub(prev[i]) as f64;
+    let user = diff(0);
+    let system = diff(1);
+    let idle = diff(2);
+    let nice = diff(3);
+    let total = user + system + idle + nice;
+    if total <= 0.0 {
+        return 0.0;
+    }
+    let value = 100.0 * (user + system) / total;
+    (value.clamp(0.0, 99.9) * 10.0).round() / 10.0
+}
+
+// 闪烁半周期（亮/灭各持续多少秒）。与 RunCat 的动画帧间隔同构：
+// RunCat 帧间隔 = 0.2 / clamp(usage/5, 1, 20)，这里 ×6 让周期落在可感知的闪烁区间：
+// 0~5% → 1.2s（2.4s 一个来回，慢闪），20% → 0.3s，60% → 0.1s，100% → 0.06s（8Hz 快闪）
+pub fn blink_half_period(usage: f64) -> f64 {
+    let steps = (usage / 5.0).clamp(1.0, 20.0);
+    1.2 / steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_ignores_nice_in_numerator_and_counts_it_in_total() {
+        // user 10 + sys 10 + idle 70 + nice 10 = 100 → 20%
+        assert_eq!(usage_from_ticks([0; 4], [10, 10, 70, 10]), 20.0);
+        // nice 只进分母：全部 nice → 0%
+        assert_eq!(usage_from_ticks([0; 4], [0, 0, 0, 50]), 0.0);
+        // 满负载封顶 99.9
+        assert_eq!(usage_from_ticks([0; 4], [100, 0, 0, 0]), 99.9);
+        // 无 tick 变化 → 0
+        assert_eq!(usage_from_ticks([5, 5, 5, 5], [5, 5, 5, 5]), 0.0);
+    }
+
+    #[test]
+    fn usage_rounds_to_one_decimal_and_handles_wrap() {
+        // 1/3 → 33.3%
+        assert_eq!(usage_from_ticks([0; 4], [1, 0, 2, 0]), 33.3);
+        // u32 回绕：prev=MAX-9, cur=10 → 差 20
+        let prev = [u32::MAX - 9, 0, 0, 0];
+        assert_eq!(usage_from_ticks(prev, [10, 0, 0, 0]), 99.9);
+    }
+
+    #[test]
+    fn blink_speed_grows_with_load() {
+        let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "got {}, want {}", got, want);
+        near(blink_half_period(0.0), 1.2);
+        near(blink_half_period(5.0), 1.2);
+        near(blink_half_period(20.0), 0.3);
+        near(blink_half_period(60.0), 0.1);
+        near(blink_half_period(100.0), 0.06);
+        // 超出范围夹紧
+        near(blink_half_period(-10.0), 1.2);
+        near(blink_half_period(250.0), 0.06);
+        // 单调不增
+        let mut last = blink_half_period(0.0);
+        for i in 1..=100 {
+            let cur = blink_half_period(i as f64);
+            assert!(cur <= last);
+            last = cur;
+        }
+    }
+
+    #[test]
+    fn host_cpu_returns_valid_range() {
+        let mut hc = HostCpu::new();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let u = hc.usage();
+        assert!((0.0..=99.9).contains(&u), "usage 越界: {}", u);
+    }
+}
