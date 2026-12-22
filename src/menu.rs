@@ -491,7 +491,7 @@ impl MenuBuilder {
                         settings_state = Some(state);
                     }
                     Row::Action { text, action } => {
-                        objc::set_monospace_title(item, text, FONT_SIZE);
+                        objc::set_action_title(item, text, FONT_SIZE);
                         call1(item, sel("setTarget:"), self.target);
                         let action_sel = match action {
                             RowAction::OpenActivity => sel("openActivity:"),
@@ -561,7 +561,7 @@ impl MenuBuilder {
                 Row::Action { text, .. } => {
                     clear_submenu(item);
                     self.submenus[idx] = None;
-                    objc::set_monospace_title(item, text, FONT_SIZE);
+                    objc::set_action_title(item, text, FONT_SIZE);
                 }
             }
             idx += 1;

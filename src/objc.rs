@@ -145,13 +145,14 @@ pub fn call_int_to_obj(receiver: Id, selector: Sel, value: i32) -> Id {
 extern "C" {
     static NSFontAttributeName: Id;
     static NSParagraphStyleAttributeName: Id;
+    static NSBaselineOffsetAttributeName: Id;
     fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
 }
 
 // 状态栏圆点（●）几何（pt）：8x8 圆，紧贴文字左侧，随文本重新居中
 const DOT_SIZE: f64 = 8.0;
 const DOT_GAP: f64 = 5.0;
-const DOT_Y: f64 = 9.5; // 菜单栏项高 24pt：对齐文字视觉中线（13pt 数字/大写中心约在 10.5pt 处）
+const DOT_Y: f64 = 5.0; // 菜单栏项高 24pt：button.layer 的 y 轴向下，顶边 5pt 时圆心距顶 10pt 对齐文字视觉中线
 
 // CALayer 对象（+1，进程生命周期内不释放）与当前呼吸周期
 static DOT_LAYER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -288,12 +289,12 @@ pub fn set_status_text(button: Id, text: &str) {
         call2(dict, sel("setObject:forKey:"), font, font_key);
     }
     let s = call2(
-        call0(class("NSAttributedString"), sel("alloc")),
+        call0(class("NSMutableAttributedString"), sel("alloc")),
         sel("initWithString:attributes:"),
         str_to_ns(text),
         dict,
     ); // +1
-    call1(button, sel("setAttributedTitle:"), s);
+    release(dict);
 
     #[repr(C)]
     struct CgSize {
@@ -301,14 +302,24 @@ pub fn set_status_text(button: Id, text: &str) {
         h: f64,
     }
     let size: CgSize = msg_send!(unsafe extern "C" fn(Id, Sel) -> CgSize, s, sel("size"));
+
+    // 文本按 button 宽度居中对齐（attributedTitle 默认左对齐，会偏左且右侧大片留白）
+    let para = call0(class("NSMutableParagraphStyle"), sel("new")); // +1
+    call1ll(para, sel("setAlignment:"), 1); // NSTextAlignmentCenter
+    let para_key: Id = unsafe { NSParagraphStyleAttributeName };
+    let range = NSRange {
+        location: 0,
+        length: text.encode_utf16().count() as u64,
+    };
+    add_attr(s, para_key, para, range);
+    release(para);
+    call1(button, sel("setAttributedTitle:"), s);
     release(s);
-    release(dict);
+
+    // 文本居中后其排版框左边在 (STATUS_WIDTH - size.w) / 2，圆点紧贴其左侧 DOT_GAP 处
+    let x = ((crate::layout::STATUS_WIDTH - size.w) / 2.0 - DOT_GAP - DOT_SIZE).max(2.0);
 
     if let Some(dot) = DOT_LAYER.get() {
-        // NSStatusBarButton 文本内容区相对整宽有约 5pt 左内边距（实测文字起点比 (W-textW)/2 偏左 5pt）
-        const TEXT_INSET: f64 = 5.0;
-        let total = size.w + DOT_GAP + DOT_SIZE;
-        let x = ((crate::layout::STATUS_WIDTH - total) / 2.0 - TEXT_INSET).max(4.0);
         // 关掉隐式动画：文字是瞬时切换，圆点不能慢半拍滑过去
         call0(class("CATransaction"), sel("begin"));
         call1ll(class("CATransaction"), sel("setDisableActions:"), 1);
@@ -326,6 +337,43 @@ pub fn set_status_text(button: Id, text: &str) {
         );
         call0(class("CATransaction"), sel("commit"));
     }
+}
+
+#[repr(C)]
+struct NSRange {
+    location: u64,
+    length: u64,
+}
+
+fn add_attr(s: Id, name: Id, value: Id, range: NSRange) {
+    type AddAttrFn = unsafe extern "C" fn(Id, Sel, Id, Id, NSRange);
+    let f: AddAttrFn = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+    unsafe {
+        f(s, sel("addAttribute:value:range:"), name, value, range);
+    }
+}
+
+// 等宽标题 + 指定区间基线偏移（用于动作项里的 ↗：SF Mono 箭头字形偏高，需下移对齐中文）
+pub fn set_action_title(item: Id, text: &str, size: f64) {
+    let _pool = AutoreleasePool::new();
+    let attrs = cached_attrs(&TABLE_ATTRS, &layout::TABLE_TABS, size);
+    let attr_str = call2(
+        call0(class("NSMutableAttributedString"), sel("alloc")),
+        sel("initWithString:attributes:"),
+        str_to_ns(text),
+        attrs,
+    ); // +1
+    if let Some(byte_pos) = text.find('↗') {
+        let range = NSRange {
+            location: text[..byte_pos].encode_utf16().count() as u64,
+            length: '↗'.len_utf16() as u64,
+        };
+        let value = call1f(class("NSNumber"), sel("numberWithDouble:"), -1.0);
+        let key: Id = unsafe { NSBaselineOffsetAttributeName };
+        add_attr(attr_str, key, value, range);
+    }
+    call1(item, sel("setAttributedTitle:"), attr_str);
+    release(attr_str);
 }
 
 // 给菜单项设置等宽字体 + 固定 tab stops（按像素定位列，中英混排也精确对齐）

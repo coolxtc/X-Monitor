@@ -165,6 +165,7 @@ fn sort_apps_by(apps: &mut [AppStat], key: SortKey, dir: SortDir) {
             SortDir::Asc => desc.reverse(),
         };
         ord.then_with(|| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.name.cmp(&b.name))
     });
 }
 

@@ -54,6 +54,7 @@ struct AppState {
     last_title: String, // 当前状态栏文字（未变时跳过 setAttributedTitle）
     idle_ticks: u32, // 自适应降频：空闲连续计数（5s→10s）
     menu_open: bool, // 菜单是否展开：仅决定是否重建菜单项，不改变采样频率
+    menu_has_data: bool, // 菜单里是否已写入过含 CPU 数据的快照（首轮基线全 0，需补一次刷新）
 }
 
 // 所有访问都发生在主线程（timer 回调、菜单点击/展开回调、main 初始化）
@@ -63,10 +64,21 @@ thread_local! {
 
 // 菜单代理回调入口（menu.rs 的 menuWillOpen:/menuDidClose:）
 // 展开与关闭都不改变采样频率，只切换是否原地更新菜单项
+// 展开时先用最近一次快照立即刷新（排序/数值可能落后于上次 tick），避免首帧显示旧数据
 pub fn on_menu_open() {
+    let _pool = AutoreleasePool::new();
     STATE.with(|cell| {
-        if let Some(s) = cell.borrow_mut().as_mut() {
-            s.menu_open = true;
+        let mut guard = cell.borrow_mut();
+        let state = match guard.as_mut() {
+            Some(s) => s,
+            None => return,
+        };
+        state.menu_open = true;
+        let AppState { menu_builder, last_snap, menu_has_data, .. } = state;
+        if let Some(snap) = last_snap.as_ref() {
+            menu_builder.update(snap);
+            menu_builder.sync_settings(&snap.settings);
+            *menu_has_data = snap.has_cpu;
         }
     });
 }
@@ -90,10 +102,13 @@ fn tick(state: &mut AppState) -> f64 {
         let menu = state.menu_builder.build(&snap);
         call1(item, sel("setMenu:"), menu);
         objc::release(menu);
-    } else if state.menu_open {
-        // 菜单关闭时跳过重建：省掉每轮约 40 个富文本标题与子菜单同步
+        state.menu_has_data = snap.has_cpu;
+    } else if state.menu_open || !state.menu_has_data {
+        // 菜单关闭时跳过重建：省掉每轮约 40 个富文本标题与子菜单同步；
+        // 例外：首轮基线无 CPU 数据（全 0、无序），有数据的首轮补刷新一次
         state.menu_builder.update(&snap);
         state.menu_builder.sync_settings(&snap.settings);
+        state.menu_has_data = snap.has_cpu;
     }
     let sys_cpu = snap.sys_cpu;
     // 缓存本次采样：点击表头排序时用它立即重排刷新
@@ -119,12 +134,14 @@ pub fn on_settings_changed() {
         };
         snap.settings = settings;
         let title = snap.title();
+        let has_cpu = snap.has_cpu;
         let menu = state.menu_builder.build(snap);
         let item = state.status_item as *mut c_void;
         call1(item, sel("setMenu:"), menu);
         objc::release(menu);
         let sys_cpu = snap.sys_cpu;
         apply_status_text(state, &title, sys_cpu);
+        state.menu_has_data = has_cpu;
         schedule_next_fire(state, idle_interval(state));
     });
 }
@@ -276,6 +293,7 @@ fn main() {
                 last_title: String::new(),
                 idle_ticks: 0,
                 menu_open: false,
+                menu_has_data: false,
             });
         });
 
