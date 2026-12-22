@@ -154,7 +154,7 @@ fn sort_apps_by(apps: &mut [AppStat], key: SortKey, dir: SortDir) {
     apps.sort_by(|a, b| {
         let desc = match key {
             SortKey::Cpu => b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal),
-            SortKey::Mem => b.rss_kb.cmp(&a.rss_kb),
+            SortKey::Mem => b.mem_kb.cmp(&a.mem_kb),
             SortKey::Count => b.count.cmp(&a.count),
             // 与显示口径一致：有瞬时速率用速率，否则用累计值（显示逻辑见 render_rows）
             SortKey::Disk => b.disk_value().partial_cmp(&a.disk_value()).unwrap_or(std::cmp::Ordering::Equal),
@@ -287,7 +287,7 @@ impl AppStat {
 pub struct AppStat {
     pub name: String,
     pub cpu: f64,
-    pub rss_kb: u64,
+    pub mem_kb: u64,
     pub count: usize,
     pub main_pid: i32, // 0 表示未识别到主进程（不提供退出入口）
     pub tops: Vec<(f64, u64, String)>,
@@ -412,6 +412,7 @@ impl Aggregator {
         String::from_utf8_lossy(&buf[..ret as usize]).into_owned()
     }
 
+    // 返回 (cpu_ns, resident_kb)；resident 只在 rusage 拿不到 footprint 时兜底
     fn get_sample(pid: i32) -> Option<(u64, u64)> {
         let mut info = ProcTaskInfo::default();
         let ret = unsafe {
@@ -432,7 +433,10 @@ impl Aggregator {
         ))
     }
 
-    fn get_diskio(pid: i32) -> Option<(u64, u64)> {
+    // 返回 (io_read, io_write, phys_footprint_bytes)；
+    // 内存口径对齐活动监视器「内存」列：ri_phys_footprint（含已压缩/换出的内存），
+    // 而非常驻集 resident_size（RSS）
+    fn get_rusage(pid: i32) -> Option<(u64, u64, u64)> {
         let mut info = RusageInfoV3::default();
         let ret = unsafe {
             proc_pid_rusage(
@@ -442,7 +446,11 @@ impl Aggregator {
             )
         };
         if ret == 0 {
-            Some((info.ri_diskio_bytesread, info.ri_diskio_byteswritten))
+            Some((
+                info.ri_diskio_bytesread,
+                info.ri_diskio_byteswritten,
+                info.ri_phys_footprint,
+            ))
         } else {
             None
         }
@@ -483,7 +491,7 @@ impl Aggregator {
         let pids = Self::list_pids();
         let now = Instant::now();
         let net = netinfo::read();
-        // (cpu_ns, rss_kb, io_read, io_write)
+        // (cpu_ns, mem_kb, io_read, io_write)
         let mut samples: HashMap<i32, (u64, u64, u64, u64)> = HashMap::with_capacity(pids.len());
 
         for &pid in &pids {
@@ -494,9 +502,10 @@ impl Aggregator {
                 let app = Self::app_from_path(&path).unwrap_or_else(|| SYSTEM_APP.to_string());
                 ProcMeta { ppid, app, comm }
             });
-            if let Some((cpu_ns, rss_kb)) = Self::get_sample(pid) {
-                let (io_read, io_write) = Self::get_diskio(pid).unwrap_or((0, 0));
-                samples.insert(pid, (cpu_ns, rss_kb, io_read, io_write));
+            if let Some((cpu_ns, resident_kb)) = Self::get_sample(pid) {
+                let (io_read, io_write, footprint_bytes) = Self::get_rusage(pid).unwrap_or((0, 0, 0));
+                let mem_kb = memory_kb(footprint_bytes, resident_kb);
+                samples.insert(pid, (cpu_ns, mem_kb, io_read, io_write));
             }
         }
 
@@ -527,14 +536,14 @@ impl Aggregator {
         }
 
         let mut groups: HashMap<String, AppStat> = HashMap::new();
-        for (&pid, &(cpu_ns, rss_kb, io_read, io_write)) in &samples {
+        for (&pid, &(cpu_ns, mem_kb, io_read, io_write)) in &samples {
             let app = self.resolve_app(pid);
             let g = groups.entry(app.clone()).or_insert_with(|| {
                 let main_pid = main_pids.get(app.as_str()).copied().unwrap_or(0);
                 AppStat {
                     name: app,
                     cpu: 0.0,
-                    rss_kb: 0,
+                    mem_kb: 0,
                     count: 0,
                     main_pid,
                     tops: Vec::new(),
@@ -546,7 +555,7 @@ impl Aggregator {
                     io_total: 0,
                 }
             });
-            g.rss_kb += rss_kb;
+            g.mem_kb += mem_kb;
             g.count += 1;
             let mut cpu = 0.0;
             let mut read_rate = 0.0;
@@ -582,7 +591,7 @@ impl Aggregator {
                 .get(&pid)
                 .map(|m| m.comm.clone())
                 .unwrap_or_default();
-            g.tops.push((cpu, rss_kb, comm));
+            g.tops.push((cpu, mem_kb, comm));
             self.prev.insert(pid, Prev { cpu_ns, io_read, io_write, at: now });
         }
 
@@ -659,7 +668,7 @@ impl Snapshot {
                         mini_bar(a.cpu / scale),
                         truncate(&a.name, NAME_W),
                         a.cpu,
-                        human_mem(a.rss_kb),
+                        human_mem(a.mem_kb),
                         a.count,
                         net,
                         disk,
@@ -671,7 +680,7 @@ impl Snapshot {
         }
 
         let ucpu: f64 = self.apps.iter().map(|a| a.cpu).sum();
-        let umem: u64 = self.apps.iter().map(|a| a.rss_kb).sum();
+        let umem: u64 = self.apps.iter().map(|a| a.mem_kb).sum();
         let ucount: usize = self.apps.iter().map(|a| a.count).sum();
         rows.push(Row::Sep);
         rows.push(Row::Text(format!(
@@ -682,7 +691,7 @@ impl Snapshot {
             ucount
         )));
         let (scpu, smem, scnt) = match &self.system {
-            Some(s) => (s.cpu, s.rss_kb, s.count),
+            Some(s) => (s.cpu, s.mem_kb, s.count),
             None => (0.0, 0, 0),
         };
         rows.push(Row::Text(format!(
@@ -772,6 +781,15 @@ fn truncate(s: &str, max_width: usize) -> String {
         w += cw;
     }
     out
+}
+
+// 优先 phys_footprint（与活动监视器同口径），拿不到时回退 resident_size
+fn memory_kb(footprint_bytes: u64, resident_kb: u64) -> u64 {
+    if footprint_bytes > 0 {
+        footprint_bytes / 1024
+    } else {
+        resident_kb
+    }
 }
 
 fn human_mem(kb: u64) -> String {
@@ -866,6 +884,13 @@ mod tests {
     }
 
     #[test]
+    fn memory_prefers_footprint_and_falls_back_to_resident() {
+        // footprint 字节 → KB，0 时回退 resident_kb
+        assert_eq!(memory_kb(1024 * 1024 * 1087, 394 * 1024), 1024 * 1087);
+        assert_eq!(memory_kb(0, 394 * 1024), 394 * 1024);
+    }
+
+    #[test]
     fn human_formats() {
         assert_eq!(human_mem(512), "512K");
         assert_eq!(human_mem(2048), "2M");
@@ -957,7 +982,7 @@ mod tests {
     fn sample_app(
         name: &str,
         cpu: f64,
-        rss_kb: u64,
+        mem_kb: u64,
         count: usize,
         io_total: u64,
         net_total: u64,
@@ -965,7 +990,7 @@ mod tests {
         AppStat {
             name: name.to_string(),
             cpu,
-            rss_kb,
+            mem_kb,
             count,
             main_pid: 0,
             tops: vec![],

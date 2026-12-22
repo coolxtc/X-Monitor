@@ -77,18 +77,18 @@ pub fn usage_from_ticks(prev: [u32; 4], cur: [u32; 4]) -> f64 {
 }
 
 // 呼吸周期（秒，亮→灭→亮算一轮）。沿用 RunCat 的“负载越高越快”思路，
-// 用一条 logistic 曲线：轻载平台稳、30%~70% 明显加速、满载收窄到 0.8s。
+// 用一条 logistic 曲线：轻载平台稳、30%~70% 明显加速、满载收窄到 0.53s。
 //   period = FLOOR + (SLOW - FLOOR) / (1 + (u / MID)^STEEP)，u = usage/100
-//   FLOOR = 0.75（满载渐近），SLOW = 2.8，MID = 0.419，STEEP = 4.24
-//   0% → 2.80s   10% → 2.80s   20% → 2.72s   30% → 2.40s
-//   40% → 1.88s  50% → 1.41s   60% → 1.12s   70% → 0.96s
-//   80% → 0.87s  90% → 0.83s  100% → 0.80s
+//   FLOOR = 0.335（满载渐近），SLOW = 2.8，MID = 0.4748，STEEP = 3.30
+//   0% → 2.80s   10% → 2.79s   20% → 2.67s   30% → 2.36s
+//   40% → 1.91s  50% → 1.46s   60% → 1.11s   70% → 0.87s
+//   80% → 0.71s  90% → 0.60s  100% → 0.53s
 // 全程单公式、无限光滑，无分段拐点。
 pub const BREATH_PERIOD_SLOW: f64 = 2.8;
-// 渐近底：低于满载目标 0.8s，使 u=1 时曲线恰好落到 0.8s
-const BREATH_FLOOR: f64 = 0.75;
-const BREATH_MID_USAGE: f64 = 0.419;
-const BREATH_STEEPNESS: f64 = 4.24;
+// 渐近底：低于满载目标，使高负载段 80%≈0.7s、90%≈0.6s
+const BREATH_FLOOR: f64 = 0.335;
+const BREATH_MID_USAGE: f64 = 0.4748;
+const BREATH_STEEPNESS: f64 = 3.30;
 // ● 最暗时的透明度（呼吸谷底）：不完全消失，保留一点存在感
 pub const BREATH_MIN_ALPHA: f64 = 0.15;
 
@@ -128,19 +128,21 @@ mod tests {
         let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "got {}, want {}", got, want);
         near(breath_period(0.0), 2.8);
         // ≤30% 轻度负载维持 2.x 秒
-        assert!((breath_period(10.0) - 2.80).abs() < 0.02);
-        assert!((breath_period(20.0) - 2.72).abs() < 0.02);
-        assert!((breath_period(30.0) - 2.40).abs() < 0.02);
+        assert!((breath_period(10.0) - 2.79).abs() < 0.02);
+        assert!((breath_period(20.0) - 2.67).abs() < 0.03);
+        assert!((breath_period(30.0) - 2.36).abs() < 0.03);
         for i in 0..=30 {
             let p = breath_period(i as f64);
-            assert!((2.39..=2.81).contains(&p), "usage {}% period {}", i, p);
+            assert!((2.35..=2.81).contains(&p), "usage {}% period {}", i, p);
         }
-        // 30%~70% 明显加速，70% 约 1s
-        assert!((breath_period(40.0) - 1.88).abs() < 0.03);
-        assert!((breath_period(50.0) - 1.41).abs() < 0.03);
-        assert!((breath_period(70.0) - 0.96).abs() < 0.03);
-        // 满载 0.8s
-        assert!((breath_period(100.0) - 0.8).abs() < 0.01);
+        // 30%~70% 明显加速
+        assert!((breath_period(40.0) - 1.91).abs() < 0.03);
+        assert!((breath_period(50.0) - 1.46).abs() < 0.03);
+        assert!((breath_period(70.0) - 0.87).abs() < 0.03);
+        // 高负载段：80% 约 0.7s、90% 约 0.6s、满载约 0.53s
+        assert!((breath_period(80.0) - 0.7).abs() < 0.02);
+        assert!((breath_period(90.0) - 0.6).abs() < 0.01);
+        assert!((breath_period(100.0) - 0.53).abs() < 0.01);
         // 超出范围夹紧
         near(breath_period(-10.0), 2.8);
         near(breath_period(250.0), breath_period(100.0));
