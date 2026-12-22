@@ -240,8 +240,10 @@ pub struct Snapshot {
     pub has_cpu: bool,
     pub mem: MemInfo,
     pub batt: crate::battery::BatteryInfo,
+    pub storage: crate::storage::StorageInfo,
     pub history: Vec<f64>, // 最近 N 次的总 CPU 采样
     pub alert: bool,       // 是否处于告警状态
+    pub title_idx: usize,  // 状态栏轮播索引（前3）
 }
 
 pub struct Aggregator {
@@ -251,6 +253,7 @@ pub struct Aggregator {
     history: Vec<f64>, // 环形缓冲：最近 20 个总 CPU 值
     hot_ticks: u32,          // 高负载连续计数（防瞬时误报）
     last_alert: Option<Instant>, // 上次告警时间（节流）
+    title_idx: usize,        // 状态栏轮播索引（前3名 CPU 占用者）
 }
 
 impl Aggregator {
@@ -262,6 +265,7 @@ impl Aggregator {
             history: Vec::with_capacity(20),
             hot_ticks: 0,
             last_alert: None,
+            title_idx: 0,
         }
     }
 
@@ -508,6 +512,8 @@ impl Aggregator {
             }
             self.history.push(total_cpu);
         }
+        // 状态栏轮播：每次采样切到 CPU 前3中的下一个
+        self.title_idx = (self.title_idx + 1) % 3;
         Snapshot {
             apps: ranked,
             system,
@@ -515,8 +521,10 @@ impl Aggregator {
             has_cpu,
             mem,
             batt: crate::battery::read(),
+            storage: crate::storage::read(),
             history: self.history.clone(),
             alert,
+            title_idx: self.title_idx,
         }
     }
 }
@@ -527,12 +535,13 @@ impl Snapshot {
         if !self.has_cpu {
             return format!("{}采集中…", warn);
         }
-        // 菜单栏始终显示 CPU 最高的 app（不受排序键影响）
-        match self.apps.iter().max_by(|a, b| {
-            a.cpu.partial_cmp(&b.cpu).unwrap_or(std::cmp::Ordering::Equal)
-        }) {
-            Some(a) => format!("{}{} {:.0}%", warn, truncate(&a.name, 10), a.cpu),
-            None => format!("{}0%", warn),
+        // 状态栏轮播 CPU 前3（不受面板排序键影响）：每次采样切一个
+        let mut top: Vec<&AppStat> = self.apps.iter().collect();
+        top.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+        let idx = self.title_idx.min(top.len().saturating_sub(1));
+        match top.get(idx) {
+            Some(a) if a.cpu > 1.0 => format!("{}{} {:.0}%", warn, truncate(&a.name, 10), a.cpu),
+            _ => format!("{}0%", warn),
         }
     }
 
@@ -557,8 +566,8 @@ impl Snapshot {
         let limit = 14;
         for a in self.apps.iter().take(limit) {
             // 显示口径与排序口径统一（net_value/disk_value）
-            let net = if a.net_value() > 0.0 { human_rate(a.net_value()) } else { "·".to_string() };
-            let disk = if a.disk_value() > 0.0 { human_rate(a.disk_value()) } else { "·".to_string() };
+            let net = if a.net_value() > 0.0 { human_rate(a.net_value()) } else { "-".to_string() };
+            let disk = if a.disk_value() > 0.0 { human_rate(a.disk_value()) } else { "-".to_string() };
             lines.push(format!(
                 "{}\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
                 mini_bar(a.cpu / scale),
@@ -586,6 +595,8 @@ impl Snapshot {
         lines.push(SEP.to_string());
         lines.push("电池状态".to_string());
         lines.extend(self.batt.render_lines());
+        lines.push(SEP.to_string());
+        lines.extend(self.storage.render_lines());
         lines.push(SEP.to_string());
         lines.push(OPEN_ACTIVITY.to_string());
         lines.push(QUIT_SELF.to_string());

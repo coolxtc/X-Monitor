@@ -212,7 +212,7 @@ impl MenuBuilder {
             for (cpu, _rss, comm) in &app.tops {
                 let text = format!("{}  {:.1}%", comm, cpu);
                 let sub_item = objc::new_menu_item(&text);
-                objc::set_monospace_title(sub_item, &text, 12.0);
+                objc::set_monospace_title(sub_item, &text, 13.0);
                 call1(sub_item, sel("setTarget:"), self.target);
                 objc::call_with_sel(sub_item, sel("setAction:"), sel("noop:"));
                 call1(submenu, sel("addItem:"), sub_item);
@@ -249,7 +249,7 @@ impl MenuBuilder {
                     || line.starts_with("最大容量:")
                     || line.starts_with("循环次数:")
                     || line.starts_with("温度:");
-                let size = if footer { 11.0 } else if is_compact { 11.5 } else { 13.0 };
+                let size = 13.0;
                 let (text, action) = parse_line(line);
                 let item = objc::new_menu_item(text);
 
@@ -279,7 +279,7 @@ impl MenuBuilder {
                         let label = objc::make_label_with_size(
                             &texts[idx],
                             objc::CGRect { x: 0.0, y: 0.0, w, h: 20.0 },
-                            12.0,
+                            13.0,
                         );
                         objc::call_obj_msg(cell, sel("addSubview:"), label);
                         objc::call_obj_msg(container, sel("addSubview:"), cell);
@@ -288,7 +288,7 @@ impl MenuBuilder {
                     let _ = HEADER_LABELS.set(std::sync::Mutex::new(labels));
                     objc::call_obj_msg(item, sel("setView:"), container);
                 } else if is_mem_line(line) {
-                    objc::set_mem_title(item, text, 11.5);
+                    objc::set_mem_title(item, text, 13.0);
                 } else {
                     objc::set_monospace_title(item, text, size);
                 }
@@ -331,7 +331,7 @@ impl MenuBuilder {
                         }
                     }
                 } else if is_mem_line(line) {
-                    objc::set_mem_title(item, text, 11.5);
+                    objc::set_mem_title(item, text, 13.0);
                 } else {
                     objc::set_monospace_title(item, text, size);
                 }

@@ -8,6 +8,7 @@ mod menu;
 mod netinfo;
 mod objc;
 mod sampler;
+mod storage;
 
 use objc::{call0, call1, call1ll, class, sel, str_to_ns};
 use sampler::Aggregator;

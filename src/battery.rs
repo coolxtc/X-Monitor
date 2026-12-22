@@ -74,11 +74,9 @@ impl BatteryInfo {
             return vec!["电池: 不可用".to_string()];
         }
         vec![
-            format!("电池: {}%", self.percent),
-            format!("电源: {}", self.source),
-            format!("最大容量: {}%", self.max_capacity),
-            format!("循环次数: {}", self.cycles),
-            format!("温度: {:.1}°C", self.temp_c),
+            format!("电池: {}%    电源: {}", self.percent, self.source),
+            format!("最大容量: {}%    循环次数: {}    温度: {:.1}°C",
+                self.max_capacity, self.cycles, self.temp_c),
         ]
     }
 }
