@@ -156,8 +156,10 @@ fn parse_line(line: &str) -> (&str, objc::Sel) {
 
 fn is_mem_line(line: &str) -> bool {
     line.starts_with("内存压力:")
-        || line.starts_with("物理内存:")
-        || line.starts_with("已用交换:")
+        || line.starts_with("\t物理内存:")
+        || line.starts_with("\t已使用内存:")
+        || line.starts_with("\t已缓存文件:")
+        || line.starts_with("\t已用交换:")
 }
 
 impl MenuBuilder {

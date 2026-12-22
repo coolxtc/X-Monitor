@@ -208,15 +208,13 @@ pub fn read() -> MemInfo {
 
 impl MemInfo {
     pub fn render_lines(&self) -> Vec<String> {
-        // 三栏紧凑布局（tab 分隔，tabStops 定位）：每栏 2-3 行，消除左栏空白
-        // 左=内存压力·物理内存·已用交换 / 中=已使用·已缓存·已压缩 / 右=App·联动
+        // 三栏布局：左栏只放内存压力（单独一列），中栏物理/已用/缓存/交换，右栏 App/联动/压缩
         let label = format!("内存压力: {} ({}%)", level_name(self.pressure_level), self.pressure_level);
         vec![
-            format!("{}\t已使用内存: {:.2} GB\tApp 内存: {:.2} GB", label, self.used_gb, self.app_gb),
-            format!("物理内存: {:.2} GB\t已缓存文件: {:.2} GB\t联动内存: {:.2} GB",
-                self.physical_gb, self.cached_gb, self.wired_gb),
-            format!("已用交换: {:.2} GB\t已压缩: {:.2} GB",
-                self.swap_used_gb, self.compressed_mb / 1024.0),
+            format!("{}\t物理内存: {:.2} GB\tApp 内存: {:.2} GB", label, self.physical_gb, self.app_gb),
+            format!("\t已使用内存: {:.2} GB\t联动内存: {:.2} GB", self.used_gb, self.wired_gb),
+            format!("\t已缓存文件: {:.2} GB\t已压缩: {:.2} GB", self.cached_gb, self.compressed_mb / 1024.0),
+            format!("\t已用交换: {:.2} GB", self.swap_used_gb),
         ]
     }
 }
