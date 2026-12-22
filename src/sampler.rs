@@ -692,6 +692,12 @@ impl Snapshot {
             human_mem(smem),
             scnt
         )));
+        // 整机 CPU 使用率（host_statistics 口径，与 RunCat 相同）；与上面两行进程合计口径不同
+        rows.push(Row::Text(format!(
+            "\t{}\t{:.1}%\t\t\t\t",
+            tr(lang, Msg::TotalCpu),
+            self.sys_cpu
+        )));
         rows.push(Row::Sep);
         // 内存详情看板（对应活动监视器内存面板）
         rows.push(Row::Text(tr(lang, Msg::MemorySection).to_string()));
@@ -1053,7 +1059,7 @@ mod tests {
     fn render_rows_keeps_fixed_shape() {
         let snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0, 0)]);
         let rows = snap.render_rows();
-        assert_eq!(rows.iter().filter(|r| !matches!(r, Row::Sep)).count(), 30);
+        assert_eq!(rows.iter().filter(|r| !matches!(r, Row::Sep)).count(), 31);
         assert_eq!(rows.iter().filter(|r| matches!(r, Row::Header(_))).count(), 1);
         assert_eq!(rows.iter().filter(|r| matches!(r, Row::Settings(_))).count(), 1);
         let app_idxs: Vec<usize> = rows
@@ -1067,7 +1073,7 @@ mod tests {
         assert_eq!(app_idxs, vec![0]);
         assert_eq!(
             rows.iter().filter(|r| matches!(r, Row::Text(_))).count(),
-            (layout::APP_ROWS - 1) + 2 + 3 // 占位应用行 + 用户/系统合计 + 三个看板标题
+            (layout::APP_ROWS - 1) + 3 + 3 // 占位应用行 + 用户/系统/整机合计 + 三个看板标题
         );
         assert_eq!(
             rows.iter().filter(|r| matches!(r, Row::Mem(_))).count(),
@@ -1076,6 +1082,21 @@ mod tests {
         assert_eq!(
             rows.iter().filter(|r| matches!(r, Row::Action { .. })).count(),
             2
+        );
+    }
+
+    #[test]
+    fn render_rows_shows_whole_machine_cpu() {
+        let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0, 0)]);
+        snap.sys_cpu = 43.7;
+        let rows = snap.render_rows();
+        assert!(
+            rows.iter().any(|r| matches!(r, Row::Text(t) if t.contains("整机 CPU") && t.contains("43.7%")))
+        );
+        snap.settings.lang = Lang::En;
+        let rows = snap.render_rows();
+        assert!(
+            rows.iter().any(|r| matches!(r, Row::Text(t) if t.contains("Total CPU") && t.contains("43.7%")))
         );
     }
 
