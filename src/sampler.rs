@@ -1,12 +1,22 @@
-// 采样与聚合核心：libproc 直读，零子进程，稳态每进程 1 次 syscall。
+// 采样与聚合核心：libproc 直读，稳态每进程 2 次 syscall（taskinfo + rusage）。
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-// 排序键：表头点击循环切换
-#[derive(Clone, Copy, PartialEq, Eq)]
+use crate::config;
+use crate::i18n::{tr, Lang, Msg};
+use crate::layout;
+use crate::meminfo::{self, MemInfo};
+use crate::netinfo;
+use crate::objc;
+
+// 内部聚合用的系统/后台分组名（不随界面语言变化，仅用于归类，显示时走 i18n）
+const SYSTEM_APP: &str = "系统/后台";
+
+// 排序键：表头点击直接切换
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortKey {
     Cpu,
     Mem,
@@ -16,85 +26,142 @@ pub enum SortKey {
 }
 
 impl SortKey {
-    pub fn next(self) -> Self {
-        match self {
-            SortKey::Cpu => SortKey::Mem,
-            SortKey::Mem => SortKey::Count,
-            SortKey::Count => SortKey::Disk,
-            SortKey::Disk => SortKey::Net,
-            SortKey::Net => SortKey::Cpu,
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            SortKey::Cpu => "CPU",
-            SortKey::Mem => "内存",
-            SortKey::Count => "进程",
-            SortKey::Disk => "磁盘",
-            SortKey::Net => "网络",
-        }
-    }
-}
-
-static SORT_KEY: OnceLock<Mutex<SortKey>> = OnceLock::new();
-static SHOW_ALL: OnceLock<Mutex<bool>> = OnceLock::new();
-
-pub fn sort_key() -> SortKey {
-    *SORT_KEY.get_or_init(|| Mutex::new(SortKey::Cpu)).lock().unwrap()
-}
-
-pub fn set_sort_key(key: SortKey) {
-    *SORT_KEY.get_or_init(|| Mutex::new(SortKey::Cpu)).lock().unwrap() = key;
-}
-
-impl SortKey {
     pub fn from_index(i: usize) -> Option<Self> {
-        match i {
-            1 => Some(SortKey::Cpu),
-            2 => Some(SortKey::Mem),
-            3 => Some(SortKey::Count),
-            4 => Some(SortKey::Net),
-            5 => Some(SortKey::Disk),
+        layout::COLUMNS.get(i).and_then(|c| c.sort)
+    }
+
+    // 偏好设置持久化用的稳定标识
+    fn as_name(self) -> &'static str {
+        match self {
+            SortKey::Cpu => "cpu",
+            SortKey::Mem => "mem",
+            SortKey::Count => "count",
+            SortKey::Disk => "disk",
+            SortKey::Net => "net",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "cpu" => Some(SortKey::Cpu),
+            "mem" => Some(SortKey::Mem),
+            "count" => Some(SortKey::Count),
+            "disk" => Some(SortKey::Disk),
+            "net" => Some(SortKey::Net),
             _ => None,
         }
     }
 }
 
-pub fn show_all() -> bool {
-    *SHOW_ALL.get_or_init(|| Mutex::new(false)).lock().unwrap()
+// 排序方向：默认降序（大的在前），再点同一列取反
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDir {
+    Asc,
+    Desc,
 }
 
-pub fn toggle_show_all() {
-    let mut v = SHOW_ALL.get_or_init(|| Mutex::new(false)).lock().unwrap();
-    *v = !*v;
+impl SortDir {
+    fn as_name(self) -> &'static str {
+        match self {
+            SortDir::Asc => "asc",
+            SortDir::Desc => "desc",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "asc" => Some(SortDir::Asc),
+            "desc" => Some(SortDir::Desc),
+            _ => None,
+        }
+    }
+
+    fn arrow(self) -> &'static str {
+        match self {
+            SortDir::Asc => "↑",
+            SortDir::Desc => "↓",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SortPref {
+    key: SortKey,
+    dir: SortDir,
+}
+
+static SORT: OnceLock<Mutex<SortPref>> = OnceLock::new();
+
+// 上次排序偏好写入 NSUserDefaults，重启后保留；无记录时默认 CPU 降序
+fn load_sort_pref() -> SortPref {
+    let key = objc::defaults_string("XMonSortKey")
+        .and_then(|s| SortKey::from_name(&s))
+        .unwrap_or(SortKey::Cpu);
+    let dir = objc::defaults_string("XMonSortDir")
+        .and_then(|s| SortDir::from_name(&s))
+        .unwrap_or(SortDir::Desc);
+    SortPref { key, dir }
+}
+
+fn sort_pref() -> SortPref {
+    *SORT.get_or_init(|| Mutex::new(load_sort_pref())).lock().unwrap()
+}
+
+// 点击表头：点同一列切换升降序，点新列重置为降序，并立即持久化
+fn next_sort_pref(cur: SortPref, clicked: SortKey) -> SortPref {
+    if clicked == cur.key {
+        let dir = match cur.dir {
+            SortDir::Asc => SortDir::Desc,
+            SortDir::Desc => SortDir::Asc,
+        };
+        SortPref { key: clicked, dir }
+    } else {
+        SortPref { key: clicked, dir: SortDir::Desc }
+    }
+}
+
+pub fn click_header(clicked: SortKey) {
+    let cell = SORT.get_or_init(|| Mutex::new(load_sort_pref()));
+    let mut guard = cell.lock().unwrap();
+    let next = next_sort_pref(*guard, clicked);
+    *guard = next;
+    drop(guard);
+    objc::defaults_set_string("XMonSortKey", next.key.as_name());
+    objc::defaults_set_string("XMonSortDir", next.dir.as_name());
 }
 
 // 表头各列的显示文本（供自定义 view 的独立 label 更新，与数据列像素对齐）
-// 排序列在文案后加空格 + 向下箭头（macOS Finder 风格），不贴着文字
-pub fn header_labels() -> [String; 6] {
-    let k = sort_key();
-    let mark = |key: SortKey| if key == k { " ↓" } else { "" };
-    [
-        "应用".to_string(),
-        format!("CPU{}", mark(SortKey::Cpu)),
-        format!("内存{}", mark(SortKey::Mem)),
-        format!("进程{}", mark(SortKey::Count)),
-        format!("网络{}", mark(SortKey::Net)),
-        format!("磁盘{}", mark(SortKey::Disk)),
-    ]
+// 排序列在文案后加空格 + 方向箭头（macOS Finder 风格），不贴着文字
+pub fn header_labels(lang: Lang) -> Vec<String> {
+    let pref = sort_pref();
+    layout::COLUMNS
+        .iter()
+        .map(|col| match col.sort {
+            Some(key) if key == pref.key => format!("{} {}", tr(lang, col.title), pref.dir.arrow()),
+            _ => tr(lang, col.title).to_string(),
+        })
+        .collect()
 }
 
 // 抽出的排序逻辑：sample 与点击后立即重排共用
 pub fn sort_apps(apps: &mut [AppStat]) {
-    let key = sort_key();
+    let pref = sort_pref();
+    sort_apps_by(apps, pref.key, pref.dir);
+}
+
+fn sort_apps_by(apps: &mut [AppStat], key: SortKey, dir: SortDir) {
     apps.sort_by(|a, b| {
-        let ord = match key {
+        let desc = match key {
             SortKey::Cpu => b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal),
             SortKey::Mem => b.rss_kb.cmp(&a.rss_kb),
             SortKey::Count => b.count.cmp(&a.count),
-            // 与显示口径一致：有瞬时速率用速率，否则用累计值（显示逻辑见 render_lines）
+            // 与显示口径一致：有瞬时速率用速率，否则用累计值（显示逻辑见 render_rows）
             SortKey::Disk => b.disk_value().partial_cmp(&a.disk_value()).unwrap_or(std::cmp::Ordering::Equal),
             SortKey::Net => b.net_value().partial_cmp(&a.net_value()).unwrap_or(std::cmp::Ordering::Equal),
+        };
+        let ord = match dir {
+            SortDir::Desc => desc,
+            SortDir::Asc => desc.reverse(),
         };
         ord.then_with(|| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal))
     });
@@ -106,9 +173,6 @@ impl Snapshot {
         sort_apps(&mut self.apps);
     }
 }
-
-use crate::meminfo::{self, MemInfo};
-use crate::netinfo;
 
 #[link(name = "proc")]
 extern "C" {
@@ -207,7 +271,7 @@ pub struct ProcMeta {
 }
 
 impl AppStat {
-    // 网络显示值：有瞬时速率(>100B/s)用速率，否则用累计（与 render_lines 一致）
+    // 网络显示值：有瞬时速率(>100B/s)用速率，否则用累计（与 render_rows 一致）
     pub fn net_value(&self) -> f64 {
         let rate = self.net_in + self.net_out;
         if rate > 100.0 { rate } else { self.net_total as f64 }
@@ -223,7 +287,7 @@ pub struct AppStat {
     pub cpu: f64,
     pub rss_kb: u64,
     pub count: usize,
-    pub main_pid: i32,
+    pub main_pid: i32, // 0 表示未识别到主进程（不提供退出入口）
     pub tops: Vec<(f64, u64, String)>,
     pub io_read: f64,  // B/s
     pub io_write: f64, // B/s
@@ -241,19 +305,89 @@ pub struct Snapshot {
     pub mem: MemInfo,
     pub batt: crate::battery::BatteryInfo,
     pub storage: crate::storage::StorageInfo,
-    pub history: Vec<f64>, // 最近 N 次的总 CPU 采样
-    pub alert: bool,       // 是否处于告警状态
-    pub title_idx: usize,  // 状态栏轮播索引（前3）
+    pub alert: bool,     // 是否处于告警状态
+    pub title_idx: usize, // 状态栏轮播索引（前3）
+    pub settings: config::Settings, // 采样时的界面配置（看板开关、语言）
+}
+
+// 菜单行模型：渲染与菜单解耦，不再用字符串前缀/sentinel 编码语义
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RowAction {
+    OpenActivity,
+    QuitSelf,
+}
+
+pub enum Row {
+    Header(String),                                // 表头（菜单用自定义 view；文本仅供 --dump）
+    Sep,
+    App { idx: usize, text: String },              // idx → Snapshot.apps
+    Mem(String),                                   // 三栏看板行（内存/电池/存储）
+    Text(String),                                  // 普通等宽行
+    Settings(&'static str),                        // 设置子菜单入口（内容由 menu.rs 构建）
+    Action { text: &'static str, action: RowAction },
+}
+
+impl Row {
+    pub fn text(&self) -> &str {
+        match self {
+            Row::Header(t) | Row::App { text: t, .. } | Row::Mem(t) | Row::Text(t) => t,
+            Row::Settings(t) => t,
+            Row::Action { text, .. } => text,
+            Row::Sep => "",
+        }
+    }
+}
+
+struct Prev {
+    cpu_ns: u64,
+    io_read: u64,
+    io_write: u64,
+    at: Instant,
+}
+
+// 告警状态机：某 app CPU>80% 连续 HOT_TICKS_ENTER 次（30~60 秒，取决于降频）才进入告警；
+// 内存压力紧张立即进入；恢复需低于阈值（hot_ticks 每次 -2 的迟滞）才退出；
+// 告警期间状态保持，冷却结束且恢复后再次恶化才重新触发。
+const HOT_TICKS_ENTER: u32 = 6;
+const ALERT_COOLDOWN: Duration = Duration::from_secs(1800);
+
+#[derive(Default)]
+struct AlertState {
+    hot_ticks: u32,
+    last_alert: Option<Instant>,
+    alerting: bool,
+}
+
+impl AlertState {
+    fn observe(&mut self, hot: bool, pressure_level: u64, now: Instant) -> bool {
+        self.hot_ticks = if hot {
+            (self.hot_ticks + 1).min(8)
+        } else {
+            self.hot_ticks.saturating_sub(2) // 迟滞：降2而非清零
+        };
+        let hot_now = self.hot_ticks >= HOT_TICKS_ENTER || pressure_level < meminfo::PRESSURE_CRITICAL;
+        if !hot_now {
+            self.alerting = false;
+        } else if !self.alerting {
+            let cooldown_ok = self
+                .last_alert
+                .map(|t| now.duration_since(t) > ALERT_COOLDOWN)
+                .unwrap_or(true);
+            if cooldown_ok {
+                self.alerting = true;
+                self.last_alert = Some(now);
+            }
+        }
+        self.alerting
+    }
 }
 
 pub struct Aggregator {
     meta: HashMap<i32, ProcMeta>,
-    prev: HashMap<i32, (u64, u64, u64, u64, u64, Instant)>, // cpu_ns, io_r, io_w, net_in, net_out, time
+    prev: HashMap<i32, Prev>,
     last_sample: Option<Instant>,
-    history: Vec<f64>, // 环形缓冲：最近 20 个总 CPU 值
-    hot_ticks: u32,          // 高负载连续计数（防瞬时误报）
-    last_alert: Option<Instant>, // 上次告警时间（节流）
-    title_idx: usize,        // 状态栏轮播索引（前3名 CPU 占用者）
+    alert: AlertState,
+    title_idx: usize, // 状态栏轮播索引（前3名 CPU 占用者）
 }
 
 impl Aggregator {
@@ -262,9 +396,7 @@ impl Aggregator {
             meta: HashMap::new(),
             prev: HashMap::new(),
             last_sample: None,
-            history: Vec::with_capacity(20),
-            hot_ticks: 0,
-            last_alert: None,
+            alert: AlertState::default(),
             title_idx: 0,
         }
     }
@@ -368,12 +500,12 @@ impl Aggregator {
         let mut seen = HashSet::new();
         while seen.insert(current) {
             match self.meta.get(&current) {
-                Some(m) if m.app != "系统/后台" => return m.app.clone(),
+                Some(m) if m.app != SYSTEM_APP => return m.app.clone(),
                 Some(m) => current = m.ppid,
                 None => break,
             }
         }
-        "系统/后台".to_string()
+        SYSTEM_APP.to_string()
     }
 
     pub fn sample(&mut self) -> Snapshot {
@@ -384,13 +516,13 @@ impl Aggregator {
         let mut samples: HashMap<i32, (u64, u64, u64, u64)> = HashMap::with_capacity(pids.len());
 
         for &pid in &pids {
-            if !self.meta.contains_key(&pid) {
+            self.meta.entry(pid).or_insert_with(|| {
                 let ppid = Self::get_ppid(pid);
                 let path = Self::get_path(pid);
                 let comm = path.rsplit('/').next().unwrap_or("").to_string();
-                let app = Self::app_from_path(&path).unwrap_or_else(|| "系统/后台".to_string());
-                self.meta.insert(pid, ProcMeta { ppid, app, comm });
-            }
+                let app = Self::app_from_path(&path).unwrap_or_else(|| SYSTEM_APP.to_string());
+                ProcMeta { ppid, app, comm }
+            });
             if let Some((cpu_ns, rss_kb)) = Self::get_sample(pid) {
                 let (io_read, io_write) = Self::get_diskio(pid).unwrap_or((0, 0));
                 samples.insert(pid, (cpu_ns, rss_kb, io_read, io_write));
@@ -404,19 +536,30 @@ impl Aggregator {
             .last_sample
             .map(|t| now.duration_since(t).as_secs_f64())
             .unwrap_or(0.0);
-        let has_cpu = dt >= 0.5 && dt <= 120.0;
+        let has_cpu = (0.5..=120.0).contains(&dt);
         self.last_sample = Some(now);
+
+        // 一次遍历建 app → 最小主进程 pid 映射（ppid==1 中取最小，不拿 helper 顶替），
+        // 避免每个新 app 分组时都全量扫一遍 meta
+        let mut main_pids: HashMap<&str, i32> = HashMap::new();
+        for (&pid, m) in &self.meta {
+            if m.ppid == 1 {
+                main_pids
+                    .entry(m.app.as_str())
+                    .and_modify(|p| {
+                        if pid < *p {
+                            *p = pid;
+                        }
+                    })
+                    .or_insert(pid);
+            }
+        }
 
         let mut groups: HashMap<String, AppStat> = HashMap::new();
         for (&pid, &(cpu_ns, rss_kb, io_read, io_write)) in &samples {
             let app = self.resolve_app(pid);
             let g = groups.entry(app.clone()).or_insert_with(|| {
-                let main_pid = self
-                    .meta
-                    .iter()
-                    .find(|(_, m)| m.app == app && m.ppid == 1)
-                    .map(|(p, _)| *p)
-                    .unwrap_or(pid);
+                let main_pid = main_pids.get(app.as_str()).copied().unwrap_or(0);
                 AppStat {
                     name: app,
                     cpu: 0.0,
@@ -437,30 +580,25 @@ impl Aggregator {
             let mut cpu = 0.0;
             let mut read_rate = 0.0;
             let mut write_rate = 0.0;
-            let mut net_in_rate = 0.0;
-            let mut net_out_rate = 0.0;
-            let (cur_net_in, cur_net_out) = net.get(&pid).cloned().unwrap_or((0, 0));
             if has_cpu {
-                if let Some(&(prev_ns, prev_r, prev_w, prev_ni, prev_no, prev_t)) = self.prev.get(&pid) {
-                    let local_dt = now.duration_since(prev_t).as_secs_f64();
+                if let Some(prev) = self.prev.get(&pid) {
+                    let local_dt = now.duration_since(prev.at).as_secs_f64();
                     if local_dt > 0.1 {
-                        if cpu_ns >= prev_ns {
-                            cpu = (cpu_ns - prev_ns) as f64 / 1e9 / local_dt * 100.0;
+                        if cpu_ns >= prev.cpu_ns {
+                            cpu = (cpu_ns - prev.cpu_ns) as f64 / 1e9 / local_dt * 100.0;
                         }
-                        if io_read >= prev_r {
-                            read_rate = (io_read - prev_r) as f64 / local_dt;
+                        if io_read >= prev.io_read {
+                            read_rate = (io_read - prev.io_read) as f64 / local_dt;
                         }
-                        if io_write >= prev_w {
-                            write_rate = (io_write - prev_w) as f64 / local_dt;
-                        }
-                        // nettop 缓存 15s，只有缓存刷新时才有差值
-                        if cur_net_in >= prev_ni && cur_net_out >= prev_no {
-                            net_in_rate = (cur_net_in - prev_ni) as f64 / local_dt;
-                            net_out_rate = (cur_net_out - prev_no) as f64 / local_dt;
+                        if io_write >= prev.io_write {
+                            write_rate = (io_write - prev.io_write) as f64 / local_dt;
                         }
                     }
                 }
             }
+            // 网络速率由 netinfo 按两次快照的真实间隔算好，直接取用，避免 5s/15s 错配放大
+            let (net_in_rate, net_out_rate) = net.rates.get(&pid).copied().unwrap_or((0.0, 0.0));
+            let (cur_net_in, cur_net_out) = net.bytes.get(&pid).copied().unwrap_or((0, 0));
             g.cpu += cpu;
             g.io_read += read_rate;
             g.io_write += write_rate;
@@ -474,7 +612,7 @@ impl Aggregator {
                 .map(|m| m.comm.clone())
                 .unwrap_or_default();
             g.tops.push((cpu, rss_kb, comm));
-            self.prev.insert(pid, (cpu_ns, io_read, io_write, cur_net_in, cur_net_out, now));
+            self.prev.insert(pid, Prev { cpu_ns, io_read, io_write, at: now });
         }
 
         for g in groups.values_mut() {
@@ -484,34 +622,11 @@ impl Aggregator {
 
         let mut ranked: Vec<AppStat> = groups.into_values().collect();
         sort_apps(&mut ranked);
-        let system = ranked.iter().position(|a| a.name == "系统/后台").map(|i| ranked.remove(i));
-        let total_cpu: f64 = ranked.iter().map(|a| a.cpu).sum();
+        let system = ranked.iter().position(|a| a.name == SYSTEM_APP).map(|i| ranked.remove(i));
         let mem = meminfo::read();
-        // 告警逻辑（对齐 Alertivity/HogCatcher/MacPeek 开源实践）：
-        // 某 app CPU>80% 连续6次(30秒) 才告警；内存压力紧张立即告警
-        // 告警后 30 分钟节流，避免刷屏；恢复正常需要低于阈值2次(迟滞)
+        // 告警：连续高 CPU 或内存压力紧张；状态机细节见 AlertState
         let hot = ranked.iter().any(|a| a.cpu > 80.0);
-        self.hot_ticks = if hot {
-            (self.hot_ticks + 1).min(8)
-        } else {
-            self.hot_ticks.saturating_sub(2) // 迟滞：降2而非清零
-        };
-        let pressure_hot = mem.pressure == "紧张";
-        let sustained = self.hot_ticks >= 6;
-        let cooldown_ok = self
-            .last_alert
-            .map(|t| t.elapsed() > std::time::Duration::from_secs(1800))
-            .unwrap_or(true);
-        let alert = (sustained || pressure_hot) && cooldown_ok;
-        if alert {
-            self.last_alert = Some(now);
-        }
-        if has_cpu {
-            if self.history.len() >= 20 {
-                self.history.remove(0);
-            }
-            self.history.push(total_cpu);
-        }
+        let alert = self.alert.observe(hot, mem.pressure_level, now);
         // 状态栏轮播：每次采样切到 CPU 前3中的下一个
         self.title_idx = (self.title_idx + 1) % 3;
         Snapshot {
@@ -522,18 +637,19 @@ impl Aggregator {
             mem,
             batt: crate::battery::read(),
             storage: crate::storage::read(),
-            history: self.history.clone(),
             alert,
             title_idx: self.title_idx,
+            settings: config::settings(),
         }
     }
 }
 
 impl Snapshot {
     pub fn title(&self) -> String {
+        let lang = self.settings.lang;
         let warn = if self.alert { "● " } else { "" };
         if !self.has_cpu {
-            return format!("{}采集中…", warn);
+            return format!("{}{}", warn, tr(lang, Msg::Sampling));
         }
         // 状态栏轮播：只轮播 CPU≥10% 的 app（低占用不值得显示）；
         // 若全部低于 10%，固定显示最高的一个
@@ -553,119 +669,115 @@ impl Snapshot {
         }
     }
 
-    pub fn render_lines(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        // 用 \t 分隔列，由 AppKit tabStops 按像素精确定位（空格 padding 在中英混排下不可靠）
-        // 当前排序列标 ▼，点击表头循环切换（见 menu.rs）
-        let k = sort_key();
-        let mark = |key: SortKey| if key == k { " ↓" } else { "" };
-        lines.push(format!(
-            "{}\t应用\t{}{}\t{}{}\t{}{}\t{}{}\t{}{}",
-            HEADER_PREFIX,
-            "CPU", mark(SortKey::Cpu),
-            "内存", mark(SortKey::Mem),
-            "进程", mark(SortKey::Count),
-            "网络", mark(SortKey::Net),
-            "磁盘", mark(SortKey::Disk),
-        ));
-        lines.push(SEP.to_string());
+    // 生成菜单行模型：行数恒定（表头/应用段固定 APP_ROWS 行/看板无效也占位），
+    // 菜单 build/update 据此按固定下标更新，不依赖字符串匹配。
+    pub fn render_rows(&self) -> Vec<Row> {
+        let lang = self.settings.lang;
+        let mut rows = Vec::new();
+        rows.push(Row::Header(header_labels(lang).join("\t")));
+        rows.push(Row::Sep);
 
         let scale = self.apps.iter().map(|a| a.cpu).fold(25.0, f64::max);
-        let limit = 14;
-        for a in self.apps.iter().take(limit) {
-            // 显示口径与排序口径统一（net_value/disk_value）
-            let net = if a.net_value() > 0.0 { human_rate(a.net_value()) } else { "-".to_string() };
-            let disk = if a.disk_value() > 0.0 { human_rate(a.disk_value()) } else { "-".to_string() };
-            lines.push(format!(
-                "{}\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
-                mini_bar(a.cpu / scale),
-                truncate(&a.name, NAME_W),
-                a.cpu,
-                human_mem(a.rss_kb),
-                a.count,
-                net,
-                disk,
-            ));
+        for i in 0..layout::APP_ROWS {
+            match self.apps.get(i) {
+                Some(a) => {
+                    // 显示口径与排序口径统一（net_value/disk_value）
+                    let net = if a.net_value() > 0.0 { human_rate(a.net_value()) } else { "-".to_string() };
+                    let disk = if a.disk_value() > 0.0 { human_rate(a.disk_value()) } else { "-".to_string() };
+                    let text = format!(
+                        "{}\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
+                        mini_bar(a.cpu / scale),
+                        truncate(&a.name, NAME_W),
+                        a.cpu,
+                        human_mem(a.rss_kb),
+                        a.count,
+                        net,
+                        disk,
+                    );
+                    rows.push(Row::App { idx: i, text });
+                }
+                None => rows.push(Row::Text(String::new())), // 空占位行，保持行数恒定
+            }
         }
 
         let ucpu: f64 = self.apps.iter().map(|a| a.cpu).sum();
         let umem: u64 = self.apps.iter().map(|a| a.rss_kb).sum();
         let ucount: usize = self.apps.iter().map(|a| a.count).sum();
-        lines.push(SEP.to_string());
-        lines.push(format!("\t用户应用合计\t{:.1}%\t{}\t{}p\t\t", ucpu, human_mem(umem), ucount));
-        if let Some(sys) = &self.system {
-            lines.push(format!("\t系统/后台\t{:.1}%\t{}\t{}p\t\t", sys.cpu, human_mem(sys.rss_kb), sys.count));
-        }
-        lines.push(SEP.to_string());
+        rows.push(Row::Sep);
+        rows.push(Row::Text(format!(
+            "\t{}\t{:.1}%\t{}\t{}p\t\t",
+            tr(lang, Msg::UserAppsTotal),
+            ucpu,
+            human_mem(umem),
+            ucount
+        )));
+        let (scpu, smem, scnt) = match &self.system {
+            Some(s) => (s.cpu, s.rss_kb, s.count),
+            None => (0.0, 0, 0),
+        };
+        rows.push(Row::Text(format!(
+            "\t{}\t{:.1}%\t{}\t{}p\t\t",
+            tr(lang, Msg::SystemBackground),
+            scpu,
+            human_mem(smem),
+            scnt
+        )));
+        rows.push(Row::Sep);
         // 内存详情看板（对应活动监视器内存面板）
-        lines.push("内存详情".to_string());
-        lines.extend(self.mem.render_lines());
-        lines.push(SEP.to_string());
-        lines.push("电池状态".to_string());
-        lines.extend(self.batt.render_lines());
-        lines.push(SEP.to_string());
-        lines.push("存储状态".to_string());
-        lines.extend(self.storage.render_lines());
-        lines.push(SEP.to_string());
-        lines.push(OPEN_ACTIVITY.to_string());
-        lines.push(QUIT_SELF.to_string());
-        lines
+        rows.push(Row::Text(tr(lang, Msg::MemorySection).to_string()));
+        for line in self.mem.render_lines(lang) {
+            rows.push(Row::Mem(line));
+        }
+        if self.settings.show_battery {
+            rows.push(Row::Sep);
+            rows.push(Row::Text(tr(lang, Msg::BatterySection).to_string()));
+            for line in self.batt.render_lines(lang) {
+                rows.push(Row::Mem(line));
+            }
+        }
+        if self.settings.show_storage {
+            rows.push(Row::Sep);
+            rows.push(Row::Text(tr(lang, Msg::StorageSection).to_string()));
+            for line in self.storage.render_lines(lang) {
+                rows.push(Row::Mem(line));
+            }
+        }
+        rows.push(Row::Sep);
+        rows.push(Row::Settings(tr(lang, Msg::Settings)));
+        rows.push(Row::Action { text: tr(lang, Msg::OpenActivity), action: RowAction::OpenActivity });
+        rows.push(Row::Action { text: tr(lang, Msg::QuitSelf), action: RowAction::QuitSelf });
+        rows
     }
 }
 
-// 分隔符标记：menu.rs 遇到它插入原生 NSMenuItem.separatorItem
-pub const SEP: &str = "\u{1}SEP";
-// 可点击行前缀：表头排序 / 显示更多
-pub const HEADER_PREFIX: &str = "\u{2}HDR";
-pub const MORE_PREFIX: &str = "\u{3}MORE";
-pub const OPEN_ACTIVITY: &str = "\u{4}OPEN_ACTIVITY";
-pub const QUIT_SELF: &str = "\u{6}QUIT_SELF";
-
-const BAR_W: usize = 10; // 5 个 ▰/▱ 各占 2 格
 const NAME_W: usize = 24; // 按显示宽度：面板加宽后可显示更长名字
-const CPU_W: usize = 7;
-const MEM_W: usize = 7;
-const CNT_W: usize = 5;
 
-fn disp_width(s: &str) -> usize {
-    s.chars()
-        .map(|c| {
-            let u = c as u32;
-            // 东亚宽字符 + 全角 + emoji 按 2 格算
-            if (0x1100..=0x115F).contains(&u)
-                || (0x2E80..=0xA4CF).contains(&u)
-                || (0xAC00..=0xD7A3).contains(&u)
-                || (0xF900..=0xFAFF).contains(&u)
-                || (0xFE10..=0xFE6F).contains(&u)
-                || (0xFF00..=0xFF60).contains(&u)
-                || (0xFFE0..=0xFFE6).contains(&u)
-                || (0x1F300..=0x1FAFF).contains(&u)
-                // 几何图形块（▰ █ ░ 等）：等宽字体下渲染为 2 格
-                || (0x2500..=0x25FF).contains(&u)
-            {
-                2
-            } else {
-                1
-            }
-        })
-        .sum()
+fn char_width(c: char) -> usize {
+    let u = c as u32;
+    // 东亚宽字符 + 全角 + emoji 按 2 格算
+    if (0x1100..=0x115F).contains(&u)
+        || (0x2E80..=0xA4CF).contains(&u)
+        || (0xAC00..=0xD7A3).contains(&u)
+        || (0xF900..=0xFAFF).contains(&u)
+        || (0xFE10..=0xFE6F).contains(&u)
+        || (0xFF00..=0xFF60).contains(&u)
+        || (0xFFE0..=0xFFE6).contains(&u)
+        || (0x1F300..=0x1FAFF).contains(&u)
+        // 几何图形块（▰ █ ░ 等）：等宽字体下渲染为 2 格
+        || (0x2500..=0x25FF).contains(&u)
+    {
+        2
+    } else {
+        1
+    }
 }
 
-fn pad_right(s: &str, width: usize) -> String {
-    let w = disp_width(s);
-    format!("{}{}", s, " ".repeat(width.saturating_sub(w)))
-}
-
-fn pad_left(s: &str, width: usize) -> String {
-    let w = disp_width(s);
-    format!("{}{}", " ".repeat(width.saturating_sub(w)), s)
-}
 
 fn truncate(s: &str, max_width: usize) -> String {
     let mut out = String::new();
     let mut w = 0;
     for c in s.chars() {
-        let cw = disp_width(&c.to_string());
+        let cw = char_width(c);
         if w + cw > max_width {
             break;
         }
@@ -705,8 +817,368 @@ fn mini_bar(fraction: f64) -> String {
     let whole = if fraction <= 0.001 {
         0
     } else {
-        ((fraction.sqrt() * W as f64) as usize).max(1).min(W)
+        ((fraction.sqrt() * W as f64) as usize).clamp(1, W)
     };
     // 固定 5 字符宽度：实心 ▰ / 空心 ▱ 协调配色
     format!("{}{}", "▰".repeat(whole), "▱".repeat(W - whole))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_from_path_handles_bundle_and_helper() {
+        assert_eq!(
+            Aggregator::app_from_path("/Applications/Safari.app/Contents/MacOS/Safari"),
+            Some("Safari".to_string())
+        );
+        assert_eq!(
+            Aggregator::app_from_path(
+                "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)"
+            ),
+            Some("Google Chrome".to_string())
+        );
+        assert_eq!(Aggregator::app_from_path("/usr/sbin/syslogd"), None);
+        // 末尾段是 .app 本身（无下级路径）不算应用
+        assert_eq!(Aggregator::app_from_path("/Applications/Foo.app"), None);
+    }
+
+    #[test]
+    fn truncate_respects_display_width() {
+        assert_eq!(truncate("abcdefghij", 4), "abcd");
+        // 中文按 2 格算：3 个中文宽 6，上限 5 只能放 2 个
+        assert_eq!(truncate("中文测试", 5), "中文");
+        // 中文按 2 格算："ab"(2) + "中"(2) 正好 4
+        assert_eq!(truncate("ab中文", 4), "ab中");
+        assert_eq!(truncate("ab中文", 3), "ab");
+    }
+
+    #[test]
+    fn human_formats() {
+        assert_eq!(human_mem(512), "512K");
+        assert_eq!(human_mem(2048), "2M");
+        assert_eq!(human_mem(1024 * 1024 * 3), "3.00G");
+        assert_eq!(human_rate(0.0), "·");
+        assert_eq!(human_rate(512.0), "512B");
+        assert_eq!(human_rate(2048.0), "2K");
+        assert_eq!(human_rate(1024.0 * 1024.0 * 1.5), "1.5M");
+    }
+
+    #[test]
+    fn header_labels_length_matches_columns() {
+        let labels = header_labels(Lang::Zh);
+        assert_eq!(labels.len(), layout::COLUMNS.len());
+        assert_eq!(labels[0], "应用");
+        let cpu = &labels[1];
+        assert!(
+            cpu == "CPU ↓" || cpu == "CPU ↑",
+            "排序列应带方向箭头，实际: {}",
+            cpu
+        );
+        assert_eq!(labels[4].trim_end_matches(" ↓").trim_end_matches(" ↑"), "网络");
+        assert_eq!(labels[5].trim_end_matches(" ↓").trim_end_matches(" ↑"), "磁盘");
+
+        let en = header_labels(Lang::En);
+        assert_eq!(en[0], "App");
+        assert!(en[1].starts_with("CPU "));
+        assert_eq!(en[4].trim_end_matches(" ↓").trim_end_matches(" ↑"), "Net");
+        assert_eq!(en[5].trim_end_matches(" ↓").trim_end_matches(" ↑"), "Disk");
+    }
+
+    #[test]
+    fn sort_dir_toggles_and_resets_on_new_column() {
+        let def = SortPref { key: SortKey::Cpu, dir: SortDir::Desc };
+        // 点当前列切换方向
+        let asc = next_sort_pref(def, SortKey::Cpu);
+        assert_eq!((asc.key, asc.dir), (SortKey::Cpu, SortDir::Asc));
+        let desc = next_sort_pref(asc, SortKey::Cpu);
+        assert_eq!((desc.key, desc.dir), (SortKey::Cpu, SortDir::Desc));
+        // 点新列重置为降序
+        let mem = next_sort_pref(asc, SortKey::Mem);
+        assert_eq!((mem.key, mem.dir), (SortKey::Mem, SortDir::Desc));
+    }
+
+    #[test]
+    fn sort_names_roundtrip_for_persistence() {
+        for key in [SortKey::Cpu, SortKey::Mem, SortKey::Count, SortKey::Disk, SortKey::Net] {
+            assert_eq!(SortKey::from_name(key.as_name()), Some(key));
+        }
+        assert_eq!(SortKey::from_name("unknown"), None);
+        assert_eq!(SortDir::from_name(SortDir::Asc.as_name()), Some(SortDir::Asc));
+        assert_eq!(SortDir::from_name(SortDir::Desc.as_name()), Some(SortDir::Desc));
+        assert_eq!(SortDir::from_name(""), None);
+        assert_eq!(SortDir::Asc.arrow(), "↑");
+        assert_eq!(SortDir::Desc.arrow(), "↓");
+    }
+
+    #[test]
+    fn sort_apps_ascending_reverses_order() {
+        let mut apps = vec![
+            sample_app("A", 10.0, 300, 1, 0, 0),
+            sample_app("B", 30.0, 100, 3, 0, 0),
+            sample_app("C", 20.0, 200, 2, 0, 0),
+        ];
+        sort_apps_by(&mut apps, SortKey::Cpu, SortDir::Asc);
+        assert_eq!(names(&apps), vec!["A", "C", "B"]);
+        sort_apps_by(&mut apps, SortKey::Mem, SortDir::Asc);
+        assert_eq!(names(&apps), vec!["B", "C", "A"]);
+        sort_apps_by(&mut apps, SortKey::Count, SortDir::Asc);
+        assert_eq!(names(&apps), vec!["A", "C", "B"]);
+    }
+
+    #[test]
+    fn sort_key_from_index_follows_columns() {
+        assert!(SortKey::from_index(0).is_none());
+        assert_eq!(SortKey::from_index(1), Some(SortKey::Cpu));
+        assert_eq!(SortKey::from_index(4), Some(SortKey::Net));
+        assert_eq!(SortKey::from_index(5), Some(SortKey::Disk));
+        assert!(SortKey::from_index(6).is_none());
+    }
+
+    #[test]
+    fn mini_bar_range() {
+        assert_eq!(mini_bar(0.0), "▱▱▱▱▱");
+        assert_eq!(mini_bar(1.0), "▰▰▰▰▰");
+        assert_eq!(mini_bar(0.01).chars().count(), 5);
+    }
+
+    fn sample_app(
+        name: &str,
+        cpu: f64,
+        rss_kb: u64,
+        count: usize,
+        io_total: u64,
+        net_total: u64,
+    ) -> AppStat {
+        AppStat {
+            name: name.to_string(),
+            cpu,
+            rss_kb,
+            count,
+            main_pid: 0,
+            tops: vec![],
+            io_read: 0.0,
+            io_write: 0.0,
+            net_in: 0.0,
+            net_out: 0.0,
+            net_total,
+            io_total,
+        }
+    }
+
+    fn names(apps: &[AppStat]) -> Vec<&str> {
+        apps.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    fn sample_snap(apps: Vec<AppStat>) -> Snapshot {
+        let total_procs = apps.len();
+        Snapshot {
+            apps,
+            system: None,
+            total_procs,
+            has_cpu: true,
+            mem: MemInfo {
+                pressure_level: 68,
+                physical_gb: 16.0,
+                used_gb: 12.0,
+                cached_gb: 4.0,
+                swap_used_gb: 1.0,
+                app_gb: 6.0,
+                wired_gb: 3.0,
+                compressed_gb: 1.0,
+            },
+            batt: crate::battery::BatteryInfo::default(),
+            storage: crate::storage::StorageInfo::default(),
+            alert: false,
+            title_idx: 0,
+            settings: config::Settings {
+                show_battery: true,
+                show_storage: true,
+                lang: Lang::Zh,
+            },
+        }
+    }
+
+    #[test]
+    fn sort_apps_by_key_and_tiebreak() {
+        let mut apps = vec![
+            sample_app("A", 10.0, 300, 1, 0, 0),
+            sample_app("B", 30.0, 100, 3, 0, 0),
+            sample_app("C", 20.0, 200, 2, 0, 0),
+        ];
+        sort_apps_by(&mut apps, SortKey::Cpu, SortDir::Desc);
+        assert_eq!(names(&apps), vec!["B", "C", "A"]);
+        sort_apps_by(&mut apps, SortKey::Mem, SortDir::Desc);
+        assert_eq!(names(&apps), vec!["A", "C", "B"]);
+        sort_apps_by(&mut apps, SortKey::Count, SortDir::Desc);
+        assert_eq!(names(&apps), vec!["B", "C", "A"]);
+        sort_apps_by(&mut apps, SortKey::Disk, SortDir::Desc);
+        assert_eq!(names(&apps), vec!["B", "C", "A"]); // 磁盘/网络全 0 时按 CPU 兜底
+        // tie-break：同内存按 CPU 降序
+        let mut tie = vec![
+            sample_app("low", 5.0, 100, 1, 0, 0),
+            sample_app("high", 25.0, 100, 1, 0, 0),
+        ];
+        sort_apps_by(&mut tie, SortKey::Mem, SortDir::Desc);
+        assert_eq!(names(&tie), vec!["high", "low"]);
+    }
+
+    #[test]
+    fn disk_and_net_sort_use_rate_when_active() {
+        // a 走累计 5000；b 有速率 300（>100 阈值），按 300 比较
+        let a = sample_app("a", 1.0, 1, 1, 5000, 0);
+        let mut b = sample_app("b", 1.0, 1, 1, 0, 0);
+        b.io_read = 300.0;
+        let mut apps = vec![a, b];
+        sort_apps_by(&mut apps, SortKey::Disk, SortDir::Desc);
+        assert_eq!(names(&apps), vec!["a", "b"]);
+
+        let x = sample_app("x", 1.0, 1, 1, 0, 1000);
+        let mut y = sample_app("y", 1.0, 1, 1, 0, 0);
+        y.net_in = 200.0;
+        let mut apps = vec![x, y];
+        sort_apps_by(&mut apps, SortKey::Net, SortDir::Desc);
+        assert_eq!(names(&apps), vec!["x", "y"]);
+    }
+
+    #[test]
+    fn rate_fallback_threshold_is_100_bps() {
+        let mut a = sample_app("a", 0.0, 0, 1, 9, 7);
+        a.net_in = 100.0;
+        assert_eq!(a.net_value(), 7.0); // 不超过 100 走累计
+        a.net_in = 101.0;
+        assert_eq!(a.net_value(), 101.0);
+        a.io_write = 100.0;
+        assert_eq!(a.disk_value(), 9.0);
+        a.io_write = 150.0;
+        assert_eq!(a.disk_value(), 150.0);
+    }
+
+    #[test]
+    fn alert_needs_sustained_hot_cpu_and_keeps_dot() {
+        let mut st = AlertState::default();
+        let t0 = Instant::now();
+        for i in 0..5 {
+            assert!(!st.observe(true, 100, t0 + Duration::from_secs(i)));
+        }
+        let t5 = t0 + Duration::from_secs(5);
+        assert!(st.observe(true, 100, t5)); // 第 6 次连续高负载触发
+        // 冷却期内持续高负载：告警保持，不再闪断
+        assert!(st.observe(true, 100, t5 + Duration::from_secs(5)));
+        assert!(st.observe(true, 100, t5 + Duration::from_secs(600)));
+        // 两次低负载后退出（迟滞：8→6→4）
+        assert!(st.observe(false, 100, t5 + Duration::from_secs(605)));
+        assert!(!st.observe(false, 100, t5 + Duration::from_secs(610)));
+    }
+
+    #[test]
+    fn alert_cooldown_blocks_retrigger_after_recovery() {
+        let mut st = AlertState::default();
+        let t0 = Instant::now();
+        assert!(st.observe(false, 20, t0)); // 内存紧张立即触发
+        assert!(!st.observe(false, 80, t0 + Duration::from_secs(5))); // 压力恢复即退出
+        assert!(!st.observe(false, 20, t0 + Duration::from_secs(600))); // 冷却内不重触发
+        assert!(st.observe(false, 20, t0 + Duration::from_secs(1801))); // 冷却后重新触发
+    }
+
+    #[test]
+    fn render_rows_keeps_fixed_shape() {
+        let snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0, 0)]);
+        let rows = snap.render_rows();
+        assert_eq!(rows.iter().filter(|r| !matches!(r, Row::Sep)).count(), 30);
+        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Header(_))).count(), 1);
+        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Settings(_))).count(), 1);
+        let app_idxs: Vec<usize> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::App { idx, .. } => Some(*idx),
+                _ => None,
+            })
+            .collect();
+        // 只有实际存在的应用生成 App 行，其余槽位是空 Text 占位行
+        assert_eq!(app_idxs, vec![0]);
+        assert_eq!(
+            rows.iter().filter(|r| matches!(r, Row::Text(_))).count(),
+            (layout::APP_ROWS - 1) + 2 + 3 // 占位应用行 + 用户/系统合计 + 三个看板标题
+        );
+        assert_eq!(
+            rows.iter().filter(|r| matches!(r, Row::Mem(_))).count(),
+            4 + 2 + 1 // 内存 4 行 + 电池固定 2 行 + 存储固定 1 行
+        );
+        assert_eq!(
+            rows.iter().filter(|r| matches!(r, Row::Action { .. })).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn hiding_panels_removes_their_rows() {
+        let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0, 0)]);
+        let full = snap.render_rows().iter().filter(|r| !matches!(r, Row::Sep)).count();
+        snap.settings.show_battery = false;
+        let no_batt = snap.render_rows();
+        let no_batt_count = no_batt.iter().filter(|r| !matches!(r, Row::Sep)).count();
+        assert_eq!(no_batt_count, full - 3); // 标题 + 2 行数据
+        assert!(!no_batt.iter().any(|r| matches!(r, Row::Text(t) if t == "电池状态")));
+
+        snap.settings.show_storage = false;
+        let no_storage = snap.render_rows();
+        assert_eq!(
+            no_storage.iter().filter(|r| !matches!(r, Row::Sep)).count(),
+            no_batt_count - 2 // 标题 + 1 行数据
+        );
+        assert!(!no_storage.iter().any(|r| matches!(r, Row::Text(t) if t == "存储状态")));
+        // 核心内容与操作项仍在
+        assert!(no_storage.iter().any(|r| matches!(r, Row::Settings(_))));
+        assert_eq!(no_storage.iter().filter(|r| matches!(r, Row::Action { .. })).count(), 2);
+    }
+
+    #[test]
+    fn english_settings_render_english_rows() {
+        let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0, 0)]);
+        snap.settings.lang = Lang::En;
+        let rows = snap.render_rows();
+        assert!(rows.iter().any(|r| matches!(r, Row::Text(t) if t == "Memory")));
+        assert!(rows.iter().any(|r| matches!(r, Row::Text(t) if t == "Battery")));
+        assert!(rows.iter().any(|r| matches!(r, Row::Text(t) if t == "Storage")));
+        assert!(rows.iter().any(|r| matches!(r, Row::Settings("Settings"))));
+        assert!(rows.iter().any(|r| matches!(r, Row::Action { text, .. } if *text == "Quit X-Monitor")));
+        let header = rows.iter().find_map(|r| match r {
+            Row::Header(t) => Some(t.clone()),
+            _ => None,
+        });
+        assert!(header.unwrap().starts_with("App\tCPU"));
+    }
+
+    #[test]
+    fn title_rotates_and_marks_alert() {
+        let mut snap = sample_snap(vec![
+            sample_app("A", 50.0, 0, 1, 0, 0),
+            sample_app("B", 20.0, 0, 1, 0, 0),
+            sample_app("C", 80.0, 0, 1, 0, 0),
+        ]);
+        snap.title_idx = 0;
+        assert_eq!(snap.title(), "C 80%");
+        snap.title_idx = 1;
+        assert_eq!(snap.title(), "A 50%");
+        snap.title_idx = 2;
+        assert_eq!(snap.title(), "B 20%");
+        snap.alert = true;
+        assert_eq!(snap.title(), "● B 20%");
+        snap.has_cpu = false;
+        assert_eq!(snap.title(), "● 采集中…");
+        snap.settings.lang = Lang::En;
+        assert_eq!(snap.title(), "● Sampling…");
+    }
+
+    #[test]
+    fn title_falls_back_to_top_when_all_below_ten() {
+        let mut snap = sample_snap(vec![
+            sample_app("A", 3.0, 0, 1, 0, 0),
+            sample_app("B", 7.0, 0, 1, 0, 0),
+        ]);
+        snap.title_idx = 2;
+        assert_eq!(snap.title(), "B 7%"); // 仅 1 项时索引钳到 0
+    }
 }

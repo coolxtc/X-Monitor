@@ -1,8 +1,12 @@
 // 存储状态：statfs("/System/Volumes/Data") 数据卷，纯 FFI 零子进程
+// 注意：链接的是 legacy `statfs` ABI（i16/i16 开头 + 8 字节 long 字段），不是 INODE64 新布局。
+// 缓冲区按 legacy struct statfs 完整大小 2168 字节分配，不依赖当前内核实际写入长度；
+// 改动布局前先对照 /usr/include/sys/mount.h 实测 sizeof/offset。
 use std::ffi::c_void;
 
-// macOS statfs 结构体（部分字段即可，但布局必须完整到用到的偏移）
-// macOS LP64 statfs：前两个 short 字段，之后才是 long(8字节)
+const STATFS_LEGACY_SIZE: usize = 2168;
+const STATFS_FIELDS_SIZE: usize = 64; // 到 f_ffree 结束（含对齐）
+
 #[repr(C)]
 struct StatFs {
     f_otype: i16,
@@ -14,14 +18,22 @@ struct StatFs {
     f_bavail: i64,
     f_files: i64,
     f_ffree: i64,
-    // 后续字段不需要，但 statfs 会写入整个结构，分配足够空间
-    _pad: [u8; 512],
+    // 后续字段不需要，但 statfs 可能写出整个结构体
+    _pad: [u8; STATFS_LEGACY_SIZE - STATFS_FIELDS_SIZE],
 }
 impl StatFs {
     fn zeroed() -> Self {
         Self {
-            f_otype: 0, f_oflags: 0, f_bsize: 0, f_iosize: 0, f_blocks: 0,
-            f_bfree: 0, f_bavail: 0, f_files: 0, f_ffree: 0, _pad: [0; 512],
+            f_otype: 0,
+            f_oflags: 0,
+            f_bsize: 0,
+            f_iosize: 0,
+            f_blocks: 0,
+            f_bfree: 0,
+            f_bavail: 0,
+            f_files: 0,
+            f_ffree: 0,
+            _pad: [0; STATFS_LEGACY_SIZE - STATFS_FIELDS_SIZE],
         }
     }
 }
@@ -34,7 +46,6 @@ extern "C" {
 pub struct StorageInfo {
     pub total_gb: f64,
     pub used_gb: f64,
-    pub free_gb: f64,
     pub used_pct: f64,
     pub valid: bool,
 }
@@ -53,25 +64,96 @@ pub fn read() -> StorageInfo {
     StorageInfo {
         total_gb: total,
         used_gb: used,
-        free_gb: free,
         used_pct: if total > 0.0 { used / total * 100.0 } else { 0.0 },
         valid: true,
     }
 }
 
 impl StorageInfo {
-    pub fn render_lines(&self) -> Vec<String> {
+    // 固定输出 1 行（无效时占位），保证菜单项数量恒定
+    pub fn render_lines(&self, lang: crate::i18n::Lang) -> Vec<String> {
+        use crate::i18n::{tr, Msg};
         if !self.valid {
-            return vec!["储存: 不可用".to_string()];
+            return vec![format!(
+                "{}: {}",
+                tr(lang, Msg::StorageLabel),
+                tr(lang, Msg::NotAvailable)
+            )];
         }
         // 16 格进度条：▰ 已用 / ▱ 可用，与活动监视器蓝色条对应
         let filled = ((self.used_pct / 100.0) * 16.0).round() as usize;
         let filled = filled.min(16);
         let bar = format!("{}{}", "▰".repeat(filled), "▱".repeat(16 - filled));
         // 三栏布局（与内存看板同 tabStops）：左=百分比，中=具体数值，右=进度条
-        vec![
-            format!("储存: {:.1}% 已使用\t{:.1} GB / {:.1} GB\t{}",
-                self.used_pct, self.used_gb, self.total_gb, bar),
-        ]
+        vec![format!(
+            "{}: {:.1}% {}\t{:.1} GB / {:.1} GB\t{}",
+            tr(lang, Msg::StorageLabel),
+            self.used_pct,
+            tr(lang, Msg::UsedWord),
+            self.used_gb,
+            self.total_gb,
+            bar
+        )]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::Lang;
+
+    #[test]
+    fn statfs_buffer_covers_legacy_struct() {
+        // legacy struct statfs 实测 sizeof 为 2168，缓冲区必须完整覆盖
+        assert_eq!(std::mem::size_of::<StatFs>(), STATFS_LEGACY_SIZE);
+    }
+
+    #[test]
+    fn invalid_storage_renders_placeholder() {
+        let lines = StorageInfo::default().render_lines(Lang::Zh);
+        assert_eq!(lines, vec!["储存: 不可用".to_string()]);
+        let en = StorageInfo::default().render_lines(Lang::En);
+        assert_eq!(en, vec!["Storage: N/A".to_string()]);
+    }
+
+    #[test]
+    fn valid_storage_renders_bar() {
+        let info = StorageInfo {
+            total_gb: 500.0,
+            used_gb: 383.0,
+            used_pct: 76.6,
+            valid: true,
+        };
+        let lines = info.render_lines(Lang::Zh);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("76.6%"));
+        assert!(lines[0].contains("383.0 GB / 500.0 GB"));
+        assert_eq!(lines[0].matches('▰').count(), 12);
+        assert_eq!(lines[0].matches('▱').count(), 4);
+        let en = info.render_lines(Lang::En);
+        assert!(en[0].starts_with("Storage: 76.6% used"));
+    }
+
+    #[test]
+    fn storage_bar_clamps_extreme_percent() {
+        let over = StorageInfo {
+            total_gb: 1.0,
+            used_gb: 2.0,
+            used_pct: 150.0,
+            valid: true,
+        };
+        let line = &over.render_lines(Lang::Zh)[0];
+        assert_eq!(line.matches('▰').count(), 16);
+        assert_eq!(line.matches('▱').count(), 0);
+
+        let zero = StorageInfo {
+            total_gb: 1.0,
+            used_gb: 0.0,
+            used_pct: 0.0,
+            valid: true,
+        };
+        let line = &zero.render_lines(Lang::Zh)[0];
+        assert_eq!(line.matches('▰').count(), 0);
+        assert_eq!(line.matches('▱').count(), 16);
     }
 }

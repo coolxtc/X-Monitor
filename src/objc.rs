@@ -1,6 +1,7 @@
 // Objective-C runtime 最小 FFI：只声明用到的函数与类型。
 
-use std::ffi::{c_char, c_int, c_void};
+use crate::layout;
+use std::ffi::{c_char, c_void};
 
 pub type Id = *mut c_void;
 pub type Sel = *const c_void;
@@ -24,12 +25,9 @@ extern "C" {
     pub fn objc_allocateClassPair(superclass: Cls, name: *const c_char, extra_bytes: usize) -> Cls;
     pub fn class_addMethod(cls: Cls, name: Sel, imp: extern "C" fn(), types: *const c_char) -> bool;
     pub fn objc_registerClassPair(cls: Cls);
-    pub fn class_getInstanceMethod(cls: Cls, name: Sel) -> *const c_void;
-    pub fn method_getImplementation(method: *const c_void) -> *const c_void;
     pub fn class_respondsToSelector(cls: Cls, name: Sel) -> bool;
-    pub fn object_setIvar(object: Id, ivar: *const c_void, value: Id);
     pub fn class_getInstanceVariable(cls: Cls, name: *const c_char) -> *const c_void;
-    pub fn object_getIvar(object: Id, ivar: *const c_void) -> Id;
+    pub fn ivar_getOffset(ivar: *const c_void) -> isize;
     pub fn class_addIvar(
         cls: Cls,
         name: *const c_char,
@@ -37,6 +35,30 @@ extern "C" {
         alignment: u8,
         types: *const c_char,
     ) -> bool;
+    fn objc_release(obj: Id);
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
+}
+
+// 手动管理 autorelease 池：每个定时刷新周期包一层，避免 autoreleased 对象堆积
+pub struct AutoreleasePool(*mut c_void);
+
+impl AutoreleasePool {
+    pub fn new() -> Self {
+        unsafe { Self(objc_autoreleasePoolPush()) }
+    }
+}
+
+impl Drop for AutoreleasePool {
+    fn drop(&mut self) {
+        unsafe { objc_autoreleasePoolPop(self.0) };
+    }
+}
+
+pub fn release(obj: Id) {
+    if !obj.is_null() {
+        unsafe { objc_release(obj) };
+    }
 }
 
 pub fn sel(name: &str) -> Sel {
@@ -49,12 +71,12 @@ pub fn class(name: &str) -> Id {
     unsafe { objc_getClass(c.as_ptr()) }
 }
 
+// 返回 autoreleased NSString（调用方需处于 AutoreleasePool 内）
 pub fn str_to_ns(s: &str) -> Id {
     let c = std::ffi::CString::new(s).unwrap();
     unsafe {
         let cls = class("NSString");
-        let ns = objc_msgSend(cls, sel("alloc"));
-        objc_msgSend(ns, sel("initWithUTF8String:"), c.as_ptr())
+        objc_msgSend(cls, sel("stringWithUTF8String:"), c.as_ptr())
     }
 }
 
@@ -70,10 +92,6 @@ pub fn call1f(receiver: Id, selector: Sel, arg: f64) -> Id {
     unsafe { objc_msgSend(receiver, selector, arg) }
 }
 
-pub fn call1i(receiver: Id, selector: Sel, arg: c_int) -> Id {
-    unsafe { objc_msgSend(receiver, selector, arg) }
-}
-
 pub fn call1ll(receiver: Id, selector: Sel, arg: i64) -> Id {
     unsafe { objc_msgSend(receiver, selector, arg) }
 }
@@ -86,46 +104,22 @@ pub fn call3(receiver: Id, selector: Sel, a: Id, b: Id, c: Id) -> Id {
     unsafe { objc_msgSend(receiver, selector, a, b, c) }
 }
 
-pub fn call5(receiver: Id, selector: Sel, a: f64, b: Id, c: Sel, d: Id, e: i8) -> Id {
-    // objc_msgSend 是 variadic，Rust 不允许传整数/scalar 给 variadic，
-    // 故转成具体签名的函数指针再调用。
-    type Fn5 = unsafe extern "C" fn(Id, Sel, f64, Id, Sel, Id, i8) -> Id;
-    let f: Fn5 = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-    unsafe { f(receiver, selector, a, b, c, d, e) }
-}
-
-// --- 带标量参数的消息：统一用 transmute 成具体签名 ---
-
 pub fn call_int_msg(receiver: Id, selector: Sel) -> i32 {
     type F = unsafe extern "C" fn(Id, Sel) -> i32;
     let f: F = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
     unsafe { f(receiver, selector) }
 }
 
-pub fn call_bool_msg(receiver: Id, selector: Sel, value: i8) {
-    type F = unsafe extern "C" fn(Id, Sel, i8);
+pub fn call_i64_msg(receiver: Id, selector: Sel) -> i64 {
+    type F = unsafe extern "C" fn(Id, Sel) -> i64;
     let f: F = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-    unsafe { f(receiver, selector, value) }
+    unsafe { f(receiver, selector) }
 }
 
 pub fn call_int_to_obj(receiver: Id, selector: Sel, value: i32) -> Id {
     type F = unsafe extern "C" fn(Id, Sel, i32) -> Id;
     let f: F = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
     unsafe { f(receiver, selector, value) }
-}
-
-pub fn call_void_i64(receiver: Id, selector: Sel, value: i64) {
-    type F = unsafe extern "C" fn(Id, Sel, i64);
-    let f: F = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-    unsafe { f(receiver, selector, value) }
-}
-
-pub fn call_with_sel(receiver: Id, selector: Sel, arg: Sel) {
-    unsafe { objc_msgSend(receiver, selector, arg) };
-}
-
-pub fn call_obj_msg(receiver: Id, selector: Sel, arg: Id) {
-    unsafe { objc_msgSend(receiver, selector, arg) };
 }
 
 #[link(name = "AppKit", kind = "framework")]
@@ -136,16 +130,23 @@ extern "C" {
 
 // 给菜单项设置等宽字体 + 固定 tab stops（按像素定位列，中英混排也精确对齐）
 pub fn set_monospace_title(item: Id, text: &str, size: f64) {
-    // 表格行：bar / name / CPU / 内存 / 进程 / 网络 / 磁盘（13pt 字号，列宽相应放大）
-    set_title_with_tabs(item, text, size, &[0.0, 64.0, 268.0, 348.0, 418.0, 484.0, 550.0]);
+    let attrs = cached_attrs(&TABLE_ATTRS, &layout::TABLE_TABS, size);
+    set_title_with_attrs(item, text, attrs);
 }
 
 pub fn set_mem_title(item: Id, text: &str, size: f64) {
-    // 内存看板：左栏(压力) / 中栏(物理·已用·缓存·交换) / 右栏(App·联动·压缩)
-    set_title_with_tabs(item, text, size, &[0.0, 230.0, 465.0]);
+    let attrs = cached_attrs(&BOARD_ATTRS, &layout::BOARD_TABS, size);
+    set_title_with_attrs(item, text, attrs);
 }
 
-fn set_title_with_tabs(item: Id, text: &str, size: f64, locations: &[f64]) {
+// 字体与属性字典（font + paragraphStyle）全局只构建一次：
+// 菜单每 tick 更新约 30~50 个标题，之前每次都重建 font/tabs/paragraphStyle 是主要热点。
+// 对象为 +1 长期持有，只在主线程访问，进程生命周期内不释放。
+static TABLE_ATTRS: std::sync::OnceLock<(u64, usize)> = std::sync::OnceLock::new();
+static BOARD_ATTRS: std::sync::OnceLock<(u64, usize)> = std::sync::OnceLock::new();
+static FONT: std::sync::OnceLock<(u64, usize)> = std::sync::OnceLock::new();
+
+fn create_font(size: f64) -> Id {
     unsafe {
         type FontFn = unsafe extern "C" fn(Id, Sel, f64, f64) -> Id;
         let font_fn: FontFn = std::mem::transmute(objc_msgSend as *const ());
@@ -154,10 +155,26 @@ fn set_title_with_tabs(item: Id, text: &str, size: f64, locations: &[f64]) {
             sel("monospacedSystemFontOfSize:weight:"),
             size,
             0.0,
-        );
+        ); // autoreleased
+        call0(font, sel("retain"))
+    }
+}
 
-        let locations = locations;
-        let mut tabs: Vec<Id> = Vec::new();
+fn mono_font(size: f64) -> Id {
+    let bits = size.to_bits();
+    match FONT.get_or_init(|| (bits, create_font(size) as usize)) {
+        &(b, p) if b == bits => p as Id,
+        // 非常规尺寸不缓存（调用方处于 AutoreleasePool 内）
+        _ => create_font(size),
+    }
+}
+
+// 构建 +1 属性字典（font + paragraphStyle），tab stops 按像素定位列
+fn create_attrs(locations: &[f64], size: f64) -> Id {
+    let _pool = AutoreleasePool::new();
+    unsafe {
+        let font = mono_font(size);
+        let mut tabs: Vec<Id> = Vec::with_capacity(locations.len());
         for &loc in locations {
             type TabFn = unsafe extern "C" fn(Id, Sel, isize, f64, Id) -> Id;
             let tab_fn: TabFn = std::mem::transmute(objc_msgSend as *const ());
@@ -176,41 +193,119 @@ fn set_title_with_tabs(item: Id, text: &str, size: f64, locations: &[f64]) {
             sel("arrayWithObjects:count:"),
             tabs.as_ptr(),
             tabs.len(),
-        );
-        let para = call0(class("NSMutableParagraphStyle"), sel("new"));
-        call_obj_msg(para, sel("setTabStops:"), tab_array);
+        ); // autoreleased，retain 了各 tab
+        for tab in &tabs {
+            release(*tab);
+        }
+
+        let para = call0(class("NSMutableParagraphStyle"), sel("new")); // +1
+        call1(para, sel("setTabStops:"), tab_array);
 
         // 可变字典逐个设置，避开 variadic 多参数
-        let dict = call0(class("NSMutableDictionary"), sel("new"));
-        call2_obj(dict, sel("setObject:forKey:"), font, NSFontAttributeName);
-        call2_obj(dict, sel("setObject:forKey:"), para, NSParagraphStyleAttributeName);
-
-        let attr_str = call2(
-            call0(class("NSAttributedString"), sel("alloc")),
-            sel("initWithString:attributes:"),
-            str_to_ns(text),
-            dict,
-        );
-        call_obj_msg(item, sel("setAttributedTitle:"), attr_str);
+        let dict = call0(class("NSMutableDictionary"), sel("new")); // +1
+        call2(dict, sel("setObject:forKey:"), font, NSFontAttributeName);
+        call2(dict, sel("setObject:forKey:"), para, NSParagraphStyleAttributeName);
+        release(para);
+        dict
     }
 }
 
-pub fn call2_obj(receiver: Id, selector: Sel, a: Id, b: Id) {
-    unsafe { objc_msgSend(receiver, selector, a, b) };
+fn cached_attrs(
+    cell: &std::sync::OnceLock<(u64, usize)>,
+    locations: &[f64],
+    size: f64,
+) -> Id {
+    let bits = size.to_bits();
+    match cell.get_or_init(|| (bits, create_attrs(locations, size) as usize)) {
+        &(b, p) if b == bits => p as Id,
+        _ => create_attrs(locations, size),
+    }
 }
 
-// initWithFrame: 传 CGRect 按值（非指针）
+// 复用缓存的属性字典：每次只新建 NSString 与 NSAttributedString
+fn set_title_with_attrs(item: Id, text: &str, attrs: Id) {
+    let _pool = AutoreleasePool::new();
+    let attr_str = call2(
+        call0(class("NSAttributedString"), sel("alloc")),
+        sel("initWithString:attributes:"),
+        str_to_ns(text),
+        attrs,
+    ); // +1
+    call1(item, sel("setAttributedTitle:"), attr_str);
+    release(attr_str);
+}
+
+// initWithFrame: 传 CGRect 按值（非指针），返回 +1 对象
 pub fn init_with_frame(receiver: Id, selector: Sel, frame: CGRect) -> Id {
     type F = unsafe extern "C" fn(Id, Sel, CGRect) -> Id;
     let f: F = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
     unsafe { f(receiver, selector, frame) }
 }
 
-// setFrame: 传 CGRect
-pub fn set_frame(receiver: Id, selector: Sel, frame: CGRect) {
-    type F = unsafe extern "C" fn(Id, Sel, CGRect);
-    let f: F = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
-    unsafe { f(receiver, selector, frame) }
+// 创建 NSTextField 子视图（显示表头文字），返回 +1 对象
+pub fn make_label_with_size(text: &str, frame: CGRect, size: f64) -> Id {
+    let _pool = AutoreleasePool::new();
+    let tf = call0(class("NSTextField"), sel("alloc"));
+    let tf = init_with_frame(tf, sel("initWithFrame:"), frame);
+    call1(tf, sel("setStringValue:"), str_to_ns(text));
+    call_bool(tf, sel("setBezeled:"), 0);
+    call_bool(tf, sel("setDrawsBackground:"), 0);
+    call_bool(tf, sel("setEditable:"), 0);
+    call_bool(tf, sel("setSelectable:"), 0);
+    call1(tf, sel("setFont:"), mono_font(size));
+    tf
+}
+
+// NSString -> Rust String（obj 为 nil 或无 UTF-8 内容时返回 None）
+pub fn ns_to_string(obj: Id) -> Option<String> {
+    if obj.is_null() {
+        return None;
+    }
+    let c = call0(obj, sel("UTF8String")) as *const c_char;
+    if c.is_null() {
+        return None;
+    }
+    unsafe { std::ffi::CStr::from_ptr(c).to_str().ok().map(|s| s.to_owned()) }
+}
+
+// NSUserDefaults 读写（偏好设置，持久化到应用域 plist）
+pub fn defaults_string(key: &str) -> Option<String> {
+    let _pool = AutoreleasePool::new();
+    let defaults = call0(class("NSUserDefaults"), sel("standardUserDefaults"));
+    let obj = call1(defaults, sel("objectForKey:"), str_to_ns(key));
+    ns_to_string(obj)
+}
+
+// 系统首选语言（BCP 47，如 "zh-Hans-CN"）；AppKit 未加载时返回 None
+pub fn preferred_language() -> Option<String> {
+    let _pool = AutoreleasePool::new();
+    let cls = class("NSLocale");
+    if cls.is_null() {
+        return None;
+    }
+    let langs = call0(cls, sel("preferredLanguages"));
+    let first = call0(langs, sel("firstObject"));
+    ns_to_string(first)
+}
+
+pub fn defaults_set_string(key: &str, value: &str) {
+    let _pool = AutoreleasePool::new();
+    let defaults = call0(class("NSUserDefaults"), sel("standardUserDefaults"));
+    call2(defaults, sel("setObject:forKey:"), str_to_ns(value), str_to_ns(key));
+    call0(defaults, sel("synchronize"));
+}
+
+// 返回 +1 NSMenuItem
+pub fn new_menu_item(title: &str) -> Id {
+    let _pool = AutoreleasePool::new();
+    let item = call0(class("NSMenuItem"), sel("alloc"));
+    call3(
+        item,
+        sel("initWithTitle:action:keyEquivalent:"),
+        str_to_ns(title),
+        std::ptr::null_mut(),
+        str_to_ns(""),
+    )
 }
 
 // BOOL 参数消息（setBezeled: 等）
@@ -218,74 +313,4 @@ pub fn call_bool(receiver: Id, selector: Sel, value: i8) {
     type F = unsafe extern "C" fn(Id, Sel, i8);
     let f: F = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
     unsafe { f(receiver, selector, value) };
-}
-
-// NSColor 系统色（class methods）
-pub fn system_color(name: &str) -> Id {
-    unsafe { call0(class("NSColor"), sel(name)) }
-}
-
-// 画圆角矩形填充：NSBezierPath bezierPathWithRoundedRect:cornerRadius: + setFill + fill
-pub fn fill_rounded_rect(rect: CGRect, radius: f64, color: Id) {
-    unsafe {
-        type PathFn = unsafe extern "C" fn(Id, Sel, CGRect, f64) -> Id;
-        let path_fn: PathFn = std::mem::transmute(objc_msgSend as *const ());
-        let path = path_fn(
-            class("NSBezierPath"),
-            sel("bezierPathWithRoundedRect:cornerRadius:"),
-            rect,
-            radius,
-        );
-        unsafe { objc_msgSend(color, sel("setFill")); }
-        unsafe { objc_msgSend(path, sel("fill")); }
-    }
-}
-
-// 创建纯色条 view：用 NSTextField 设 backgroundColor，避免自定义 drawRect
-pub fn make_color_bar(frame: CGRect, color: Id) -> Id {
-    unsafe {
-        let tf = call0(class("NSTextField"), sel("alloc"));
-        let tf = init_with_frame(tf, sel("initWithFrame:"), frame);
-        call_bool(tf, sel("setBezeled:"), 0);
-        call_bool(tf, sel("setDrawsBackground:"), 1);
-        call_bool(tf, sel("setEditable:"), 0);
-        call1(tf, sel("setBackgroundColor:"), color);
-        tf
-    }
-}
-
-// 创建 NSTextField 子视图（显示表头文字）
-pub fn make_label(text: &str, frame: CGRect) -> Id {
-    make_label_with_size(text, frame, 11.0)
-}
-
-pub fn make_label_with_size(text: &str, frame: CGRect, size: f64) -> Id {
-    unsafe {
-        let tf = call0(class("NSTextField"), sel("alloc"));
-        let tf = init_with_frame(tf, sel("initWithFrame:"), frame);
-        call1(tf, sel("setStringValue:"), str_to_ns(text));
-        call_bool(tf, sel("setBezeled:"), 0);
-        call_bool(tf, sel("setDrawsBackground:"), 0);
-        call_bool(tf, sel("setEditable:"), 0);
-        call_bool(tf, sel("setSelectable:"), 0);
-        type FontFn = unsafe extern "C" fn(Id, Sel, f64, f64) -> Id;
-        let font_fn: FontFn = std::mem::transmute(objc_msgSend as *const ());
-        let font = font_fn(class("NSFont"), sel("monospacedSystemFontOfSize:weight:"), size, 0.0);
-        call1(tf, sel("setFont:"), font);
-        tf
-    }
-}
-
-pub fn new_menu_item(title: &str) -> Id {
-    unsafe {
-        let item = call0(class("NSMenuItem"), sel("alloc"));
-        let item = call3(
-            item,
-            sel("initWithTitle:action:keyEquivalent:"),
-            str_to_ns(title),
-            std::ptr::null_mut(),
-            str_to_ns(""),
-        );
-        item
-    }
 }

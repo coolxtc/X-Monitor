@@ -1,8 +1,12 @@
-// appmon：按应用聚合的 macOS 性能监控
+// x-monitor：按应用聚合的 macOS 性能监控
 // 架构：CFRunLoopTimer 在主线程定时采样（单次 ~10ms）+ 更新菜单栏标题。
-// 纯 C API + AppKit FFI，零 Objective-C 类注册，零 GCD，零 crate 依赖。
+// 纯 C API + AppKit FFI，零 Objective-C 类注册（target 类除外），零 GCD，零 crate 依赖。
 
+mod autostart;
 mod battery;
+mod config;
+mod i18n;
+mod layout;
 mod meminfo;
 mod menu;
 mod netinfo;
@@ -10,10 +14,10 @@ mod objc;
 mod sampler;
 mod storage;
 
-use objc::{call0, call1, call1ll, class, sel, str_to_ns};
-use sampler::Aggregator;
+use objc::{call0, call1, call1ll, class, sel, str_to_ns, AutoreleasePool};
+use sampler::{Aggregator, Row};
+use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::Mutex;
 
 type CFRunLoopRef = *mut c_void;
 type CFRunLoopTimerRef = *mut c_void;
@@ -37,82 +41,154 @@ extern "C" {
     fn CFRunLoopAddTimer(rl: CFRunLoopRef, timer: CFRunLoopTimerRef, mode: CFStringRef);
     fn CFRunLoopTimerSetNextFireDate(timer: CFRunLoopTimerRef, date: CFAbsoluteTime);
     fn CFAbsoluteTimeGetCurrent() -> CFAbsoluteTime;
-    static kCFRunLoopDefaultMode: CFStringRef;
     static kCFRunLoopCommonModes: CFStringRef;
 }
 
 struct AppState {
-    agg: Mutex<Aggregator>,
+    agg: Aggregator,
+    menu_builder: menu::MenuBuilder,
+    last_snap: Option<sampler::Snapshot>, // 缓存最近一次采样，供点击排序立即重排
     status_item: usize,
-    menu_builder: Mutex<menu::MenuBuilder>,
-    last_snap: Mutex<Option<sampler::Snapshot>>, // 缓存最近一次采样，供点击排序立即重排
+    timer: usize,
+    idle_ticks: u32, // 自适应降频：空闲连续计数（5s→10s）
+    menu_open: bool, // 菜单是否展开：仅决定是否重建菜单项，不改变采样频率
 }
 
-static STATE: Mutex<Option<AppState>> = Mutex::new(None);
-
-// 点击表头后：用当前缓存数据立即重排并刷新菜单，不等下次采样
-pub fn refresh_after_sort() {
-    let guard = STATE.lock().unwrap();
-    let state = match guard.as_ref() {
-        Some(s) => s,
-        None => return,
-    };
-    let mut snap_guard = state.last_snap.lock().unwrap();
-    let snap = match snap_guard.as_mut() {
-        Some(s) => s,
-        None => return,
-    };
-    snap.resort();
-    let mb = state.menu_builder.lock().unwrap();
-    mb.update(snap);
+// 所有访问都发生在主线程（timer 回调、菜单点击/展开回调、main 初始化）
+thread_local! {
+    static STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
 }
-// 自适应降频：连续空闲时切换 5s→10s，有负载时切回 5s
-static TIMER: Mutex<usize> = Mutex::new(0);
-static IDLE_TICKS: Mutex<u32> = Mutex::new(0);
 
-unsafe extern "C" fn timer_callback(_timer: CFRunLoopTimerRef, _info: *mut c_void) {
-    let guard = STATE.lock().unwrap();
-    let state = match guard.as_ref() {
-        Some(s) => s,
-        None => return,
-    };
-    if state.status_item == 0 {
-        return;
-    }
-    let item = state.status_item as *mut c_void;
-    let (title, total_cpu) = {
-        let mut agg = state.agg.lock().unwrap();
-        let mut snap = agg.sample();
-        let title = snap.title();
-        let total: f64 = snap.apps.iter().map(|a| a.cpu).sum();
-        let mut mb = state.menu_builder.lock().unwrap();
-        if !mb.has_menu() {
-            let menu = mb.build(&snap);
-            call1(item, sel("setMenu:"), menu);
-        } else {
-            mb.update(&snap); // 更新现有项，展开中的菜单实时重绘
+// 菜单代理回调入口（menu.rs 的 menuWillOpen:/menuDidClose:）
+// 展开与关闭都不改变采样频率，只切换是否原地更新菜单项
+pub fn on_menu_open() {
+    STATE.with(|cell| {
+        if let Some(s) = cell.borrow_mut().as_mut() {
+            s.menu_open = true;
         }
-        // 缓存本次采样：点击表头排序时用它立即重排刷新
-        *state.last_snap.lock().unwrap() = Some(snap);
-        (title, total)
-    };
+    });
+}
+
+pub fn on_menu_close() {
+    STATE.with(|cell| {
+        if let Some(s) = cell.borrow_mut().as_mut() {
+            s.menu_open = false;
+        }
+    });
+}
+
+// 执行一轮采样，刷新状态栏标题与菜单（仅展开时），返回本轮总 CPU 用于降频判断
+fn tick(state: &mut AppState) -> f64 {
+    let item = state.status_item as *mut c_void;
+    let snap = state.agg.sample();
+    let title = snap.title();
+    let total_cpu: f64 = snap.apps.iter().map(|a| a.cpu).sum::<f64>()
+        + snap.system.as_ref().map(|s| s.cpu).unwrap_or(0.0);
+    if !state.menu_builder.has_menu() {
+        let menu = state.menu_builder.build(&snap);
+        call1(item, sel("setMenu:"), menu);
+        objc::release(menu);
+    } else if state.menu_open {
+        // 菜单关闭时跳过重建：省掉每轮约 40 个富文本标题与子菜单同步
+        state.menu_builder.update(&snap);
+        state.menu_builder.sync_settings(&snap.settings);
+    }
+    // 缓存本次采样：点击表头排序时用它立即重排刷新
+    state.last_snap = Some(snap);
+
     let button = call0(item, sel("button"));
     if !button.is_null() {
         call1(button, sel("setTitle:"), str_to_ns(&title));
     }
+    total_cpu
+}
 
-    // 自适应降频：CPU 总量 <5% 连续 3 次 → 10s；有负载 → 5s
-    let mut ticks = IDLE_TICKS.lock().unwrap();
-    if total_cpu < 5.0 {
-        *ticks = (*ticks + 1).min(3);
+// 设置变更回调（menu.rs settings_action）：用当前快照按新配置重建菜单并刷新标题
+pub fn on_settings_changed() {
+    let _pool = AutoreleasePool::new();
+    STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let state = match guard.as_mut() {
+            Some(s) => s,
+            None => return,
+        };
+        let settings = config::settings();
+        let snap = match state.last_snap.as_mut() {
+            Some(s) => s,
+            None => return,
+        };
+        snap.settings = settings;
+        let menu = state.menu_builder.build(snap);
+        let item = state.status_item as *mut c_void;
+        call1(item, sel("setMenu:"), menu);
+        objc::release(menu);
+        let button = call0(item, sel("button"));
+        if !button.is_null() {
+            call1(button, sel("setTitle:"), str_to_ns(&snap.title()));
+        }
+        schedule_next_fire(state, idle_interval(state));
+    });
+}
+
+fn idle_interval(state: &AppState) -> f64 {
+    if state.idle_ticks >= 3 {
+        10.0
     } else {
-        *ticks = 0;
+        5.0
     }
-    let interval = if *ticks >= 3 { 10.0 } else { 5.0 };
-    let timer = *TIMER.lock().unwrap() as CFRunLoopTimerRef;
-    if !timer.is_null() {
-        CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent() + interval);
+}
+
+fn schedule_next_fire(state: &AppState, interval: f64) {
+    if state.timer != 0 {
+        unsafe {
+            CFRunLoopTimerSetNextFireDate(
+                state.timer as CFRunLoopTimerRef,
+                CFAbsoluteTimeGetCurrent() + interval,
+            );
+        }
     }
+}
+
+// 点击表头后：用当前缓存数据立即重排并刷新菜单，不等下次采样
+pub fn refresh_after_sort() {
+    let _pool = AutoreleasePool::new();
+    STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let state = match guard.as_mut() {
+            Some(s) => s,
+            None => return,
+        };
+        let snap = match state.last_snap.as_mut() {
+            Some(s) => s,
+            None => return,
+        };
+        snap.resort();
+        state.menu_builder.update(snap);
+    });
+}
+
+unsafe extern "C" fn timer_callback(_timer: CFRunLoopTimerRef, _info: *mut c_void) {
+    // 每轮 UI 构建包一层 autorelease 池，避免 autoreleased 对象堆积
+    let _pool = AutoreleasePool::new();
+    STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let state = match guard.as_mut() {
+            Some(s) => s,
+            None => return,
+        };
+        if state.status_item == 0 {
+            return;
+        }
+        let total_cpu = tick(state);
+
+        // 自适应降频：CPU 总量 <5% 连续 3 次 → 10s；有负载 → 5s
+        if total_cpu < 5.0 {
+            state.idle_ticks = (state.idle_ticks + 1).min(3);
+        } else {
+            state.idle_ticks = 0;
+        }
+        schedule_next_fire(state, idle_interval(state));
+    });
 }
 
 extern "C" {
@@ -131,22 +207,35 @@ fn main() {
             let _ = agg.sample();
             std::thread::sleep(std::time::Duration::from_millis(1500));
             let snap = agg.sample();
-            for line in snap.render_lines() {
-                println!("{}", line);
+            for row in snap.render_rows() {
+                match row {
+                    Row::Sep => println!("----"),
+                    other => println!("{}", other.text()),
+                }
             }
             return;
         }
 
         // 自检模式：验证 target-action 链路 + 菜单构建（含子菜单）
         if std::env::args().any(|a| a == "--selftest") {
+            let _pool = AutoreleasePool::new();
             let mut mb = menu::MenuBuilder::new();
             eprintln!("[selftest] target 响应 quitApp:: {}", mb.selftest());
+            let cfg = config::settings();
+            eprintln!(
+                "[selftest] 配置: 显示电池={} 显示存储={} 语言={:?}",
+                cfg.show_battery, cfg.show_storage, cfg.lang
+            );
+            eprintln!("[selftest] 开机自启可用={}", autostart::available());
             let mut agg = sampler::Aggregator::new();
             let snap = agg.sample();
             eprintln!("[selftest] 采样 {} 应用 / {} 进程", snap.apps.len(), snap.total_procs);
             let menu = mb.build(&snap);
-            let count: i32 = objc::call_int_msg(menu, sel("numberOfItems"));
+            let count = objc::call_i64_msg(menu, sel("numberOfItems"));
             eprintln!("[selftest] 菜单项数量: {}", count);
+            mb.update(&snap);
+            eprintln!("[selftest] 菜单更新完成");
+            objc::release(menu);
             eprintln!("[selftest] 菜单构建完成（无崩溃 = 子菜单/noop/quit 链路正常）");
             return;
         }
@@ -155,15 +244,21 @@ fn main() {
         call1ll(app, sel("setActivationPolicy:"), 1);
 
         let bar = call0(class("NSStatusBar"), sel("systemStatusBar"));
-        let item = objc::call1f(bar, sel("statusItemWithLength:"), -1.0);
+        // 固定宽度：轮播不同应用名时状态栏项宽度不变，避免其他图标左右跳动
+        let item = objc::call1f(bar, sel("statusItemWithLength:"), layout::STATUS_WIDTH);
         let button = call0(item, sel("button"));
         call1(button, sel("setTitle:"), str_to_ns("▚ …"));
 
-        *STATE.lock().unwrap() = Some(AppState {
-            agg: Mutex::new(Aggregator::new()),
-            status_item: item as usize,
-            menu_builder: Mutex::new(menu::MenuBuilder::new()),
-            last_snap: Mutex::new(None),
+        STATE.with(|cell| {
+            *cell.borrow_mut() = Some(AppState {
+                agg: Aggregator::new(),
+                menu_builder: menu::MenuBuilder::new(),
+                last_snap: None,
+                status_item: item as usize,
+                timer: 0,
+                idle_ticks: 0,
+                menu_open: false,
+            });
         });
 
         let timer = CFRunLoopTimerCreate(
@@ -176,7 +271,11 @@ fn main() {
             std::ptr::null_mut(),
         );
         // CommonModes：菜单展开（tracking 模式）时 timer 仍触发
-        *TIMER.lock().unwrap() = timer as usize;
+        STATE.with(|cell| {
+            if let Some(s) = cell.borrow_mut().as_mut() {
+                s.timer = timer as usize;
+            }
+        });
         CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
 
         call0(app, sel("run"));

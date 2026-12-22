@@ -3,6 +3,7 @@ name = "x-monitor"
 version = "0.1.0"
 edition = "2021"
 description = "按应用聚合的 macOS 菜单栏性能监控（纯 FFI，零 crate 依赖）"
+license = "MIT"
 
 [dependencies]
 
