@@ -14,7 +14,7 @@
 - **应用排行**：按应用（含 Helper 进程）聚合 CPU、内存、进程数、网络、磁盘（网络/磁盘显示实时速率）；默认按 CPU 降序，点击表头任意列切换排序列，再点同一列切换升/降序（箭头标示方向），排序偏好持久化到 `NSUserDefaults`。采样空闲时自动降频 5s → 10s。
 - **整机负载行**：应用列表下方的汇总区除「用户应用合计」「系统/后台」外，还有「整机负载」一行：CPU 为整机口径（`host_statistics`，与呼吸圆点同源），内存为整机「已使用内存」（匿名 + 联动 + 压缩，与下方内存看板同源，不会超过物理内存；上方各行内存是各进程物理占用 footprint，含共享/压缩/换出页，逐行相加可能超过物理内存，因此该行不做求和），进程数、网络、磁盘为全部行合计。
 - **应用子菜单**：每个应用项的二级菜单列出 CPU 最高的 3 个子进程（进程名 + CPU%），以及「Quit <应用>」（向主进程发送 `SIGTERM`）。
-- **系统看板**：内存（压力档位与空闲内存百分比、物理/已用/缓存/交换、App/联动/压缩）、电池（电量、电源、最大容量、循环次数、温度）、存储（使用率、已用/总量、进度条），口径对齐「活动监视器」。
+- **系统看板**：内存（压力档位、物理/已用/缓存/交换、App/联动/压缩）、电池（电量、电源、最大容量、循环次数、温度）、存储（使用率、已用/总量、进度条），口径对齐「活动监视器」。
 - **设置子菜单**：切换显示/隐藏电池、存储看板；一键开关开机自启（`SMAppService`）；切换界面语言（English / 简体中文，**默认 English**）。配置持久化到 `NSUserDefaults`。
 - **快捷操作**：打开活动监视器、退出 X-Monitor（也可用 `Command+Q`，面板展开时同样有效）。
 - **启动即采样**：启动时立即做一次基线采样（菜单立刻可用），约 1 秒后得到首份真实 CPU 数据。
@@ -62,7 +62,7 @@ defaults write com.echo.x-monitor XMonSortDir -string asc          # 排序方�
 | 内存 | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_phys_footprint` | 与活动监视器「内存」列同口径（物理占用，含压缩/换出内存）；按应用汇总主进程 + 全部 helper；取不到时回退 `pti_resident_size`（RSS） |
 | 网络 | `nettop -P -L 0 -s 1 -J bytes_in,bytes_out`（常驻流式读取，每秒一块快照） | 按相邻快照的真实间隔差分得到每个 pid 的实时速率（B/s），按应用汇总；无流量显示 `-` |
 | 磁盘 | `proc_pid_rusage(RUSAGE_INFO_V3)` 的 `ri_diskio_bytesread/written` | 每次采样按距上次采样的真实间隔差分得到实时速率（B/s）；无活动显示 `-` |
-| 内存看板 | `host_statistics64` + `sysctlbyname` | App = 匿名 - 可清除；已用 = 匿名 + 联动 + 压缩；交换取 `vm.swapusage`；内存压力档位（正常/警告/紧张）取内核 `kern.memorystatus_vm_pressure_level`（与活动监视器同源），括号内为 `kern.memorystatus_level` 的空闲内存百分比（`memory_pressure` 的 System-wide memory free percentage），越高越宽松 |
+| 内存看板 | `host_statistics64` + `sysctlbyname` | App = 匿名 - 可清除；已用 = 匿名 + 联动 + 压缩；交换取 `vm.swapusage`；内存压力档位（正常/警告/紧张）取内核 `kern.memorystatus_vm_pressure_level`（与活动监视器同源），不展示百分数——`kern.memorystatus_level` 虽被 `memory_pressure` 称为 free percentage，但内核公式包含 active/inactive 与文件缓存，并非真正空闲 RAM |
 | 电池 | `ioreg -r -c AppleSmartBattery`（后台 30s 刷新） | 最大容量 = MaxCapacity / DesignCapacity；温度单位 1/100 °C |
 | 存储 | 旧版 `statfs("/System/Volumes/Data")` | 十进制 GB（与活动监视器一致），16 格进度条 |
 | 整机 CPU | `host_statistics(HOST_CPU_LOAD_INFO)` | RunCat 同口径，0~100%（所有核心平均）；驱动呼吸圆点与「整机负载」行 |

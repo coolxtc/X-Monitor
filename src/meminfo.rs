@@ -64,9 +64,11 @@ extern "C" {
 const HOST_VM_INFO64: i32 = 4;
 
 // 内存压力：档位取内核 kern.memorystatus_vm_pressure_level（1=正常 2=警告 4=紧张，
-// 与活动监视器绿/黄/红同源）；kern.memorystatus_level 是可用内存百分比
-// （memory_pressure 的 System-wide memory free percentage，越高越宽松），仅作参考展示。
-// 读不到内核档位（0）时按空闲百分比兜底分档。
+// 与活动监视器绿/黄/红同源），界面上只显示档位名称，不显示百分数。
+// kern.memorystatus_level 虽被 memory_pressure 称为 "System-wide memory free percentage"，
+// 但 XNU 实际口径是 (active + inactive + free + speculative) / 总页数——包含活跃应用内存
+// 与文件缓存，并非真正空闲 RAM（实际 free 页常不足 1%），显示出来会让人误以为内存大量空闲，
+// 因此不再展示，仅在读不到内核档位（0）时用于兜底分档。
 pub const PRESSURE_STATE_NORMAL: u64 = 1;
 pub const PRESSURE_STATE_WARNING: u64 = 2;
 pub const PRESSURE_STATE_CRITICAL: u64 = 4;
@@ -74,7 +76,7 @@ pub const PRESSURE_WARN: u64 = 60;
 pub const PRESSURE_CRITICAL: u64 = 30;
 
 pub struct MemInfo {
-    pub pressure_free: u64, // 空闲内存百分比（kern.memorystatus_level）
+    pub pressure_free: u64, // 内核可用非压缩内存比例（kern.memorystatus_level，非真正空闲 RAM）
     pub pressure_state: u64, // 内核压力档位（1/2/4；0=未知走兜底）
     pub physical_gb: f64,
     pub used_gb: f64,
@@ -208,16 +210,10 @@ impl MemInfo {
     pub fn render_lines(&self, lang: crate::i18n::Lang) -> Vec<String> {
         use crate::i18n::{tr, Msg};
         // 三栏布局：左栏只放内存压力（单独一列），中栏物理/已用/缓存/交换，右栏 App/联动/压缩
-        let free_label = match lang {
-            crate::i18n::Lang::Zh => "空闲",
-            crate::i18n::Lang::En => "Free",
-        };
         let label = format!(
-            "{}: {} ({} {}%)",
+            "{}: {}",
             tr(lang, Msg::MemoryPressure),
-            level_name(self.pressure_state, self.pressure_free, lang),
-            free_label,
-            self.pressure_free
+            level_name(self.pressure_state, self.pressure_free, lang)
         );
         vec![
             format!(
@@ -307,7 +303,7 @@ mod tests {
         };
         let lines = info.render_lines(Lang::Zh);
         assert_eq!(lines.len(), 4);
-        assert!(lines[0].starts_with("内存压力: 正常 (空闲 68%)"));
+        assert!(lines[0].starts_with("内存压力: 正常\t"));
         assert!(lines[0].contains("物理内存: 16.00 GB"));
         assert!(lines[1].contains("已使用内存: 12.39 GB"));
         assert!(lines[2].contains("已压缩: 1.43 GB"));
@@ -315,7 +311,7 @@ mod tests {
 
         let en = info.render_lines(Lang::En);
         assert_eq!(en.len(), 4);
-        assert!(en[0].starts_with("Mem Pressure: Normal (Free 68%)"));
+        assert!(en[0].starts_with("Mem Pressure: Normal\t"));
         assert!(en[0].contains("Physical Memory: 16.00 GB"));
         assert!(en[1].contains("Memory Used: 12.39 GB"));
         assert!(en[2].contains("Compressed: 1.43 GB"));
