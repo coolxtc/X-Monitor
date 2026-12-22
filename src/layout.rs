@@ -6,9 +6,12 @@ use crate::sampler::SortKey;
 
 pub const APP_ROWS: usize = 14;
 
-// 状态栏项固定宽度（pt）：容纳「● + 8 格应用名（超长尾部…）+ 三位数百分比」，轮播时宽度不变。
-// 实测 13pt 下「WorkBud… 100%」排版宽约 103pt + 圆点 8pt + 间距 5pt，128 留出边距。
+// 状态栏项固定宽度（pt）：轮播时宽度不变，菜单栏其他图标不跳动。
 pub const STATUS_WIDTH: f64 = 128.0;
+// 状态栏文本字号（pt）：比系统菜单栏默认 13pt 小一号，同样宽度能多显示几个字
+pub const STATUS_FONT_SIZE: f64 = 11.0;
+// 状态栏文本左右保底边距（pt）：截断预算 = STATUS_WIDTH - 2*边距 - 圆点 - 间距
+pub const STATUS_SIDE_PAD: f64 = 6.0;
 
 pub struct Column {
     pub title: Msg,

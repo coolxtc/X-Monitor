@@ -153,7 +153,82 @@ extern "C" {
 // 状态栏圆点（●）几何（pt）：8x8 圆，紧贴文字左侧，随文本重新居中
 const DOT_SIZE: f64 = 8.0;
 const DOT_GAP: f64 = 5.0;
-const DOT_Y: f64 = 6.25; // 菜单栏项高 24pt：button.layer 的 y 轴向下，顶边 6.25pt 时圆点像素重心与 13pt 文字重心齐平
+const DOT_Y: f64 = 7.4; // 菜单栏项高 24pt：button.layer 的 y 轴向下，顶边 7.4pt 时圆心与 11pt 文字像素重心齐平
+
+#[repr(C)]
+struct CGSize {
+    w: f64,
+    h: f64,
+}
+
+// 状态栏文本字体：monospacedDigitSystemFont = 比例字母 + 等宽数字（百分比轮播时数字不左右跳）
+fn status_font(size: f64) -> Id {
+    msg_send!(
+        unsafe extern "C" fn(Id, Sel, f64, f64) -> Id,
+        class("NSFont"),
+        sel("monospacedDigitSystemFontOfSize:weight:"),
+        size,
+        0.0 // NSFontWeightRegular
+    )
+}
+
+// 带状态栏字体的属性字典（+1，调用方 release）
+fn status_attrs(font: Id) -> Id {
+    let dict = call0(class("NSMutableDictionary"), sel("new"));
+    if !font.is_null() {
+        let font_key: Id = unsafe { NSFontAttributeName };
+        call2(dict, sel("setObject:forKey:"), font, font_key);
+    }
+    dict
+}
+
+// 用状态栏字体的实际字形度量文本宽（pt）
+fn status_measure(text: &str, attrs: Id) -> f64 {
+    let s = str_to_ns(text);
+    let size: CGSize = msg_send!(
+        unsafe extern "C" fn(Id, Sel, Id) -> CGSize,
+        s,
+        sel("sizeWithAttributes:"),
+        attrs
+    );
+    size.w
+}
+
+// 状态栏文本可用宽度（pt）：固定项宽减去左右边距与「圆点 + 间距」占位
+fn status_text_budget() -> f64 {
+    (crate::layout::STATUS_WIDTH - 2.0 * crate::layout::STATUS_SIDE_PAD - DOT_SIZE - DOT_GAP).max(0.0)
+}
+
+// 按真实字形宽截断应用名：整名放得下原样返回，否则取最长可容纳前缀 + 「…」+ suffix。
+// 比例字体下不按字符格估算，避免窄字符浪费预算、宽字符溢出。
+pub fn fit_status_name(name: &str, suffix: &str) -> String {
+    let _pool = AutoreleasePool::new();
+    let font = status_font(crate::layout::STATUS_FONT_SIZE);
+    let attrs = status_attrs(font); // +1
+    let budget = status_text_budget();
+    let full = format!("{name}{suffix}");
+    if status_measure(&full, attrs) <= budget {
+        release(attrs);
+        return full;
+    }
+    // 二分最大前缀长度：候选 = 前缀 + 「…」+ suffix
+    let chars: Vec<char> = name.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let prefix: String = chars[..mid].iter().collect();
+        let cand = format!("{prefix}…{suffix}");
+        if status_measure(&cand, attrs) <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    release(attrs);
+    let prefix: String = chars[..lo].iter().collect();
+    format!("{prefix}…{suffix}")
+}
 
 // CALayer 对象（+1，进程生命周期内不释放）与当前呼吸周期
 static DOT_LAYER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -283,27 +358,22 @@ pub fn update_breath_period(period: f64) {
 // 量出文本排版宽后把 ● 圆点 layer 摆到文字左侧并整体居中。
 pub fn set_status_text(button: Id, text: &str) {
     let _pool = AutoreleasePool::new();
-    let font = call0(button, sel("font"));
-    let font_key: Id = unsafe { NSFontAttributeName };
-    let dict = call0(class("NSMutableDictionary"), sel("new")); // +1
-    if !font.is_null() {
-        call2(dict, sel("setObject:forKey:"), font, font_key);
-    }
+    // 用显式状态栏字体（11pt 等宽数字），不取 button 默认的 13pt 系统字体
+    let font = status_font(crate::layout::STATUS_FONT_SIZE);
+    let dict = status_attrs(font); // +1
 
-    #[repr(C)]
-    struct CgSize {
-        w: f64,
-        h: f64,
-    }
-    // 先量一个普通空格在 Button 字体下的宽度，用于给前导空格补齐到「圆点+间距」总宽
-    let space = call2(
-        call0(class("NSAttributedString"), sel("alloc")),
-        sel("initWithString:attributes:"),
-        str_to_ns(" "),
-        dict,
-    ); // +1
-    let space_w: f64 = msg_send!(unsafe extern "C" fn(Id, Sel) -> CgSize, space, sel("size")).w;
-    release(space);
+    // 先量一个普通空格在该字体下的宽度，用于给前导空格补齐到「圆点+间距」总宽
+    let space_w = {
+        let space = call2(
+            call0(class("NSAttributedString"), sel("alloc")),
+            sel("initWithString:attributes:"),
+            str_to_ns(" "),
+            dict,
+        ); // +1
+        let w: f64 = msg_send!(unsafe extern "C" fn(Id, Sel) -> CGSize, space, sel("size")).w;
+        release(space);
+        w
+    };
     let pad_advance = DOT_SIZE + DOT_GAP;
     let kern = (pad_advance - space_w).max(0.0);
 
@@ -332,8 +402,7 @@ pub fn set_status_text(button: Id, text: &str) {
     let kern_val = call1f(class("NSNumber"), sel("numberWithDouble:"), kern);
     add_attr(s, kern_key, kern_val, NSRange { location: 0, length: 1 });
 
-    // 量出的排版宽 = 占位宽(13) + 文本宽；圆点紧贴整组左侧，间距由占位宽自动保证
-    let size: CgSize = msg_send!(unsafe extern "C" fn(Id, Sel) -> CgSize, s, sel("size"));
+    let size: CGSize = msg_send!(unsafe extern "C" fn(Id, Sel) -> CGSize, s, sel("size"));
     call1(button, sel("setAttributedTitle:"), s);
     release(s);
 
@@ -587,5 +656,23 @@ mod tests {
             Some(" Safari 12%")
         );
         release(btn);
+    }
+
+    #[test]
+    fn fit_status_name_truncates_by_measured_pixel_width() {
+        // 短名放得下：原样返回，不加省略号
+        assert_eq!(fit_status_name("A", " 50%"), "A 50%");
+        // 超长名：截断后保留后缀、带省略号，且实测宽度不超过预算
+        let long = "AnExtremelyLongApplicationNameThatCannotFit";
+        let out = fit_status_name(long, " 100%");
+        assert!(out.ends_with("… 100%"));
+        assert!(out.len() < long.len() + 6);
+        let _pool = AutoreleasePool::new();
+        let attrs = status_attrs(status_font(crate::layout::STATUS_FONT_SIZE));
+        assert!(status_measure(&out, attrs) <= status_text_budget());
+        release(attrs);
+        // 中文名同样按实测宽度截断
+        let zh = fit_status_name("活动监视器测试应用名称", " 42%");
+        assert!(zh.ends_with("… 42%"));
     }
 }
