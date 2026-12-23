@@ -206,13 +206,13 @@ extern "C" fn open_activity(_this: Id, _cmd: *const c_void, _sender: Id) {
         .spawn();
 }
 
-// NSMenuDelegate 回调：只做状态通知，刷新/调频由 main 统一处理
-extern "C" fn menu_will_open(_this: Id, _cmd: *const c_void, _menu: Id) {
-    crate::on_menu_open();
+// NSMenuDelegate 回调：只写原子事件，状态更新由主 runloop 延迟处理
+extern "C" fn menu_will_open(_this: Id, _cmd: *const c_void, menu: Id) {
+    crate::queue_menu_event(crate::is_main_menu(menu as usize), true);
 }
 
-extern "C" fn menu_did_close(_this: Id, _cmd: *const c_void, _menu: Id) {
-    crate::on_menu_close();
+extern "C" fn menu_did_close(_this: Id, _cmd: *const c_void, menu: Id) {
+    crate::queue_menu_event(crate::is_main_menu(menu as usize), false);
 }
 
 // 退出 X-Monitor 自身
@@ -462,6 +462,7 @@ impl MenuBuilder {
         let _pool = AutoreleasePool::new();
         let lang = cfg.lang;
         let submenu = call0(class("NSMenu"), sel("new")); // +1
+        call1(submenu, sel("setDelegate:"), self.target);
 
         add_item(submenu, self.make_hint_item(tr(lang, Msg::AlertRulesDesc)));
         self.add_separator(submenu);
@@ -541,6 +542,7 @@ impl MenuBuilder {
         let _pool = AutoreleasePool::new();
         let lang = cfg.lang;
         let submenu = call0(class("NSMenu"), sel("new")); // +1
+        call1(submenu, sel("setDelegate:"), self.target);
 
         let battery = self.make_settings_item(tr(lang, Msg::ShowBattery), TAG_BATTERY);
         add_item(submenu, battery);
@@ -667,6 +669,7 @@ impl MenuBuilder {
     fn build_submenu(&self, app: &AppStat) -> (Id, Vec<Id>, Vec<String>) {
         let _pool = AutoreleasePool::new();
         let submenu = call0(class("NSMenu"), sel("new")); // +1
+        call1(submenu, sel("setDelegate:"), self.target);
         let mut top_items = Vec::with_capacity(app.tops.len());
         let mut item_texts = Vec::with_capacity(app.tops.len());
         for (cpu, _rss, pid, comm) in &app.tops {
@@ -895,6 +898,7 @@ impl MenuBuilder {
                 submenus.push(sub_state);
             }
             self.menu = Some(menu);
+            crate::set_main_menu_ptr(menu as usize);
             self.items = items;
             self.last_texts = last_texts;
             self.header_labels = header_labels;

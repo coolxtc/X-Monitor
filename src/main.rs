@@ -23,6 +23,7 @@ use objc::{call0, call1, call1ll, class, sel, AutoreleasePool};
 use sampler::{Aggregator, Row};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 type CFRunLoopRef = *mut c_void;
@@ -57,16 +58,18 @@ struct AppState {
     last_snap: Option<sampler::Snapshot>, // 缓存最近一次采样，供点击排序立即重排
     status_item: usize,
     timer: usize,
-    last_title: String,       // 当前状态栏文字（未变时跳过 setAttributedTitle）
-    last_font_size: f64,      // 与 last_title 对应的字号（文字相同但字号变化也要刷新）
-    last_tooltip: String,     // 当前悬停提示（未变时跳过 setToolTip:）
-    last_width: f64,          // 当前状态栏项宽度（「仅圆点」模式会收窄）
-    idle_ticks: u32,          // 自适应降频：空闲连续计数（5s→10s）
-    menu_open: bool,          // 菜单是否展开：展开时随每次采样原地更新菜单项，关闭时跳过重建
-    menu_has_data: bool,      // 菜单里是否已写入过含 CPU 数据的快照（首轮基线全 0，需补一次刷新）
+    last_title: String,   // 当前状态栏文字（未变时跳过 setAttributedTitle）
+    last_font_size: f64,  // 与 last_title 对应的字号（文字相同但字号变化也要刷新）
+    last_tooltip: String, // 当前悬停提示（未变时跳过 setToolTip:）
+    last_width: f64,      // 当前状态栏项宽度（「仅圆点」模式会收窄）
+    idle_ticks: u32,      // 自适应降频：空闲连续计数（5s→10s）
+    menu_open: bool,      // 菜单是否展开：展开时随每次采样原地更新菜单项，关闭时跳过重建
+    submenu_open: u32,    // 展开中的详情/设置子菜单数量：>0 时冻结行序与禁用排序
+    frozen_order: Option<Vec<String>>, // 仅在 submenu_open>0 时冻结的应用行序
+    menu_has_data: bool,  // 菜单里是否已写入过含 CPU 数据的快照（首轮基线全 0，需补一次刷新）
     alert: alert::AlertState, // 高负载通知状态机（默认关闭，连续超限才通知）
-    leak: leak::LeakWatch,    // 内存泄漏观察哨（默认关闭，纯内存窗口）
-    last_sample_at: Instant,  // 上次采样时刻，用于点开菜单时判断是否需要补采
+    leak: leak::LeakWatch, // 内存泄漏观察哨（默认关闭，纯内存窗口）
+    last_sample_at: Instant, // 上次采样时刻，用于点开菜单时判断是否需要补采
 }
 
 // 所有访问都发生在主线程（timer 回调、菜单点击/展开回调、main 初始化）
@@ -76,45 +79,104 @@ thread_local! {
     static SETTINGS_REBUILD_SCHEDULED: Cell<bool> = const { Cell::new(false) };
 }
 
-// 菜单代理回调入口（menu.rs 的 menuWillOpen:/menuDidClose:）
-// 采样节奏始终保持 5s/10s 空闲降频，展开菜单不会额外提频（避免列表高频变化、
-// 瞬时速率抖动）；展开时先用最近一次快照立即刷新（排序/数值可能落后于上次 tick），
-// 避免首帧显示旧数据
-pub fn on_menu_open() {
+// NSMenuDelegate 的 menuWillOpen:/menuDidClose: 可能在 STATE 已被借用、
+// 或 AppKit 正在遍历菜单链发送打开通知时被同步调用；回调若直接访问 STATE 或改菜单
+// 会触发 RefCell 重入 panic（panic=abort 即闪退）。因此只写原子计数，
+// 实际状态更新统一排队到主 runloop 的一次性 timer 中执行。
+static MAIN_MENU_PTR: AtomicUsize = AtomicUsize::new(0);
+static MENU_OPEN_DIFF: AtomicI32 = AtomicI32::new(0);
+static SUBMENU_OPEN_DIFF: AtomicI32 = AtomicI32::new(0);
+static MENU_EVENT_SCHEDULED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_main_menu_ptr(ptr: usize) {
+    MAIN_MENU_PTR.store(ptr, Ordering::Relaxed);
+}
+
+pub fn is_main_menu(menu: usize) -> bool {
+    menu != 0 && menu == MAIN_MENU_PTR.load(Ordering::Relaxed)
+}
+
+// 仅由 NSMenuDelegate 回调调用：无锁、不访问 STATE、不改 NSMenu
+pub fn queue_menu_event(is_main: bool, opening: bool) {
+    let delta = if opening { 1 } else { -1 };
+    if is_main {
+        MENU_OPEN_DIFF.fetch_add(delta, Ordering::Relaxed);
+    } else {
+        SUBMENU_OPEN_DIFF.fetch_add(delta, Ordering::Relaxed);
+    }
+    if !MENU_EVENT_SCHEDULED.swap(true, Ordering::AcqRel) {
+        unsafe {
+            let timer = CFRunLoopTimerCreate(
+                std::ptr::null(),
+                CFAbsoluteTimeGetCurrent(),
+                0.0,
+                0,
+                0,
+                apply_menu_events_callback,
+                std::ptr::null_mut(),
+            );
+            if timer.is_null() {
+                MENU_EVENT_SCHEDULED.store(false, Ordering::Release);
+            } else {
+                CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn apply_menu_events_callback(timer: CFRunLoopTimerRef, _info: *mut c_void) {
+    MENU_EVENT_SCHEDULED.store(false, Ordering::Release);
     let _pool = AutoreleasePool::new();
+    let menu_diff = MENU_OPEN_DIFF.swap(0, Ordering::AcqRel);
+    let submenu_diff = SUBMENU_OPEN_DIFF.swap(0, Ordering::AcqRel);
     STATE.with(|cell| {
         let mut guard = cell.borrow_mut();
         let state = match guard.as_mut() {
             Some(s) => s,
             None => return,
         };
-        state.menu_open = true;
-        // 距上次采样超过 2s 时补采一帧，避免菜单打开后数据慢半拍；
-        // 2s 保护保证 CPU/磁盘差分窗口足够宽，不额外提高定时器频率
-        if state.last_sample_at.elapsed() >= Duration::from_secs(2) {
-            tick(state);
-            return;
+        if menu_diff != 0 {
+            state.menu_open = menu_diff > 0;
+            if !state.menu_open {
+                state.submenu_open = 0;
+                state.frozen_order = None;
+            } else {
+                refresh_on_menu_open(state);
+            }
         }
-        let AppState {
-            menu_builder,
-            last_snap,
-            menu_has_data,
-            ..
-        } = state;
-        if let Some(snap) = last_snap.as_ref() {
-            menu_builder.update(snap, false);
-            menu_builder.sync_settings(&snap.settings);
-            *menu_has_data = snap.has_cpu;
+        if submenu_diff != 0 {
+            let next = (state.submenu_open as i32 + submenu_diff).max(0) as u32;
+            if next == 0 {
+                state.frozen_order = None;
+            } else if state.submenu_open == 0 {
+                state.frozen_order = state
+                    .last_snap
+                    .as_ref()
+                    .map(|snap| snap.apps.iter().map(|a| a.name.clone()).collect());
+            }
+            state.submenu_open = next;
         }
     });
+    CFRelease(timer as *const c_void);
 }
 
-pub fn on_menu_close() {
-    STATE.with(|cell| {
-        if let Some(s) = cell.borrow_mut().as_mut() {
-            s.menu_open = false;
-        }
-    });
+// 展开主菜单后立即刷新：距上次采样超过 2s 时补采一帧，否则先用最近快照原地更新
+fn refresh_on_menu_open(state: &mut AppState) {
+    if state.last_sample_at.elapsed() >= Duration::from_secs(2) {
+        tick(state);
+        return;
+    }
+    let AppState {
+        menu_builder,
+        last_snap,
+        menu_has_data,
+        ..
+    } = state;
+    if let Some(snap) = last_snap.as_ref() {
+        menu_builder.update(snap, true);
+        menu_builder.sync_settings(&snap.settings);
+        *menu_has_data = snap.has_cpu;
+    }
 }
 
 // 执行一轮采样，刷新状态栏标题与菜单（仅展开时），返回本轮总 CPU 用于降频判断
@@ -126,7 +188,13 @@ fn tick(state: &mut AppState) -> f64 {
     let now = Instant::now();
     state.last_sample_at = now;
     let item = state.status_item as *mut c_void;
-    let snap = state.agg.sample();
+    let mut snap = state.agg.sample();
+    // 仅在详情子菜单展开时冻结行序；无子菜单时按当前排序实时同步
+    if state.submenu_open > 0 {
+        if let Some(order) = &state.frozen_order {
+            sampler::apply_app_order(&mut snap.apps, order);
+        }
+    }
     let (title, font_size) = snap.title_size();
     let width = snap.status_width();
     let tooltip = snap.tooltip_text();
@@ -140,7 +208,9 @@ fn tick(state: &mut AppState) -> f64 {
     } else if state.menu_open || !state.menu_has_data {
         // 菜单关闭时跳过重建：省掉每轮约 40 个富文本标题与子菜单同步；
         // 例外：首轮基线无 CPU 数据（全 0、无序），有数据的首轮补刷新一次
-        state.menu_builder.update(&snap, !state.menu_open);
+        // 无子菜单展开时允许重建 submenu；已展开详情时只改文本，不触发跟踪中断
+        let allow_rebuild = state.submenu_open == 0;
+        state.menu_builder.update(&snap, allow_rebuild);
         state.menu_builder.sync_settings(&snap.settings);
         state.menu_has_data = snap.has_cpu;
     }
@@ -253,6 +323,11 @@ fn apply_settings() {
             None => return,
         };
         snap.settings = settings;
+        if state.submenu_open > 0 {
+            if let Some(order) = &state.frozen_order {
+                sampler::apply_app_order(&mut snap.apps, order);
+            }
+        }
         let (title, font_size) = snap.title_size();
         let width = snap.status_width();
         let tooltip = snap.tooltip_text();
@@ -391,12 +466,16 @@ pub fn refresh_after_sort() {
             Some(s) => s,
             None => return,
         };
+        // 详情子菜单展开时不允许排序，待关闭后由下一轮采样按最新偏好恢复行序
+        if state.submenu_open > 0 {
+            return;
+        }
         let snap = match state.last_snap.as_mut() {
             Some(s) => s,
             None => return,
         };
         snap.resort();
-        state.menu_builder.update(snap, false);
+        state.menu_builder.update(snap, true);
     });
 }
 
@@ -548,6 +627,8 @@ fn main() {
                 last_width: 0.0,
                 idle_ticks: 0,
                 menu_open: false,
+                submenu_open: 0,
+                frozen_order: None,
                 menu_has_data: false,
                 alert: alert::AlertState::new(),
                 leak: leak::LeakWatch::new(),

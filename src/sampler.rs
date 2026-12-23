@@ -638,6 +638,19 @@ impl Aggregator {
     }
 }
 
+// 按展开菜单时记录的应用名顺序重排 apps，使行下标与已展开的子菜单保持对应；
+// 未在 order 中的应用（新启动的进程）保持原相对顺序排在末尾，不挤动已有行
+pub fn apply_app_order(apps: &mut [AppStat], order: &[String]) {
+    if order.is_empty() {
+        return;
+    }
+    let mut rank: HashMap<&str, usize> = HashMap::with_capacity(order.len());
+    for (i, name) in order.iter().enumerate() {
+        rank.insert(name.as_str(), i);
+    }
+    apps.sort_by_key(|a| rank.get(a.name.as_str()).copied().unwrap_or(usize::MAX));
+}
+
 impl Snapshot {
     // 状态栏文本与选定字号（不含圆点；● 由 objc::setup_status_dot 创建的独立 CALayer 绘制）
     pub fn title_size(&self) -> (String, f64) {
@@ -1453,6 +1466,21 @@ mod tests {
             snap.title_idx = idx;
             assert_eq!(snap.title(), *expected);
         }
+    }
+
+    #[test]
+    fn apply_app_order_keeps_row_positions_stable() {
+        let mut apps = vec![
+            sample_app("B", 90.0, 0, 1, 0.0, 0.0),
+            sample_app("A", 50.0, 0, 1, 0.0, 0.0),
+        ];
+        let order = vec!["A".to_string(), "B".to_string()];
+        apply_app_order(&mut apps, &order);
+        assert_eq!(names(&apps), vec!["A", "B"]);
+        // 新应用追加到末尾，不挤动已有行
+        apps.push(sample_app("C", 10.0, 0, 1, 0.0, 0.0));
+        apply_app_order(&mut apps, &order);
+        assert_eq!(names(&apps), vec!["A", "B", "C"]);
     }
 
     // 构造峰值窗口测试用的 app 列表
