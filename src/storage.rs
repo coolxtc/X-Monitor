@@ -170,13 +170,13 @@ pub fn health() -> HealthInfo {
         .snapshot()
 }
 
-// 菜单展开时调用；主线程只读缓存，TTL 过期时触发后台 stale-while-revalidate，
-// in_flight 合并并发请求防惊群
-pub fn refresh_health(force: bool) {
+// 菜单展开/设置变更时调用；主线程只读缓存，TTL 过期时触发后台 stale-while-revalidate，
+// in_flight 合并并发请求防惊群（force 仅供测试驱动）
+pub fn refresh_health() {
     let cell = health_cell();
     let claimed = {
         let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-        guard.claim_refresh(force, Instant::now())
+        guard.claim_refresh(false, Instant::now())
     };
     if !claimed {
         return;
@@ -246,7 +246,7 @@ fn run_diskutil_plist(target: &str) -> crate::objc::Id {
                 return crate::objc::plist_dict_from_bytes(&out);
             }
             Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(100));
             }
             _ => {
                 let _ = child.kill();
@@ -288,19 +288,40 @@ fn probe_health() -> Option<HealthInfo> {
         return None;
     }
     let mut info = HealthInfo {
-        smart: crate::objc::plist_string(disk, "SMARTStatus"),
+        smart: sanitize_smart(crate::objc::plist_string(disk, "SMARTStatus")),
         wear_pct: None,
         power_on_hours: None,
     };
     let smart = crate::objc::plist_dict_value(disk, "SMARTDeviceSpecificKeysMayVaryNotGuaranteed");
     if !smart.is_null() {
-        info.wear_pct = crate::objc::plist_i64(smart, "PERCENTAGE_USED");
-        info.power_on_hours = crate::objc::plist_i64(smart, "POWER_ON_HOURS_0")
-            .or_else(|| crate::objc::plist_i64(smart, "POWER_ON_HOURS_1"));
+        info.wear_pct = clamp_wear(crate::objc::plist_i64(smart, "PERCENTAGE_USED"));
+        info.power_on_hours = clamp_power_on(
+            crate::objc::plist_i64(smart, "POWER_ON_HOURS_0")
+                .or_else(|| crate::objc::plist_i64(smart, "POWER_ON_HOURS_1")),
+        );
         crate::objc::release(smart);
     }
     crate::objc::release(disk);
     Some(info)
+}
+
+// 外部 plist 字段不可信：SMART 状态限长，寿命百分比夹到 0..=100，通电时长非负限幅
+fn sanitize_smart(raw: Option<String>) -> Option<String> {
+    raw.map(|s| {
+        if s == "Verified" || s == "Failing" {
+            s
+        } else {
+            s.chars().take(32).collect()
+        }
+    })
+}
+
+fn clamp_wear(raw: Option<i64>) -> Option<i64> {
+    raw.map(|v| v.clamp(0, 100))
+}
+
+fn clamp_power_on(raw: Option<i64>) -> Option<i64> {
+    raw.map(|v| v.clamp(0, 1_000_000))
 }
 
 impl HealthInfo {
@@ -417,6 +438,26 @@ mod tests {
         assert_eq!(en, "Health: Verified\tWear: 12%\tPower on: 10733 h");
         let empty = HealthInfo::default().render_line(Lang::En);
         assert_eq!(empty, "Health: N/A\tN/A\tN/A");
+    }
+
+    #[test]
+    fn external_health_fields_are_sanitized() {
+        assert_eq!(clamp_wear(Some(-5)), Some(0));
+        assert_eq!(clamp_wear(Some(250)), Some(100));
+        assert_eq!(clamp_wear(Some(42)), Some(42));
+        assert_eq!(clamp_wear(None), None);
+        assert_eq!(clamp_power_on(Some(-1)), Some(0));
+        assert_eq!(clamp_power_on(Some(i64::MAX)), Some(1_000_000));
+        assert_eq!(
+            sanitize_smart(Some("Verified".into())).as_deref(),
+            Some("Verified")
+        );
+        assert_eq!(
+            sanitize_smart(Some("Failing".into())).as_deref(),
+            Some("Failing")
+        );
+        let long = "x".repeat(100);
+        assert_eq!(sanitize_smart(Some(long)).unwrap().len(), 32);
     }
 
     #[test]

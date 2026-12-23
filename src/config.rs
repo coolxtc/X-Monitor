@@ -121,8 +121,9 @@ fn parse_range<T: PartialOrd + std::str::FromStr>(
 }
 
 // 纯解析：缺省显示全部看板、界面英文（可在设置中切换为简体中文）、
-// 状态栏轮播应用、高负载通知关闭（opt-in）、告警参数取 v1.1.0 默认值
+// 状态栏轮播应用、高负载通知关闭（opt-in）、告警参数默认值单一来源 AlertConfig::default()
 fn parse_settings(get: &dyn Fn(&str) -> Option<String>) -> Settings {
+    let alert_default = crate::alert::AlertConfig::default();
     Settings {
         show_battery: parse_bool(get("XMonShowBattery").as_deref(), true),
         show_storage: parse_bool(get("XMonShowStorage").as_deref(), true),
@@ -145,9 +146,19 @@ fn parse_settings(get: &dyn Fn(&str) -> Option<String>) -> Settings {
             ROTATE_SECS_DEFAULT,
         ),
         alert_enabled: parse_bool(get("XMonAlert").as_deref(), false),
-        alert_cpu: parse_range(get("XMonAlertCpu"), 50u8, 99, 90),
-        alert_streak: parse_range(get("XMonAlertStreak"), 1u32, 60, 3),
-        alert_cooldown_min: parse_range(get("XMonAlertCooldownMin"), 1u64, 1440, 30),
+        alert_cpu: parse_range(
+            get("XMonAlertCpu"),
+            50u8,
+            99,
+            alert_default.cpu_threshold as u8,
+        ),
+        alert_streak: parse_range(get("XMonAlertStreak"), 1u32, 60, alert_default.streak),
+        alert_cooldown_min: parse_range(
+            get("XMonAlertCooldownMin"),
+            1u64,
+            1440,
+            alert_default.cooldown.as_secs() / 60,
+        ),
         leak_alert: parse_bool(get("XMonLeakAlert").as_deref(), false),
     }
 }
@@ -286,18 +297,13 @@ pub fn set_leak_alert(v: bool) -> Settings {
 }
 
 // 纯换算：从 Settings 材质化告警状态机参数（阈值减 10 为迟滞下限，冷却分钟换算为秒）
-fn alert_config_from(s: Settings) -> crate::alert::AlertConfig {
+pub fn alert_config_from(s: Settings) -> crate::alert::AlertConfig {
     crate::alert::AlertConfig {
         cpu_threshold: s.alert_cpu as f64,
         cpu_exit_threshold: s.alert_cpu as f64 - 10.0,
         streak: s.alert_streak,
         cooldown: std::time::Duration::from_secs(s.alert_cooldown_min * 60),
     }
-}
-
-// 从当前生效配置材质化告警状态机参数；设置菜单切换即时反映到下一轮采样
-pub fn alert_config() -> crate::alert::AlertConfig {
-    alert_config_from(settings())
 }
 
 pub fn leak_alert_enabled() -> bool {

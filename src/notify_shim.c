@@ -67,8 +67,11 @@ static void load_once(void) {
         return;
     }
     XmId bundle_id = ((XmMsg0)objc_msgSend)(bundle, xm_sel("bundleIdentifier"));
+    if (!bundle_id) {
+        objc_autoreleasePoolPop(pool);
+        return;
+    }
     objc_autoreleasePoolPop(pool);
-    if (!bundle_id) return;
 
     // 2. 运行时加载 UserNotifications 框架（系统自带，无需链接）
     void *handle = dlopen(

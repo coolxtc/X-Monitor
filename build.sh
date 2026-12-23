@@ -13,6 +13,10 @@ APP_DIR="$APP_NAME.app"
 STAGE="target/$APP_NAME.app"
 OLD="target/$APP_NAME.app.old"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+if [ -z "$VERSION" ]; then
+    echo "error: failed to read version from Cargo.toml" >&2
+    exit 1
+fi
 BUILD_UNIVERSAL=0
 BUILD_DMG=0
 for arg in "$@"; do

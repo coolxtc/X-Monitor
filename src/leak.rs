@@ -1,6 +1,6 @@
 // 内存泄漏观察哨：纯内存滚动窗口状态机，无系统依赖、无 I/O、无额外线程。
 use std::collections::vec_deque;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::iter::Peekable;
 use std::time::{Duration, Instant};
 
@@ -89,6 +89,14 @@ impl LeakWatch {
         now: Instant,
         samples: &[(S, u64)],
     ) -> Option<LeakEvent> {
+        // 本轮缺席的 app 视为已退出：清空其历史与冷却/基线，
+        // 避免退出后重启的新实例拼接旧实例样本误报或继承冷却
+        {
+            let present: HashSet<&str> = samples.iter().map(|(app, _)| app.as_ref()).collect();
+            self.history.retain(|app, _| present.contains(app.as_str()));
+            self.states
+                .retain(|(app, _)| present.contains(app.as_str()));
+        }
         // 按时间窗口与单 app 上限裁剪历史，并清理失效的冷却/基线状态
         self.prune_history(now);
         self.cleanup_states(now);
@@ -657,11 +665,12 @@ mod tests {
             push(w, base, i * 100, "A", 1_000_000 + i * 160_000);
         }
         assert!(w.find_state("A").is_some());
-        // 30 轮 × 16 个无状态 app 轮转
+        // 30 轮 × 16 个无状态 app 轮转（A 仍在每轮采样中）
         for i in 0..30u64 {
-            let samples: Vec<(String, u64)> = (0..16)
+            let mut samples: Vec<(String, u64)> = (0..16)
                 .map(|j| (format!("Other{}", j), 1_000_000))
                 .collect();
+            samples.push(("A".to_string(), 1_800_000));
             let _ = w.observe(base + Duration::from_secs(600 + i * 10), &samples);
         }
         let state = w.find_state("A").expect("A 的冷却/基线应保留");
@@ -671,6 +680,24 @@ mod tests {
             Some((base + Duration::from_secs(500), 1_800_000))
         );
         assert_eq!(w.states.len(), 1);
+    }
+
+    // 应用退出后重启：旧实例历史不参与新实例判定，也不继承冷却/基线
+    #[test]
+    fn app_exit_and_restart_does_not_reuse_old_history() {
+        let w = &mut LeakWatch::new();
+        let base = Instant::now();
+        // 旧实例 4 个采样点持续增长（尚不足 6 点）
+        for i in 0..4u64 {
+            assert!(push(w, base, i * 100, "App", 1_000_000 + i * 150_000).is_none());
+        }
+        // 一轮缺席 = 退出
+        assert!(push(w, base, 400, "Other", 1_000_000).is_none());
+        assert!(!w.history.contains_key("App"));
+        assert!(w.find_state("App").is_none());
+        // 新实例从 1.75G 起，仅 2 个样本（不足 min_samples）：若旧历史残留则会凑满 6 点误报
+        assert!(push(w, base, 500, "App", 1_750_000).is_none());
+        assert!(push(w, base, 560, "App", 1_780_000).is_none());
     }
 
     // 基线超过窗口后丢弃，保证 first_t 落在窗口内

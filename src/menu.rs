@@ -487,6 +487,24 @@ struct AlertSettingsItems {
 }
 
 // 分隔线指针与当前隐藏状态（按 Row::Sep 在菜单中的顺序排列）
+// 应用行图标缓存键：直接按字段比较，稳态不再每行 format! 分配 String
+#[derive(Clone, PartialEq)]
+struct RowIconKey {
+    path: String,
+    show: bool,
+    style: config::IconStyle,
+}
+
+impl Default for RowIconKey {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            show: false,
+            style: config::IconStyle::Color,
+        }
+    }
+}
+
 struct SepItem {
     item: Id,
     hidden: bool,
@@ -507,7 +525,7 @@ pub struct MenuBuilder {
     menu: Option<Id>,
     items: Vec<Id>,
     last_texts: Vec<String>, // 与 items 等长：各行上次设置的文本（非 Sep 行），未变则跳过重设
-    last_icon_paths: Vec<String>, // 与 items 等长：应用行上次渲染的 bundle 路径，用于刷新图标
+    last_icon_paths: Vec<RowIconKey>, // 与 items 等长：应用行上次渲染的图标键，用于刷新图标
     last_warns: Vec<bool>,   // 与 items 等长：应用行上次是否嫌疑高亮，用于 warn 变化时重绘
     last_hidden: Vec<bool>,  // 与 items 等长：各行上次 setHidden: 状态
     last_tooltips: Vec<String>, // 与 items 等长：各行上次 setToolTip: 文本（空串表示已清理）
@@ -625,11 +643,18 @@ impl MenuBuilder {
         }
     }
 
-    // 返回 +1 NSMenuItem：标题用本地化名，representedObject 用稳定内部名核对身份
-    fn make_quit_item(&self, pid: i32, display_name: &str, identity: &str) -> Id {
+    // 返回 +1 NSMenuItem：退出/强制退出共用；标题用本地化名，representedObject 用稳定内部名核对身份
+    fn make_quit_like_item(
+        &self,
+        pid: i32,
+        display_name: &str,
+        identity: &str,
+        verb: Msg,
+        action: &str,
+    ) -> Id {
         let _pool = AutoreleasePool::new();
         let lang = config::settings().lang;
-        let title = format!("{} {}", tr(lang, Msg::QuitVerb), display_name);
+        let title = format!("{} {}", tr(lang, verb), display_name);
         let item = objc::new_menu_item(&title);
         objc::set_monospace_title(item, &title, FONT_SIZE);
         call1(
@@ -638,8 +663,12 @@ impl MenuBuilder {
             objc::str_to_ns(&format!("{pid}\t{identity}")),
         );
         call1(item, sel("setTarget:"), self.target);
-        call1(item, sel("setAction:"), sel("quitApp:") as Id);
+        call1(item, sel("setAction:"), sel(action) as Id);
         item
+    }
+
+    fn make_quit_item(&self, pid: i32, display_name: &str, identity: &str) -> Id {
+        self.make_quit_like_item(pid, display_name, identity, Msg::QuitVerb, "quitApp:")
     }
 
     // 返回 +1 NSMenuItem：复制进程详情
@@ -657,19 +686,13 @@ impl MenuBuilder {
 
     // 返回 +1 NSMenuItem：强制退出应用，representedObject 同样用稳定内部名
     fn make_force_quit_item(&self, pid: i32, display_name: &str, identity: &str) -> Id {
-        let _pool = AutoreleasePool::new();
-        let lang = config::settings().lang;
-        let title = format!("{} {}", tr(lang, Msg::ForceQuitVerb), display_name);
-        let item = objc::new_menu_item(&title);
-        objc::set_monospace_title(item, &title, FONT_SIZE);
-        call1(
-            item,
-            sel("setRepresentedObject:"),
-            objc::str_to_ns(&format!("{pid}\t{identity}")),
-        );
-        call1(item, sel("setTarget:"), self.target);
-        call1(item, sel("setAction:"), sel("forceQuitApp:") as Id);
-        item
+        self.make_quit_like_item(
+            pid,
+            display_name,
+            identity,
+            Msg::ForceQuitVerb,
+            "forceQuitApp:",
+        )
     }
 
     // 设置子项：带 tag 的可勾选菜单项，返回 +1
@@ -781,8 +804,7 @@ impl MenuBuilder {
         objc::release(style_submenu);
         add_item(submenu, icon_style);
 
-        let sep = call0(class("NSMenuItem"), sel("separatorItem"));
-        call1(submenu, sel("addItem:"), sep);
+        self.add_separator(submenu);
 
         // 状态栏显示分组标题（禁用，不可点）
         let status_heading_title = tr(lang, Msg::StatusBarMode);
@@ -815,8 +837,7 @@ impl MenuBuilder {
         objc::release(rotate_submenu);
         add_item(submenu, rotate_item);
 
-        let sep = call0(class("NSMenuItem"), sel("separatorItem"));
-        call1(submenu, sel("addItem:"), sep);
+        self.add_separator(submenu);
 
         let alert = self.make_settings_item(tr(lang, Msg::NotifyAlert), TAG_ALERT);
         add_item(submenu, alert);
@@ -829,8 +850,7 @@ impl MenuBuilder {
         objc::release(rules_submenu);
         add_item(submenu, rules_item);
 
-        let sep = call0(class("NSMenuItem"), sel("separatorItem"));
-        call1(submenu, sel("addItem:"), sep);
+        self.add_separator(submenu);
 
         let autostart_item = self.make_settings_item(tr(lang, Msg::LaunchAtLogin), TAG_AUTOSTART);
         if !autostart::available() {
@@ -838,8 +858,7 @@ impl MenuBuilder {
         }
         add_item(submenu, autostart_item);
 
-        let sep = call0(class("NSMenuItem"), sel("separatorItem"));
-        call1(submenu, sel("addItem:"), sep);
+        self.add_separator(submenu);
 
         // 语言分组标题（禁用，不可点）
         let heading_title = tr(lang, Msg::Language);
@@ -940,8 +959,7 @@ impl MenuBuilder {
         call1(item, sel("setTarget:"), self.target);
         call1(item, sel("setAction:"), sel("noop:") as Id);
         add_item(submenu, item);
-        let sep = call0(class("NSMenuItem"), sel("separatorItem"));
-        call1(submenu, sel("addItem:"), sep);
+        self.add_separator(submenu);
     }
 
     // 「系统/后台」只读详情子菜单：汇总提示 + 表头 + Top N 进程（按 SUB_TABS 对齐）
@@ -1032,7 +1050,9 @@ impl MenuBuilder {
         let submenu = call0(class("NSMenu"), sel("new")); // +1
         call1(submenu, sel("setDelegate:"), self.target);
         let lang = config::settings().lang;
-        self.add_sub_header(submenu, lang, Some(tr(lang, Msg::TopProcHint)));
+        let hint =
+            tr(lang, Msg::TopProcHint).replace("{k}", &crate::sampler::TOPS_PER_APP.to_string());
+        self.add_sub_header(submenu, lang, Some(&hint));
         let mut top_items = Vec::with_capacity(app.tops.len());
         let mut item_texts = Vec::with_capacity(app.tops.len());
         for (cpu, mem_kb, pid, comm) in &app.tops {
@@ -1045,8 +1065,7 @@ impl MenuBuilder {
             top_items.push(sub_item);
             item_texts.push(text);
         }
-        let sep = call0(class("NSMenuItem"), sel("separatorItem"));
-        call1(submenu, sel("addItem:"), sep);
+        self.add_separator(submenu);
         let display = app.display_or_name();
         let copy = self.make_copy_item(&app.name);
         add_item(submenu, copy);
@@ -1318,14 +1337,18 @@ impl MenuBuilder {
                 add_item(menu, item);
                 items.push(item);
                 last_texts.push(shown);
-                last_icon_paths.push(
-                    match row {
-                        Row::App { idx, .. } => snap.apps.get(*idx),
-                        _ => None,
-                    }
-                    .map(|a| crate::appmeta::icon_key(&a.icon_path, &snap.settings))
-                    .unwrap_or_default(),
-                );
+                last_icon_paths.push(match row {
+                    Row::App { idx, .. } => snap
+                        .apps
+                        .get(*idx)
+                        .map(|a| RowIconKey {
+                            path: a.icon_path.clone(),
+                            show: snap.settings.show_app_icons,
+                            style: snap.settings.icon_style,
+                        })
+                        .unwrap_or_default(),
+                    _ => RowIconKey::default(),
+                });
                 submenus.push(sub_state);
                 last_warns.push(warn);
                 last_hidden.push(hidden);
@@ -1370,6 +1393,13 @@ impl MenuBuilder {
     /// 更新现有菜单项的标题 + 子菜单。allow_submenu_rebuild=false 时只改文本，不替换子菜单。
     pub fn update(&mut self, snap: &Snapshot, allow_submenu_rebuild: bool) {
         let _pool = AutoreleasePool::new();
+        let rows = snap.render_rows();
+        let row_items = rows.iter().filter(|r| !matches!(r, Row::Sep)).count();
+        // 设置切换后快照行数可能先于菜单重建变化：行数不一致时整轮跳过，
+        // 等菜单按新设置重建后再对齐，避免 debug_assert 或行错位
+        if row_items != self.items.len() {
+            return;
+        }
         if self.submenus.len() != self.items.len() {
             self.submenus.resize_with(self.items.len(), || None);
         }
@@ -1377,7 +1407,8 @@ impl MenuBuilder {
             self.last_texts.resize(self.items.len(), String::new());
         }
         if self.last_icon_paths.len() != self.items.len() {
-            self.last_icon_paths.resize(self.items.len(), String::new());
+            self.last_icon_paths
+                .resize(self.items.len(), RowIconKey::default());
         }
         if self.last_warns.len() != self.items.len() {
             self.last_warns.resize(self.items.len(), false);
@@ -1388,10 +1419,8 @@ impl MenuBuilder {
         if self.last_tooltips.len() != self.items.len() {
             self.last_tooltips.resize(self.items.len(), String::new());
         }
-        let rows = snap.render_rows();
         let sep_hidden = separator_hidden(&rows, &snap.settings);
         let lang = snap.settings.lang;
-        let header_text = crate::sampler::header_labels(lang).join("\t");
         let mut idx = 0usize;
         let mut sep_idx = 0usize;
         for (row_idx, row) in rows.iter().enumerate() {
@@ -1431,10 +1460,10 @@ impl MenuBuilder {
             }
             match row {
                 Row::Sep => {}
-                Row::Header(_) => {
-                    if self.text_changed(idx, &header_text) {
+                Row::Header(header_text) => {
+                    if self.text_changed(idx, header_text) {
                         self.refresh_header_labels(lang);
-                        self.set_last_text(idx, &header_text);
+                        self.set_last_text(idx, header_text);
                     }
                 }
                 Row::App { idx: app_idx, text } => {
@@ -1453,16 +1482,21 @@ impl MenuBuilder {
                         || cached.is_none()
                         || current.map(|(name, pid, _)| (name, pid)) == cached
                     {
-                        let icon_key = current
-                            .map(|(_, _, path)| crate::appmeta::icon_key(path, &snap.settings))
-                            .unwrap_or_default();
+                        let show_icons = snap.settings.show_app_icons;
+                        let style = snap.settings.icon_style;
+                        let icon_path = current.map(|(_, _, path)| path).unwrap_or("");
+                        // 稳态直接比较缓存字段，不再每行 format! 分配 String
+                        let icon_changed = self.last_icon_paths.get(idx).is_none_or(|k| {
+                            k.show != show_icons
+                                || k.style != style
+                                || (show_icons && k.path != icon_path)
+                        });
                         let warn = snap
                             .apps
                             .get(*app_idx)
                             .is_some_and(|a| snap.suspects.iter().any(|s| s.name == a.name));
                         if self.text_changed(idx, text)
-                            || self.last_icon_paths.get(idx).map(String::as_str)
-                                != Some(icon_key.as_str())
+                            || icon_changed
                             || self.last_warns.get(idx).copied() != Some(warn)
                         {
                             let icon = snap
@@ -1472,8 +1506,10 @@ impl MenuBuilder {
                             objc::set_app_title(item, text, FONT_SIZE, icon, warn);
                             self.set_last_text(idx, text);
                             if let Some(slot) = self.last_icon_paths.get_mut(idx) {
-                                slot.clear();
-                                slot.push_str(&icon_key);
+                                slot.path.clear();
+                                slot.path.push_str(icon_path);
+                                slot.show = show_icons;
+                                slot.style = style;
                             }
                             if let Some(slot) = self.last_warns.get_mut(idx) {
                                 *slot = warn;
@@ -1649,7 +1685,7 @@ mod tests {
         mb.items = vec![std::ptr::null_mut(); non_sep];
         mb.items[slot_idx] = item;
         mb.last_texts = vec![String::new(); non_sep];
-        mb.last_icon_paths = vec![String::new(); non_sep];
+        mb.last_icon_paths = vec![RowIconKey::default(); non_sep];
         mb.last_warns = vec![false; non_sep];
         mb.last_hidden = vec![false; non_sep];
         mb.last_tooltips = vec![String::new(); non_sep];
@@ -1671,6 +1707,18 @@ mod tests {
             Some("")
         );
         objc::release(item);
+    }
+
+    #[test]
+    fn update_ignores_snapshot_with_different_row_count() {
+        let mut mb = MenuBuilder::new();
+        // 菜单按 1 行构建，快照切到多行（如刚开启电池/存储）：update 直接跳过，不错位不越界
+        mb.items = vec![std::ptr::null_mut(); 1];
+        let snap = empty_snap(test_settings(true, true));
+        let rows = snap.render_rows();
+        assert!(rows.iter().filter(|r| !matches!(r, Row::Sep)).count() > 1);
+        mb.update(&snap, true);
+        assert_eq!(mb.items.len(), 1);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // 应用元信息：bundle 本地化显示名与图标（Foundation/AppKit 纯 FFI，按路径缓存）。
 
-use crate::config::{self, IconStyle};
+use crate::config::IconStyle;
 use crate::i18n::Lang;
 use crate::objc::{self, call0, call1, class, sel, AutoreleasePool, Id};
 use std::collections::HashMap;
@@ -117,8 +117,12 @@ pub fn is_helper_bundle(bundle_path: &str) -> bool {
     stem.contains(" Helper")
 }
 
-// 用 NSDictionary 读 plist / .strings（OpenStep 与 XML 格式均支持）
-fn plist_string(path: &str, key: &str) -> Option<String> {
+// 一次 NSDictionary 加载同时取 CFBundleDisplayName / CFBundleName（OpenStep 与 XML 格式均支持）；
+// 不存在的文件先按路径过滤，避免每个冷 lproj 走一次无谓的 ObjC 加载失败路径
+fn plist_names(path: &str) -> (Option<String>, Option<String>) {
+    if !std::path::Path::new(path).is_file() {
+        return (None, None);
+    }
     let _pool = AutoreleasePool::new();
     let dict = call1(
         class("NSDictionary"),
@@ -126,15 +130,13 @@ fn plist_string(path: &str, key: &str) -> Option<String> {
         objc::str_to_ns(path),
     );
     if dict.is_null() {
-        return None;
+        return (None, None);
     }
-    let val = call1(dict, sel("objectForKey:"), objc::str_to_ns(key));
-    objc::ns_to_string(val).filter(|s| !s.is_empty())
-}
-
-fn lproj_name(bundle_path: &str, lproj: &str) -> Option<String> {
-    let path = format!("{bundle_path}/Contents/Resources/{lproj}.lproj/InfoPlist.strings");
-    plist_string(&path, "CFBundleDisplayName").or_else(|| plist_string(&path, "CFBundleName"))
+    let get = |key: &str| {
+        let val = call1(dict, sel("objectForKey:"), objc::str_to_ns(key));
+        objc::ns_to_string(val).filter(|s| !s.is_empty())
+    };
+    (get("CFBundleDisplayName"), get("CFBundleName"))
 }
 
 fn localized_name(bundle_path: &str, lang: Lang) -> Option<String> {
@@ -145,7 +147,9 @@ fn localized_name(bundle_path: &str, lang: Lang) -> Option<String> {
     // 中文模式优先取含汉字的名称；纯英文候选暂存兜底，避免被 zh-Hant 里的英文覆盖
     let mut first = None;
     for lproj in lprojs {
-        if let Some(name) = lproj_name(bundle_path, lproj) {
+        let path = format!("{bundle_path}/Contents/Resources/{lproj}.lproj/InfoPlist.strings");
+        let (display, name) = plist_names(&path);
+        if let Some(name) = display.or(name) {
             if lang == Lang::En || has_cjk(&name) {
                 return Some(name);
             }
@@ -155,9 +159,8 @@ fn localized_name(bundle_path: &str, lang: Lang) -> Option<String> {
         }
     }
     let info = format!("{bundle_path}/Contents/Info.plist");
-    if let Some(name) =
-        plist_string(&info, "CFBundleDisplayName").or_else(|| plist_string(&info, "CFBundleName"))
-    {
+    let (display, name) = plist_names(&info);
+    if let Some(name) = display.or(name) {
         if lang == Lang::En || has_cjk(&name) {
             return Some(name);
         }
@@ -273,15 +276,21 @@ fn icon_for_bundle_uncapped(bundle_path: &str, style: IconStyle) -> Option<Id> {
         crate::layout::APP_ICON_SIZE,
         style == IconStyle::Mono,
     )?;
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let slots = guard
         .entry(bundle_path.to_string())
         .or_insert_with(|| IconSlots {
             color: None,
             mono: None,
-        })
-        .set(style, image as usize);
+        });
+    if let Some(existing) = slots.get(style) {
+        // 后台预热与主线程并发解析同一 bundle：释放本次新建的 +1 图像，避免覆盖泄漏
+        drop(guard);
+        objc::release(image);
+        return Some(existing as Id);
+    }
+    slots.set(style, image as usize);
+    drop(guard);
     Some(image)
 }
 
@@ -291,6 +300,7 @@ pub fn schedule_warm(bundles: &[String], lang: Lang, style: IconStyle, with_icon
         return;
     }
     let queue = WARM_QUEUE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut added = false;
     {
         let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
         for b in bundles {
@@ -301,10 +311,12 @@ pub fn schedule_warm(bundles: &[String], lang: Lang, style: IconStyle, with_icon
             let need_icon = with_icons && cached_icon(b, style).is_none();
             if need_name || need_icon {
                 q.push((b.clone(), lang, style, with_icons));
+                added = true;
             }
         }
     }
-    if !WARMING.swap(true, Ordering::AcqRel) {
+    // 队列全命中时不 spawn：避免每次菜单展开都创建并回收一个空转线程
+    if added && !WARMING.swap(true, Ordering::AcqRel) {
         std::thread::spawn(warm_worker);
     }
 }
@@ -333,15 +345,6 @@ fn warm_worker() {
         && !WARMING.swap(true, Ordering::AcqRel)
     {
         std::thread::spawn(warm_worker);
-    }
-}
-
-// 有效的图标缓存键：关闭图标或空路径时为空字符串，驱动菜单在开关切换时重绘
-pub fn icon_key(bundle_path: &str, cfg: &config::Settings) -> String {
-    if !cfg.show_app_icons || bundle_path.is_empty() {
-        String::new()
-    } else {
-        format!("{}\t{}", bundle_path, cfg.icon_style.as_name())
     }
 }
 

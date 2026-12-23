@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::config;
@@ -299,6 +299,10 @@ impl PeakWindow {
                 }
             }
         }
+        if self.best.is_empty() {
+            // 窗口清空后同步清理 bundle 路径引用集，避免更名/卸载应用的旧路径常驻
+            self.paths.clear();
+        }
         self.best
             .values()
             .max_by(|a, b| {
@@ -420,6 +424,19 @@ const SUSPECT_CLEAR_TICKS: u32 = 3; // firing → inactive 迟滞
 const SUSPECT_ALERT_INTERVAL: Duration = Duration::from_secs(60); // 仅抑制理由文本刷新
 const SUSPECT_MAX: usize = 2;
 
+// 每个应用详情子菜单展示的 Top 进程数（i18n 提示同源引用）
+pub const TOPS_PER_APP: usize = 3;
+
+// 逻辑核数缓存：归因阈值每轮使用，避免重复查询系统信息
+fn cpu_count() -> f64 {
+    static NCPU: OnceLock<f64> = OnceLock::new();
+    *NCPU.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get() as f64)
+            .unwrap_or(8.0)
+    })
+}
+
 // 纯归因：三态 + 迟滞 + 多窗口 EMA + 系统压力门控；冷却不再隐藏持续中的嫌疑应用
 fn evaluate_suspects(
     apps: &[AppStat],
@@ -430,13 +447,13 @@ fn evaluate_suspects(
     now: Instant,
     tracks: &mut HashMap<String, SuspectTrack>,
 ) -> Vec<SuspectApp> {
-    let ncpu = std::thread::available_parallelism()
-        .map(|n| n.get() as f64)
-        .unwrap_or(8.0);
+    let ncpu = cpu_count();
     let sys_pressure = mem.pressure_state >= 2 || load5.is_some_and(|l| l >= ncpu * 0.8);
     let total_disk = apps.iter().map(|a| a.disk_rate()).sum::<f64>();
     let max_disk = apps.iter().map(|a| a.disk_rate()).fold(0.0, f64::max);
-    let dt = dt.clamp(0.5, 30.0);
+    // 调用方保证 has_cpu 时 0.5 <= dt <= 120；归一化与 EMA 都按真实间隔，
+    // 上限放到 120s 与 has_cpu 窗口一致，避免 30~120s 帧阈值被低估成过敏感
+    let dt = dt.clamp(0.5, 120.0);
     let alpha10 = 1.0 - (-dt / 10.0).exp();
     let alpha60 = 1.0 - (-dt / 60.0).exp();
     let alpha300 = 1.0 - (-dt / 300.0).exp();
@@ -446,13 +463,12 @@ fn evaluate_suspects(
         if !is_suspect_eligible(&a.name) {
             continue;
         }
-        let name = a.name.clone();
-        let tr = tracks.entry(name.clone()).or_default();
+        let tr = tracks.entry(a.name.clone()).or_default();
         tr.ema10 += (a.cpu - tr.ema10) * alpha10;
         tr.ema60 += (a.cpu - tr.ema60) * alpha60;
         tr.ema300 += (a.cpu - tr.ema300) * alpha300;
 
-        let peak_cpu = peak.filter(|p| p.key == name).map_or(0.0, |p| p.cpu);
+        let peak_cpu = peak.filter(|p| p.key == a.name).map_or(0.0, |p| p.cpu);
         // 主因：占有 CPU / 内存 / 磁盘的直接证据，可独立触发嫌疑
         let mut primary: Vec<(f64, SuspectReason, String)> = Vec::new();
         // 辅助线索：正常事件驱动也可能出现，只用于补充主因，不能独立上屏
@@ -557,7 +573,7 @@ fn evaluate_suspects(
             out.push((
                 score,
                 SuspectApp {
-                    name: name.clone(),
+                    name: a.name.clone(),
                     display: a.display_or_name().to_string(),
                     reasons: tr.reasons.clone(),
                 },
@@ -842,6 +858,7 @@ struct Prev {
     csw: u64,
     threadnum: u64,
     at: Instant,
+    start_abstime: u64, // 进程启动时间：用于检测 PID 复用
 }
 
 // 单次 rusage 取回的基础进程样本，按需补充 taskinfo 与 bsd 信息
@@ -852,6 +869,7 @@ struct ProcSample {
     io_write: u64,
     task: Option<crate::procinfo::TaskInfo>,
     bsd: Option<crate::procinfo::ProcBsdInfo>,
+    start_abstime: u64,
 }
 
 // rusage 失败时的兜底样本：沿用上一轮 CPU/内存/IO 基线（差分为 0）。
@@ -864,6 +882,7 @@ fn carry_over(prev: &Prev) -> ProcSample {
         io_write: prev.io_write,
         task: None,
         bsd: None,
+        start_abstime: prev.start_abstime,
     }
 }
 
@@ -873,8 +892,10 @@ pub struct Aggregator {
     last_sample: Option<Instant>,
     host_cpu: sysload::HostCpu,
     rot: Rotator,                                  // 状态栏身份轮播状态机
+    last_rotation: Option<RotationView>,           // 上一轮有效轮播视图（异常帧保留）
     peak: PeakWindow,                              // 近 1 分钟峰值滚动窗口
     suspect_tracks: HashMap<String, SuspectTrack>, // 卡顿三态状态机 + 多窗口 EMA
+    pids: Vec<i32>,                                // 跨轮复用的 pid 缓冲，避免每轮分配
 }
 
 impl Aggregator {
@@ -885,8 +906,10 @@ impl Aggregator {
             last_sample: None,
             host_cpu: sysload::HostCpu::new(),
             rot: Rotator::new(),
+            last_rotation: None,
             peak: PeakWindow::new(),
             suspect_tracks: HashMap::new(),
+            pids: Vec::new(),
         }
     }
 
@@ -895,12 +918,18 @@ impl Aggregator {
         self.rot.advance(now, interval);
     }
 
-    fn list_pids() -> Vec<i32> {
+    // 复用传入缓冲填充当前 pid 列表：清空但不释放容量，每轮最多一次 resize
+    fn fill_pids(buf: &mut Vec<i32>) {
+        buf.clear();
         let size = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
         if size <= 0 {
-            return Vec::new();
+            return;
         }
-        let mut buf = vec![0i32; size as usize + 64];
+        let needed = size as usize + 64;
+        if buf.capacity() < needed {
+            buf.reserve(needed);
+        }
+        buf.resize(needed, 0);
         let count = unsafe {
             proc_listallpids(
                 buf.as_mut_ptr() as *mut c_void,
@@ -908,10 +937,10 @@ impl Aggregator {
             )
         };
         if count <= 0 {
-            return Vec::new();
+            buf.clear();
+        } else {
+            buf.truncate(count as usize);
         }
-        buf.truncate(count as usize);
-        buf
     }
 
     pub(crate) fn get_path(pid: i32) -> String {
@@ -935,6 +964,7 @@ impl Aggregator {
             io_write: info.ri_diskio_byteswritten,
             task: None,
             bsd: None,
+            start_abstime: info.ri_proc_start_abstime,
         })
     }
 
@@ -988,10 +1018,12 @@ impl Aggregator {
         let cfg = config::settings();
         let collect_task = cfg.show_lag_analysis;
         let collect_system_procs = cfg.show_totals;
-        let pids = Self::list_pids();
+        let mut pids = std::mem::take(&mut self.pids);
+        Self::fill_pids(&mut pids);
+        let pid_count = pids.len();
         let now = Instant::now();
         let net = netinfo::read();
-        let mut samples: HashMap<i32, ProcSample> = HashMap::with_capacity(pids.len());
+        let mut samples: HashMap<i32, ProcSample> = HashMap::with_capacity(pid_count);
         // 本轮 rusage 失败、沿用旧基线的 pid：不刷新 Prev，下轮按真实间隔求平均
         let mut carried: HashSet<i32> = HashSet::new();
 
@@ -1007,6 +1039,14 @@ impl Aggregator {
                     None => continue,
                 },
             };
+            // PID 复用：起始时间变化说明旧进程已退出，丢弃旧归属与 CPU/IO 基线，
+            // 本轮按新进程重新解析元数据并计 0，避免继承旧进程名称与旧基线尖峰
+            let prev_start = self.prev.get(&pid).map(|p| p.start_abstime);
+            if prev_start.is_some_and(|s| s != sample.start_abstime) {
+                self.prev.remove(&pid);
+                self.meta.remove(&pid);
+                carried.remove(&pid);
+            }
             // 首次解析或此前解析失败（ppid 获取失败/刚 fork-exec 路径为空）时本轮重试；
             // 单次 SHORTBSDINFO 同时取 ppid 与节流标志，避免与 is_throttled 重复 syscall
             if !self.meta.get(&pid).is_some_and(|m| m.resolved) {
@@ -1088,6 +1128,8 @@ impl Aggregator {
                 io_write,
                 task,
                 bsd,
+                ..
+                // start_abstime 仅用于上一轮基线比较，聚合阶段不使用
             } = *sample;
             let app = Self::resolve_app_with(&self.meta, pid, &mut scratch);
             let is_system = app == SYSTEM_APP;
@@ -1154,11 +1196,14 @@ impl Aggregator {
             let mut csw_delta = 0u64;
             let mut threadnum_delta = 0i64;
             let mut numrunning = 0u64;
-            if let (Some(t), Some(prev)) = (task, self.prev.get(&pid)) {
-                numrunning = t.numrunning;
-                pageins_delta = t.pageins.saturating_sub(prev.pageins);
-                csw_delta = t.csw.saturating_sub(prev.csw);
-                threadnum_delta = t.threadnum as i64 - prev.threadnum as i64;
+            // 异常帧（睡眠唤醒/长停顿）不采信跨睡眠累计差，避免误报卡顿归因
+            if has_cpu {
+                if let (Some(t), Some(prev)) = (task, self.prev.get(&pid)) {
+                    numrunning = t.numrunning;
+                    pageins_delta = t.pageins.saturating_sub(prev.pageins);
+                    csw_delta = t.csw.saturating_sub(prev.csw);
+                    threadnum_delta = t.threadnum as i64 - prev.threadnum as i64;
+                }
             }
             // 网络速率为 netinfo 每秒差分好的 B/s，直接取用
             let (net_in_rate, net_out_rate) = net.get(&pid).copied().unwrap_or((0.0, 0.0));
@@ -1198,6 +1243,7 @@ impl Aggregator {
                         csw,
                         threadnum,
                         at: now,
+                        start_abstime: sample.start_abstime,
                     },
                 );
             }
@@ -1209,7 +1255,7 @@ impl Aggregator {
         for (_, mut g) in groups {
             g.tops
                 .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-            g.tops.truncate(3);
+            g.tops.truncate(TOPS_PER_APP);
             g.stat.tops = g
                 .tops
                 .into_iter()
@@ -1262,7 +1308,7 @@ impl Aggregator {
         let mem = meminfo::read();
         // 整机 CPU 使用率（决定状态栏指示点闪烁频率）
         let sys_cpu = self.host_cpu.usage();
-        let suspects = if cfg.show_lag_analysis {
+        let suspects = if has_cpu && cfg.show_lag_analysis {
             evaluate_suspects(
                 &ranked,
                 peak.as_ref(),
@@ -1275,13 +1321,23 @@ impl Aggregator {
         } else {
             Vec::new()
         };
-        let candidates = self.rot.update(now, &ranked, system.as_ref());
-        let rotation = self.rot.view(&candidates);
+        let rotation = if has_cpu {
+            let candidates = self.rot.update(now, &ranked, system.as_ref());
+            let view = self.rot.view(&candidates);
+            self.last_rotation = Some(view.clone());
+            view
+        } else {
+            // 异常帧保留上一轮轮播视图，不把全 0 CPU 喂给候选筛选导致队列清空
+            self.last_rotation
+                .clone()
+                .unwrap_or_else(|| self.rot.view(&[]))
+        };
+        self.pids = pids;
         Snapshot {
             apps: ranked,
             system,
             peak,
-            total_procs: pids.len(),
+            total_procs: pid_count,
             has_cpu,
             mem,
             batt: if cfg.show_battery {
@@ -1318,6 +1374,16 @@ pub fn apply_app_order(apps: &mut [AppStat], order: &[String]) {
 }
 
 impl Snapshot {
+    // 配置变更后立即按新设置重算显示名与看板字段，避免等待下一轮采样才刷新
+    pub fn relocalize(&mut self, settings: config::Settings) {
+        self.settings = settings;
+        let lang = settings.lang;
+        for a in &mut self.apps {
+            a.display_name = crate::appmeta::display_name(&a.icon_path, lang, &a.name);
+        }
+        localize_system(&mut self.system, lang);
+    }
+
     // 状态栏文本与选定字号（不含圆点；● 由 objc::setup_status_dot 创建的独立 CALayer 绘制）
     pub fn title_size(&self) -> (String, f64) {
         let lang = self.settings.lang;
@@ -1639,7 +1705,7 @@ pub fn human_mem(kb: u64) -> String {
 }
 
 // 速率单元格：≥1 B/s 用 human_rate，否则显示 "-"（无活动）
-fn rate_cell(bytes_per_sec: f64) -> String {
+pub fn rate_cell(bytes_per_sec: f64) -> String {
     if bytes_per_sec >= 1.0 {
         human_rate(bytes_per_sec)
     } else {
@@ -1808,6 +1874,7 @@ mod tests {
             csw: 100,
             threadnum: 20,
             at: Instant::now(),
+            start_abstime: 12345,
         };
         let s = carry_over(&prev);
         assert_eq!((s.cpu_ns, s.mem_kb), (100, 512));
@@ -2148,6 +2215,31 @@ mod tests {
 
     fn rotate_keys(candidates: &[RotateCandidate]) -> Vec<&str> {
         candidates.iter().map(|c| c.key.as_str()).collect()
+    }
+
+    #[test]
+    fn invalid_dt_frame_preserves_state_and_skips_suspects() {
+        // 无有效基线（dt 不在 [0.5, 120]s）时 has_cpu=false：
+        // 不推进轮播、不写卡顿轨迹、不记录峰值，保留上一轮轮播视图
+        let mut agg = Aggregator::new();
+        let sentinel = RotateCandidate {
+            key: "Sentinel".to_string(),
+            display: "Sentinel 99%".to_string(),
+            cpu: 99.0,
+        };
+        agg.last_rotation = Some(RotationView {
+            current: Some(sentinel.clone()),
+            candidates: vec![sentinel.clone()],
+            font_size: 12.0,
+        });
+        let snap = agg.sample();
+        assert!(!snap.has_cpu);
+        assert!(snap.suspects.is_empty());
+        assert!(agg.suspect_tracks.is_empty());
+        assert!(snap.peak.is_none());
+        let cur = snap.rotation.current.expect("保留上一轮轮播当前项");
+        assert_eq!(cur.key, "Sentinel");
+        assert_eq!(snap.rotation.candidates.len(), 1);
     }
 
     #[test]

@@ -1,7 +1,9 @@
 // 电池状态：ioreg AppleSmartBattery。
 // 仅菜单展开时由后台线程读取并每 30 秒刷新，主线程只读缓存；收起面板后后台线程阻塞等待，不 fork ioreg。
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Default, Clone, Copy)]
 pub struct BatteryInfo {
@@ -48,12 +50,33 @@ pub fn set_active(active: bool) {
     let (lock, cv) = active_signal();
     {
         let mut ctrl = lock.lock().unwrap();
-        ctrl.active = active;
-        if active {
-            ctrl.generation = ctrl.generation.wrapping_add(1);
-            ctrl.no_battery = false;
+        let changed = match (active, ctrl.active) {
+            (false, false) => false,
+            (false, true) => {
+                ctrl.active = false;
+                true
+            }
+            (true, false) => {
+                ctrl.active = true;
+                ctrl.generation = ctrl.generation.wrapping_add(1);
+                ctrl.no_battery = false;
+                true
+            }
+            // 已处于激活态：只有上次探测无电池时才重新激活一次；
+            // 无关设置变更重复调用不再递增 generation/fork ioreg
+            (true, true) => {
+                if ctrl.no_battery {
+                    ctrl.no_battery = false;
+                    ctrl.generation = ctrl.generation.wrapping_add(1);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if changed {
+            cv.notify_all();
         }
-        cv.notify_all();
     }
     if active {
         REFRESHER_STARTED.get_or_init(|| {
@@ -75,9 +98,12 @@ fn refresher_loop() {
         let info = read_fresh();
         *cache().lock().unwrap() = info;
         if !info.valid {
-            // 无电池：标记并回到 Condvar 等待下次激活/展开，避免台式机空转 fork
+            // 无电池/读取失败：仅当本轮激活仍有效时标记，避免吞掉期间的新激活请求；
+            // 随后回到 Condvar 等待下次激活/展开，避免台式机空转 fork
             let mut ctrl = lock.lock().unwrap();
-            ctrl.no_battery = true;
+            if ctrl.active && ctrl.generation == generation {
+                ctrl.no_battery = true;
+            }
             continue;
         }
         loop {
@@ -86,28 +112,58 @@ fn refresher_loop() {
                     !c.should_wait() && c.generation == generation
                 })
                 .unwrap();
-            if ctrl.should_wait() || ctrl.generation != generation {
+            let stop = ctrl.should_wait() || ctrl.generation != generation;
+            // 必须显式释放 guard：fork ioreg 期间持锁会阻塞主线程的 set_active
+            drop(ctrl);
+            if stop {
                 break;
             }
             let info = read_fresh();
             *cache().lock().unwrap() = info;
             if !info.valid {
                 let mut ctrl = lock.lock().unwrap();
-                ctrl.no_battery = true;
+                if ctrl.active && ctrl.generation == generation {
+                    ctrl.no_battery = true;
+                }
                 break;
             }
         }
     }
 }
 
+const IOREG_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn read_fresh() -> BatteryInfo {
-    let out = match std::process::Command::new("/usr/sbin/ioreg")
+    let mut child = match Command::new("/usr/sbin/ioreg")
         .args(["-r", "-c", "AppleSmartBattery"])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
     {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Ok(c) => c,
         Err(_) => return BatteryInfo::default(),
     };
+    let deadline = Instant::now() + IOREG_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return BatteryInfo::default();
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        if stdout.read_to_string(&mut out).is_err() {
+            return BatteryInfo::default();
+        }
+    }
     parse_ioreg(&out)
 }
 
@@ -137,9 +193,9 @@ fn parse_ioreg(out: &str) -> BatteryInfo {
         max.saturating_mul(100).checked_div(design).unwrap_or(100)
     })
     .min(100) as u32;
-    let cycles = get("CycleCount").unwrap_or(0) as u32;
-    // Temperature 单位是 1/100 °C
-    let temp = get("Temperature").unwrap_or(0) as f64 / 100.0;
+    let cycles = get("CycleCount").unwrap_or(0).min(u32::MAX as u64) as u32;
+    // Temperature 单位是 1/100 °C；外部输出夹到 0..=200°C，避免异常值直接进菜单
+    let temp = get("Temperature").unwrap_or(0).min(20_000) as f64 / 100.0;
     let external = out.contains("\"ExternalConnected\" = Yes");
     BatteryInfo {
         percent,
@@ -255,10 +311,14 @@ mod tests {
           \"CurrentCapacity\" = 500
           \"AppleRawMaxCapacity\" = 99999
           \"DesignCapacity\" = 1000
+          \"CycleCount\" = 9999999999
+          \"Temperature\" = 999999
 ";
         let info = parse_ioreg(sample);
         assert_eq!(info.percent, 100);
         assert_eq!(info.max_capacity, 100);
+        assert_eq!(info.cycles, u32::MAX);
+        assert_eq!(info.temp_c, 200.0);
     }
 
     #[test]

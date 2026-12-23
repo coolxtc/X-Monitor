@@ -62,16 +62,16 @@ struct AppState {
     last_snap: Option<sampler::Snapshot>, // 缓存最近一次采样，供点击排序立即重排
     status_item: usize,
     timer: usize,
-    last_title: String,   // 当前状态栏文字（未变时跳过 setAttributedTitle）
-    last_font_size: f64,  // 与 last_title 对应的字号（文字相同但字号变化也要刷新）
-    last_tooltip: String, // 当前悬停提示（未变时跳过 setToolTip:）
-    last_width: f64,      // 当前状态栏项宽度（「仅圆点」模式会收窄）
-    idle_ticks: u32,      // 自适应降频：空闲连续计数（5s→10s）
-    startup_frames: u8,   // 启动补采计数：首帧后 1s 再采一帧，尽快建立 CPU 基线
-    menu_open: bool,      // 菜单是否展开：展开时随每次采样原地更新菜单项，关闭时跳过重建
-    submenu_open: u32,    // 展开中的详情/设置子菜单数量：>0 时冻结行序与禁用排序
+    last_title: String,    // 当前状态栏文字（未变时跳过 setAttributedTitle）
+    last_font_size: f64,   // 与 last_title 对应的字号（文字相同但字号变化也要刷新）
+    last_tooltip: String,  // 当前悬停提示（未变时跳过 setToolTip:）
+    last_width: f64,       // 当前状态栏项宽度（「仅圆点」模式会收窄）
+    idle_ticks: u32,       // 自适应降频：空闲连续计数（5s→10s）
+    menu_lang: i18n::Lang, // 当前主菜单文案语言（仅变化时重建主菜单）
+    menu_open: bool,       // 菜单是否展开：展开时随每次采样原地更新菜单项，关闭时跳过重建
+    submenu_open: u32,     // 展开中的详情/设置子菜单数量：>0 时冻结行序与禁用排序
     frozen_order: Option<Vec<String>>, // 仅在 submenu_open>0 时冻结的应用行序
-    menu_has_data: bool,  // 菜单里是否已写入过含 CPU 数据的快照（首轮基线全 0，需补一次刷新）
+    menu_has_data: bool,   // 菜单里是否已写入过含 CPU 数据的快照（首轮基线全 0，需补一次刷新）
     alert: alert::AlertState, // 高负载通知状态机（默认关闭，连续超限才通知）
     leak: leak::LeakWatch, // 内存泄漏观察哨（默认关闭，纯内存窗口）
     last_sample_at: Instant, // 上次采样时刻，用于点开菜单时判断是否需要补采
@@ -178,13 +178,15 @@ fn warm_snap(snap: &sampler::Snapshot) {
     appmeta::schedule_warm(&bundles, cfg.lang, cfg.icon_style, cfg.show_app_icons);
 }
 
-// 展开主菜单后立即刷新：距上次采样超过 2s 时补采一帧，否则先用最近快照原地更新
+// 展开主菜单时优先用缓存快照原地更新，避免在菜单 tracking 期间同步跑完整采样；
+// 仅当快照缺失或距上次采样超过 15s（睡眠唤醒/长时间无采样）才同步补采一帧，
+// 网络/电池等新鲜数据由紧随其后的 1.2s 定时 tick 补齐。
 fn refresh_on_menu_open(state: &mut AppState) {
     // 磁盘健康数据低频刷新（5 分钟 TTL），存储面板隐藏时不 fork diskutil
     if config::settings().show_storage {
-        crate::storage::refresh_health(false);
+        crate::storage::refresh_health();
     }
-    if state.last_sample_at.elapsed() >= Duration::from_secs(2) {
+    if state.last_snap.is_none() || state.last_sample_at.elapsed() >= Duration::from_secs(15) {
         tick(state);
     } else {
         let AppState {
@@ -206,7 +208,7 @@ fn refresh_on_menu_open(state: &mut AppState) {
     }
 }
 
-// 执行一轮采样，刷新状态栏标题与菜单（仅展开时），返回本轮总 CPU 用于降频判断
+// 执行一轮采样，刷新状态栏标题与菜单（仅展开时），返回整机 CPU%（0..100）用于降频判断
 fn tick(state: &mut AppState) -> f64 {
     appmeta::begin_frame();
     let now = Instant::now();
@@ -230,8 +232,6 @@ fn tick(state: &mut AppState) -> f64 {
     let (title, font_size) = snap.title_size();
     let width = snap.status_width();
     let tooltip = snap.tooltip_text();
-    let total_cpu: f64 = snap.apps.iter().map(|a| a.cpu).sum::<f64>()
-        + snap.system.as_ref().map(|s| s.cpu).unwrap_or(0.0);
     if !state.menu_builder.has_menu() {
         let menu = state.menu_builder.build(&snap);
         call1(item, sel("setMenu:"), menu);
@@ -250,10 +250,8 @@ fn tick(state: &mut AppState) -> f64 {
     let settings = snap.settings;
     let mem_state = snap.mem.pressure_state;
     let mem_free = snap.mem.pressure_free;
-    let top_cpu_app = top_app_by(&snap, |a| a.cpu, settings.lang);
-    let top_mem_app = top_app_by(&snap, |a| a.mem_kb as f64, settings.lang);
     // 内存泄漏观察哨（默认关闭）：纯内存滚动窗口，不落盘；直接以 &str 引用快照，不克隆应用名
-    let leak_event = if config::leak_alert_enabled() && has_cpu {
+    let leak_event = if snap.settings.leak_alert && has_cpu {
         let samples: Vec<(&str, u64)> = snap
             .apps
             .iter()
@@ -264,32 +262,43 @@ fn tick(state: &mut AppState) -> f64 {
         state.leak.reset();
         None
     };
+    // 高负载通知（默认关闭）：阈值/连续次数/冷却可配，正文点名最高应用；
+    // 仅在真正触发时才查找最高应用，关闭时零额外遍历与分配
+    let alert_body = if settings.alert_enabled && has_cpu {
+        let cfg = config::alert_config_from(settings);
+        state
+            .alert
+            .observe_with(sys_cpu, mem_state, now, cfg)
+            .map(|kind| match kind {
+                alert::AlertKind::Cpu => {
+                    let top = top_app_by(&snap, |a| a.cpu, settings.lang);
+                    tr(settings.lang, Msg::AlertCpu)
+                        .replace("{t}", &format!("{:.0}", cfg.cpu_threshold))
+                        .replace("{s}", &cfg.streak.to_string())
+                        .replace("{v}", &format!("{:.1}", sys_cpu))
+                        .replace("{app}", &top)
+                }
+                alert::AlertKind::Memory => {
+                    let top = top_app_by(&snap, |a| a.mem_kb as f64, settings.lang);
+                    tr(settings.lang, Msg::AlertMem)
+                        .replace(
+                            "{v}",
+                            meminfo::level_name(mem_state, mem_free, settings.lang),
+                        )
+                        .replace("{app}", &top)
+                }
+            })
+    } else {
+        state.alert.reset();
+        None
+    };
     // 缓存本次采样：点击表头排序时用它立即重排刷新
     state.last_snap = Some(snap);
 
     apply_status(state, &title, font_size, width, &tooltip, sys_cpu);
 
-    // 高负载通知（默认关闭）：阈值/连续次数/冷却可配，正文点名最高应用
-    if settings.alert_enabled && has_cpu {
-        let cfg = config::alert_config();
-        if let Some(kind) = state.alert.observe_with(sys_cpu, mem_state, now, cfg) {
-            let body = match kind {
-                alert::AlertKind::Cpu => tr(settings.lang, Msg::AlertCpu)
-                    .replace("{t}", &format!("{:.0}", cfg.cpu_threshold))
-                    .replace("{s}", &cfg.streak.to_string())
-                    .replace("{v}", &format!("{:.1}", sys_cpu))
-                    .replace("{app}", &top_cpu_app),
-                alert::AlertKind::Memory => tr(settings.lang, Msg::AlertMem)
-                    .replace(
-                        "{v}",
-                        meminfo::level_name(mem_state, mem_free, settings.lang),
-                    )
-                    .replace("{app}", &top_mem_app),
-            };
-            let _ = notify::send("X-Monitor", &body);
-        }
-    } else {
-        state.alert.reset();
+    if let Some(body) = alert_body {
+        let _ = notify::send("X-Monitor", &body);
     }
 
     // 内存泄漏观察哨：通知在状态栏刷新后统一发出
@@ -301,7 +310,7 @@ fn tick(state: &mut AppState) -> f64 {
             .replace("{app}", &ev.app);
         let _ = notify::send("X-Monitor", &body);
     }
-    total_cpu
+    sys_cpu
 }
 
 // 设置变更回调（menu.rs settings_action）：延迟到下一轮 runloop 再重建菜单，
@@ -355,7 +364,21 @@ fn apply_settings() {
             Some(s) => s,
             None => return,
         };
-        snap.settings = settings;
+        // 按新设置原地重算显示名/看板开关字段，避免切语言后残留旧文案
+        snap.relocalize(settings);
+        snap.batt = if settings.show_battery {
+            battery::read()
+        } else {
+            Default::default()
+        };
+        snap.storage = if settings.show_storage {
+            crate::storage::read()
+        } else {
+            Default::default()
+        };
+        if settings.show_storage {
+            crate::storage::refresh_health();
+        }
         if state.submenu_open > 0 {
             if let Some(order) = &state.frozen_order {
                 sampler::apply_app_order(&mut snap.apps, order);
@@ -373,8 +396,12 @@ fn apply_settings() {
         let sys_cpu = snap.sys_cpu;
         apply_status(state, &title, font_size, width, &tooltip, sys_cpu);
         state.menu_has_data = has_cpu;
-        schedule_next_fire(state, idle_interval(state));
-        objc::setup_main_menu(settings.lang);
+        // 设置变更后短延迟补采一帧，让新增/切换的数据源（合计、卡顿、语言等）尽快对齐
+        schedule_next_fire(state, 1.0);
+        if state.menu_lang != settings.lang {
+            state.menu_lang = settings.lang;
+            objc::setup_main_menu(settings.lang);
+        }
         appmeta::schedule_warm(
             &bundles,
             settings.lang,
@@ -382,14 +409,6 @@ fn apply_settings() {
             settings.show_app_icons,
         );
     });
-}
-
-fn rate_text(bytes_per_sec: f64) -> String {
-    if bytes_per_sec >= 1.0 {
-        sampler::human_rate(bytes_per_sec)
-    } else {
-        "-".to_string()
-    }
 }
 
 // 按指定指标取最高应用名；系统/后台更高时单独标注，供点名通知使用
@@ -410,13 +429,7 @@ fn top_app_by(
     let sys = snap.system.as_ref().map(metric).unwrap_or(0.0);
     match top {
         Some((name, v)) if v >= sys && v > 0.0 => name.to_string(),
-        _ if sys > 0.0 => {
-            if lang == i18n::Lang::Zh {
-                "系统/后台".to_string()
-            } else {
-                "System/Background".to_string()
-            }
-        }
+        _ if sys > 0.0 => tr(lang, Msg::SystemBackground).to_string(),
         _ => "-".to_string(),
     }
 }
@@ -430,8 +443,8 @@ fn app_details_with_path(app: &sampler::AppStat, main_path: &str) -> String {
         app.cpu,
         sampler::human_mem(app.mem_kb),
         app.count,
-        rate_text(app.net_rate()),
-        rate_text(app.disk_rate()),
+        sampler::rate_cell(app.net_rate()),
+        sampler::rate_cell(app.disk_rate()),
     );
     if app.main_pid > 1 {
         out.push_str(&format!("  PID {}", app.main_pid));
@@ -497,11 +510,25 @@ pub(crate) fn verify_quit_target(pid: i32, expected_name: &str) -> bool {
     })
 }
 
-fn idle_interval(state: &AppState) -> f64 {
-    if state.idle_ticks >= 3 {
-        10.0
+// 自适应降频：整机 CPU%（0..100，host_statistics 口径）连续 3 次低于 5% → 10s 采样
+const IDLE_CPU_THRESHOLD: f64 = 5.0;
+const IDLE_CONFIRM_TICKS: u32 = 3;
+const ACTIVE_INTERVAL: f64 = 5.0;
+const IDLE_INTERVAL_SECS: f64 = 10.0;
+
+fn next_idle_ticks(idle_ticks: u32, sys_cpu: f64) -> u32 {
+    if sys_cpu < IDLE_CPU_THRESHOLD {
+        (idle_ticks + 1).min(IDLE_CONFIRM_TICKS)
     } else {
-        5.0
+        0
+    }
+}
+
+fn idle_interval_secs(idle_ticks: u32) -> f64 {
+    if idle_ticks >= IDLE_CONFIRM_TICKS {
+        IDLE_INTERVAL_SECS
+    } else {
+        ACTIVE_INTERVAL
     }
 }
 
@@ -550,23 +577,11 @@ unsafe extern "C" fn timer_callback(_timer: CFRunLoopTimerRef, _info: *mut c_voi
         if state.status_item == 0 {
             return;
         }
-        let total_cpu = tick(state);
+        let sys_cpu = tick(state);
 
-        // 自适应降频：CPU 总量 <5% 连续 3 次 → 10s；有负载 → 5s
-        if total_cpu < 5.0 {
-            state.idle_ticks = (state.idle_ticks + 1).min(3);
-        } else {
-            state.idle_ticks = 0;
-        }
-        // 启动首帧后 1s 补采一帧，2s 内建立真实 CPU 基线，之后回到 5s/10s 节奏
-        if state.startup_frames < 2 {
-            state.startup_frames += 1;
-            if state.startup_frames == 1 {
-                schedule_next_fire(state, 1.0);
-                return;
-            }
-        }
-        schedule_next_fire(state, idle_interval(state));
+        // 自适应降频：整机 CPU%（0..100）连续 3 次 <5% → 10s；有负载 → 5s
+        state.idle_ticks = next_idle_ticks(state.idle_ticks, sys_cpu);
+        schedule_next_fire(state, idle_interval_secs(state.idle_ticks));
     });
 }
 
@@ -692,7 +707,7 @@ fn main() {
                 last_tooltip: String::new(),
                 last_width: 0.0,
                 idle_ticks: 0,
-                startup_frames: 0,
+                menu_lang: config::settings().lang,
                 menu_open: false,
                 submenu_open: 0,
                 frozen_order: None,
@@ -778,5 +793,18 @@ mod tests {
             ..app
         };
         assert!(!app_details_with_path(&no_pid, "").contains("PID"));
+    }
+
+    #[test]
+    fn idle_threshold_uses_machine_cpu_percent() {
+        // 整机 0..100 口径：<5% 计空闲，达到 5% 立即清零
+        assert_eq!(next_idle_ticks(0, 4.9), 1);
+        assert_eq!(next_idle_ticks(2, 0.0), 3);
+        assert_eq!(next_idle_ticks(3, 4.9), 3);
+        assert_eq!(next_idle_ticks(3, 5.0), 0);
+        assert_eq!(next_idle_ticks(2, 55.3), 0);
+        assert_eq!(idle_interval_secs(0), 5.0);
+        assert_eq!(idle_interval_secs(2), 5.0);
+        assert_eq!(idle_interval_secs(3), 10.0);
     }
 }

@@ -96,7 +96,11 @@ macro_rules! msg_send {
 
 // 返回 autoreleased NSString（调用方需处于 AutoreleasePool 内）
 pub fn str_to_ns(s: &str) -> Id {
-    let c = std::ffi::CString::new(s).unwrap();
+    // 外部字符串可能含内层 NUL；替换为空而不是在 release 构建下 abort
+    let c = match std::ffi::CString::new(s) {
+        Ok(c) => c,
+        Err(_) => std::ffi::CString::new(s.replace('\0', "")).unwrap_or_default(),
+    };
     msg_send!(
         unsafe extern "C" fn(Id, Sel, *const c_char) -> Id,
         class_c(c"NSString"),
@@ -257,35 +261,74 @@ fn measure_at_size(text: &str, size: f64) -> f64 {
 // 按文本实测宽度在 [MIN, MAX] 内选字号：取能让整段文本放下的最大字号。
 // 短文本（五六个字符）长到 MAX 有效利用固定宽度；长文本逐步缩到 MIN 尽量多显示字；
 // 连 MIN 都放不下时返回 MIN，由 truncate_status_name_at 在 MIN 字号下截断加省略号。
+// 状态栏测量缓存：单条上次命中，文本/字号未变时跳过重复排版测量
+static FIT_FONT_LAST: OnceLock<Mutex<Option<(String, f64)>>> = OnceLock::new();
+static TRUNC_STATUS_LAST: OnceLock<Mutex<Option<TruncCacheEntry>>> = OnceLock::new();
+
+// 状态栏截断单项缓存：输入 (name, suffix, size_bits) 命中时直接返回上次结果
+struct TruncCacheEntry {
+    name: String,
+    suffix: String,
+    size_bits: u64,
+    out: String,
+}
+static ROTATE_FONT_LAST: OnceLock<Mutex<Option<(String, f64)>>> = OnceLock::new();
+
 pub fn fit_font_size(text: &str) -> f64 {
+    let cache = FIT_FONT_LAST.get_or_init(|| Mutex::new(None));
+    if let Some((cached_text, size)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if cached_text == text {
+            return *size;
+        }
+    }
     let budget = status_text_budget();
     let (min, max) = (
         crate::layout::STATUS_FONT_SIZE_MIN,
         crate::layout::STATUS_FONT_SIZE_MAX,
     );
-    if measure_at_size(text, max) <= budget {
-        return max;
-    }
-    if measure_at_size(text, min) > budget {
-        return min;
-    }
-    // 宽度随字号单调递增，二分到 0.01pt 精度（文本宽度与字号近似线性）
-    let mut lo = min;
-    let mut hi = max;
-    for _ in 0..12 {
-        let mid = (lo + hi) / 2.0;
-        if measure_at_size(text, mid) <= budget {
-            lo = mid;
-        } else {
-            hi = mid;
+    let size = if measure_at_size(text, max) <= budget {
+        max
+    } else if measure_at_size(text, min) > budget {
+        min
+    } else {
+        // 宽度随字号单调递增，二分到 0.01pt 精度（文本宽度与字号近似线性）
+        let mut lo = min;
+        let mut hi = max;
+        for _ in 0..12 {
+            let mid = (lo + hi) / 2.0;
+            if measure_at_size(text, mid) <= budget {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
         }
-    }
-    lo
+        lo
+    };
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((text.to_string(), size));
+    size
 }
 
 // 按真实字形宽截断应用名：整名在给定字号下放得下原样返回，否则取最长可容纳前缀
 // + 「…」+ suffix。比例字体下不按字符格估算，避免窄字符浪费预算、宽字符溢出。
 pub fn truncate_status_name_at(name: &str, suffix: &str, size: f64) -> String {
+    let size_bits = size.to_bits();
+    let cache = TRUNC_STATUS_LAST.get_or_init(|| Mutex::new(None));
+    if let Some(e) = cache.lock().unwrap_or_else(|err| err.into_inner()).as_ref() {
+        if e.name == name && e.suffix == suffix && e.size_bits == size_bits {
+            return e.out.clone();
+        }
+    }
+    let out = truncate_status_name_uncached(name, suffix, size);
+    *cache.lock().unwrap_or_else(|err| err.into_inner()) = Some(TruncCacheEntry {
+        name: name.to_string(),
+        suffix: suffix.to_string(),
+        size_bits,
+        out: out.clone(),
+    });
+    out
+}
+
+fn truncate_status_name_uncached(name: &str, suffix: &str, size: f64) -> String {
     let _pool = AutoreleasePool::new();
     let full = format!("{name}{suffix}");
     let font = status_font(size);
@@ -317,6 +360,22 @@ pub fn truncate_status_name_at(name: &str, suffix: &str, size: f64) -> String {
 // 按名字选整 pt 档位（11..=13），按最坏后缀「 100%」测宽，
 // 让该应用名顶满固定宽度；同一应用字号恒定，不受其他候选牵连。
 pub fn fit_rotation_font_size(names: &[&str]) -> f64 {
+    // 实际调用只传当前展示项单个名字：命中同一名字缓存后跳过逐档字号测量
+    if names.len() == 1 {
+        let cache = ROTATE_FONT_LAST.get_or_init(|| Mutex::new(None));
+        if let Some((cached, size)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if cached == names[0] {
+                return *size;
+            }
+        }
+        let size = fit_rotation_font_size_uncached(names);
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((names[0].to_string(), size));
+        return size;
+    }
+    fit_rotation_font_size_uncached(names)
+}
+
+fn fit_rotation_font_size_uncached(names: &[&str]) -> f64 {
     let _pool = AutoreleasePool::new();
     let budget = status_text_budget();
     for size in (crate::layout::STATUS_FONT_SIZE_MIN as u8
@@ -651,7 +710,7 @@ fn truncate_menu_text_uncached(text: &str, max_width: f64, size: f64) -> String 
 }
 
 // 按 (文本, max_width, size) 缓存截断结果，避免菜单展开时逐行重复建池与约 6 次 sizeWithAttributes:
-// 桶键含宽度与字号位，语言/字体变化自动隔离；单桶条目有界，防止内存随进程名无限增长。
+// 桶键含最大宽度与字号位，字号变化自动隔离；语言差异体现为文本内容不同。单桶条目有界。
 const TRUNC_CACHE_MAX: usize = 512;
 type TruncBucket = HashMap<Box<str>, String>;
 type TruncCache = HashMap<(u64, u64), TruncBucket>;
@@ -846,13 +905,14 @@ pub fn set_app_title(item: Id, text: &str, size: f64, icon: Option<Id>, warn: bo
         // 前面的进度条含多字节字符（如 ▰），不能直接拿 UTF-8 字节偏移
         if let Some(pos) = text.find('\t') {
             let insert_at = text[..pos].encode_utf16().count() as u64 + 1;
-            let attachment = call0(class("NSTextAttachment"), sel("new")); // autoreleased
+            let attachment = call0(class("NSTextAttachment"), sel("new")); // +1
             call1(attachment, sel("setImage:"), icon);
             let icon_str = call1(
                 class("NSAttributedString"),
                 sel("attributedStringWithAttachment:"),
                 attachment,
             );
+            release(attachment); // attributedString 已 retain，释放 new 的 +1 避免每次渲染泄漏
             let gap_str = call2(
                 call0(class_c(c"NSAttributedString"), sel_c(c"alloc")),
                 sel_c(c"initWithString:attributes:"),

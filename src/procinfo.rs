@@ -54,7 +54,6 @@ struct ProcTaskInfo {
 /// 进程级累积指标；计数类字段由 i32 转 u64（先转 u32 避免符号扩展）。
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TaskInfo {
-    pub faults: u64,     // pti_faults，页面错误数
     pub pageins: u64,    // pti_pageins，实际换入页数
     pub csw: u64,        // pti_csw，上下文切换次数
     pub threadnum: u64,  // pti_threadnum，线程总数
@@ -83,7 +82,6 @@ pub fn read_task_info(pid: i32) -> Option<TaskInfo> {
         return None;
     }
     Some(TaskInfo {
-        faults: wide(info.pti_faults),
         pageins: wide(info.pti_pageins),
         csw: wide(info.pti_csw),
         threadnum: wide(info.pti_threadnum),

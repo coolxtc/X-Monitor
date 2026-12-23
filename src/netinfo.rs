@@ -39,21 +39,31 @@ fn is_active() -> bool {
     *active_signal().0.lock().unwrap()
 }
 
-pub fn read() -> Arc<NetRates> {
-    // 未激活时返回空表，不启动刷新线程
-    let cache = CACHE.get_or_init(|| Mutex::new(Arc::new(NetRates::new())));
-    cache.lock().unwrap().clone()
+fn cache_cell() -> &'static Mutex<Arc<NetRates>> {
+    CACHE.get_or_init(|| Mutex::new(Arc::new(NetRates::new())))
 }
 
-// 菜单展开/收起时启停采集；epoch 递增使旧基线失效，避免跨关闭期算错速率
+pub fn read() -> Arc<NetRates> {
+    // 未激活时返回空表，不启动刷新线程
+    cache_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+// 菜单展开/收起时启停采集；epoch 递增使旧基线失效，避免跨关闭期算错速率。
+// 关闭时在 ACTIVE 锁内发布空表，与 publish_for_epoch 串行化，防止旧速率写回缓存
 pub fn set_active(active: bool) {
     let (lock, cv) = active_signal();
-    *lock.lock().unwrap() = active;
-    cv.notify_all();
-    if active {
-        EPOCH.fetch_add(1, Ordering::Relaxed);
-    } else {
-        publish(NetRates::new());
+    {
+        let mut guard = lock.lock().unwrap();
+        *guard = active;
+        if active {
+            EPOCH.fetch_add(1, Ordering::Relaxed);
+        } else {
+            *cache_cell().lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(NetRates::new());
+        }
+        cv.notify_all();
     }
     unsafe { xm_netstat_set_active(active) };
     if active {
@@ -91,7 +101,7 @@ fn refresher_loop() {
             }
             let cur = snapshot(&mut buf);
             let now = Instant::now();
-            publish(compute_rates(&prev, prev_at, &cur, now));
+            publish_for_epoch(compute_rates(&prev, prev_at, &cur, now), epoch);
             prev = cur;
             prev_at = now;
         }
@@ -104,12 +114,14 @@ fn snapshot(buf: &mut [NetEntry]) -> NetBytes {
     buf[..n].iter().map(|e| (e.pid, (e.rx, e.tx))).collect()
 }
 
-fn publish(rates: NetRates) {
-    if let Some(c) = CACHE.get() {
-        if let Ok(mut guard) = c.lock() {
-            *guard = Arc::new(rates);
-        }
+// 仅当采集仍处于同一激活代号时发布；锁顺序固定 ACTIVE → CACHE（与 set_active 一致）
+fn publish_for_epoch(rates: NetRates, epoch: u64) {
+    let (lock, _) = active_signal();
+    let active = lock.lock().unwrap();
+    if !*active || EPOCH.load(Ordering::Relaxed) != epoch {
+        return;
     }
+    *cache_cell().lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(rates);
 }
 
 // 用相邻两次快照的真实时间间隔算每个 pid 的速率；无基线、计数器回退或窗口过小则跳过
