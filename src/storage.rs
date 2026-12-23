@@ -1,14 +1,20 @@
 // 存储状态：容量用 statfs 数据卷 /System/Volumes/Data（失败回退根卷 /），纯 FFI；
-// 健康信息（S.M.A.R.T. / 寿命消耗 / 通电时长 / 设备型号）来自低频 diskutil -plist 缓存，
-// 仅在菜单展开时刷新（5 分钟 TTL），不在 5s/10s 采样主循环里 fork。
+// 健康信息（S.M.A.R.T. / 寿命消耗 / 通电时长）来自低频 diskutil -plist 缓存，
+// 主线程只读缓存；TTL 过期时由后台线程 stale-while-revalidate 刷新（5 分钟 TTL），
+// 不在 5s/10s 采样主循环或菜单展开回调里同步 fork。
 // 注意：链接的是 legacy `statfs` ABI（i16/i16 开头 + 8 字节 long 字段），不是 INODE64 新布局。
 // 缓冲区按 legacy struct statfs 完整大小 2168 字节分配，不依赖当前内核实际写入长度；
 // 改动布局前先对照 /usr/include/sys/mount.h 实测 sizeof/offset。
 use std::ffi::c_void;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const HEALTH_TTL: Duration = Duration::from_secs(300);
+const HEALTH_RETRY_TTL: Duration = Duration::from_secs(20); // 探测失败后的短负 TTL，避免反复 fork
+const DISKUTIL_TIMEOUT: Duration = Duration::from_secs(5);
+const DATA_VOLUME: &str = "/System/Volumes/Data";
 
 const STATFS_LEGACY_SIZE: usize = 2168;
 const STATFS_FIELDS_SIZE: usize = 64; // 到 f_ffree 结束（含对齐）
@@ -90,54 +96,173 @@ pub fn read() -> StorageInfo {
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct HealthInfo {
     pub smart: Option<String>,
-    pub solid_state: Option<bool>,
     pub wear_pct: Option<i64>,
     pub power_on_hours: Option<i64>,
 }
 
-static HEALTH: OnceLock<Mutex<(Option<HealthInfo>, Option<Instant>)>> = OnceLock::new();
-
-pub fn health() -> HealthInfo {
-    HEALTH
-        .get_or_init(|| Mutex::new((None, None)))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .0
-        .clone()
-        .unwrap_or_default()
+// 成功结果（含时刻）与失败时刻分开保存：失败不覆盖上次成功值，也不会锁 300s
+#[derive(Default)]
+struct HealthCache {
+    last_ok: Option<(Instant, HealthInfo)>,
+    last_fail_at: Option<Instant>,
+    in_flight: bool,
 }
 
-// 菜单展开时调用；TTL 内不重复 fork diskutil
-pub fn refresh_health(force: bool) {
-    let cell = HEALTH.get_or_init(|| Mutex::new((None, None)));
-    {
-        let guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-        if !force {
-            if let (Some(_), Some(at)) = &*guard {
-                if at.elapsed() < HEALTH_TTL {
-                    return;
-                }
+impl HealthCache {
+    fn needs_refresh(&self, force: bool, now: Instant) -> bool {
+        if self.in_flight {
+            return false;
+        }
+        if force {
+            return true;
+        }
+        // 上次成功值仍在 TTL 内则直接命中
+        if self
+            .last_ok
+            .as_ref()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) < HEALTH_TTL)
+        {
+            return false;
+        }
+        // 最近一次探测刚失败：仅短负 TTL 内抑制重试，不缓存 300s
+        !self
+            .last_fail_at
+            .is_some_and(|at| now.saturating_duration_since(at) < HEALTH_RETRY_TTL)
+    }
+
+    fn claim_refresh(&mut self, force: bool, now: Instant) -> bool {
+        if !self.needs_refresh(force, now) {
+            return false;
+        }
+        self.in_flight = true;
+        true
+    }
+
+    fn finish_refresh(&mut self, result: Option<HealthInfo>, now: Instant) {
+        self.in_flight = false;
+        match result {
+            Some(info) => {
+                self.last_ok = Some((now, info));
+                self.last_fail_at = None;
             }
+            None => self.last_fail_at = Some(now),
         }
     }
-    let info = probe_health();
+
+    fn snapshot(&self) -> HealthInfo {
+        self.last_ok
+            .as_ref()
+            .map(|(_, info)| info.clone())
+            .unwrap_or_default()
+    }
+}
+
+static HEALTH: OnceLock<Mutex<HealthCache>> = OnceLock::new();
+
+fn health_cell() -> &'static Mutex<HealthCache> {
+    HEALTH.get_or_init(|| Mutex::new(HealthCache::default()))
+}
+
+pub fn health() -> HealthInfo {
+    health_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .snapshot()
+}
+
+// 菜单展开时调用；主线程只读缓存，TTL 过期时触发后台 stale-while-revalidate，
+// in_flight 合并并发请求防惊群
+pub fn refresh_health(force: bool) {
+    let cell = health_cell();
+    let claimed = {
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        guard.claim_refresh(force, Instant::now())
+    };
+    if !claimed {
+        return;
+    }
+    std::thread::spawn(move || {
+        let result = probe_health();
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        guard.finish_refresh(result, Instant::now());
+    });
+}
+
+// 纯逻辑驱动（时钟与探测函数可注入），与 refresh_health 共用 claim/finish 状态机
+#[cfg(test)]
+fn refresh_with<P>(cell: &Mutex<HealthCache>, force: bool, now: Instant, probe: P) -> bool
+where
+    P: FnOnce() -> Option<HealthInfo>,
+{
+    let claimed = {
+        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+        guard.claim_refresh(force, now)
+    };
+    if !claimed {
+        return false;
+    }
+    let result = probe();
     let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = (Some(info), Some(Instant::now()));
+    guard.finish_refresh(result, now);
+    true
+}
+
+// 仅允许固定数据卷路径或 diskN 整盘标识作为 diskutil 参数，拒绝 plist 中的任意字符串
+fn is_disk_target(target: &str) -> bool {
+    if target == DATA_VOLUME {
+        return true;
+    }
+    target
+        .strip_prefix("disk")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn run_diskutil_plist(target: &str) -> crate::objc::Id {
-    match std::process::Command::new("/usr/sbin/diskutil")
+    if !is_disk_target(target) {
+        return std::ptr::null_mut();
+    }
+    let mut child = match Command::new("/usr/sbin/diskutil")
         .args(["info", "-plist", target])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
     {
-        Ok(out) if out.status.success() => crate::objc::plist_dict_from_bytes(&out.stdout),
-        _ => std::ptr::null_mut(),
+        Ok(c) => c,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let deadline = Instant::now() + DISKUTIL_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return std::ptr::null_mut();
+                }
+                let mut out = Vec::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    if stdout.read_to_end(&mut out).is_err() {
+                        return std::ptr::null_mut();
+                    }
+                }
+                return crate::objc::plist_dict_from_bytes(&out);
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return std::ptr::null_mut();
+            }
+        }
     }
 }
 
 // 从卷定位物理整盘：APFS 容器的 ParentWholeDisk 再往上一层才是物理盘
 fn whole_disk_from_volume(vol: crate::objc::Id) -> Option<String> {
     let first = crate::objc::plist_string(vol, "ParentWholeDisk")?;
+    if !is_disk_target(&first) {
+        return None;
+    }
     let container = run_diskutil_plist(&first);
     if container.is_null() {
         return Some(first);
@@ -145,28 +270,25 @@ fn whole_disk_from_volume(vol: crate::objc::Id) -> Option<String> {
     let parent = crate::objc::plist_string(container, "ParentWholeDisk");
     crate::objc::release(container);
     match parent {
-        Some(p) if p != first => Some(p),
+        Some(p) if p != first && is_disk_target(&p) => Some(p),
         _ => Some(first),
     }
 }
 
-fn probe_health() -> HealthInfo {
-    let vol = run_diskutil_plist("/System/Volumes/Data");
+fn probe_health() -> Option<HealthInfo> {
+    let vol = run_diskutil_plist(DATA_VOLUME);
     if vol.is_null() {
-        return HealthInfo::default();
+        return None;
     }
     let whole = whole_disk_from_volume(vol);
     crate::objc::release(vol);
-    let Some(whole) = whole else {
-        return HealthInfo::default();
-    };
+    let whole = whole?;
     let disk = run_diskutil_plist(&whole);
     if disk.is_null() {
-        return HealthInfo::default();
+        return None;
     }
     let mut info = HealthInfo {
         smart: crate::objc::plist_string(disk, "SMARTStatus"),
-        solid_state: crate::objc::plist_bool(disk, "SolidState"),
         wear_pct: None,
         power_on_hours: None,
     };
@@ -178,7 +300,7 @@ fn probe_health() -> HealthInfo {
         crate::objc::release(smart);
     }
     crate::objc::release(disk);
-    info
+    Some(info)
 }
 
 impl HealthInfo {
@@ -242,6 +364,14 @@ mod tests {
     use super::*;
     use crate::i18n::Lang;
 
+    fn verified() -> HealthInfo {
+        HealthInfo {
+            smart: Some("Verified".to_string()),
+            wear_pct: Some(12),
+            power_on_hours: Some(10733),
+        }
+    }
+
     #[test]
     fn statfs_buffer_covers_legacy_struct() {
         // legacy struct statfs 实测 sizeof 为 2168，缓冲区必须完整覆盖
@@ -280,17 +410,115 @@ mod tests {
 
     #[test]
     fn health_line_renders_smart_and_wear() {
-        let info = HealthInfo {
-            smart: Some("Verified".to_string()),
-            solid_state: Some(true),
-            wear_pct: Some(12),
-            power_on_hours: Some(10733),
-        };
+        let info = verified();
         let zh = info.render_line(Lang::Zh);
         assert_eq!(zh, "健康度: 正常\t寿命消耗: 12%\t通电: 10733 小时");
         let en = info.render_line(Lang::En);
         assert_eq!(en, "Health: Verified\tWear: 12%\tPower on: 10733 h");
         let empty = HealthInfo::default().render_line(Lang::En);
         assert_eq!(empty, "Health: N/A\tN/A\tN/A");
+    }
+
+    #[test]
+    fn disk_target_whitelist_rejects_arbitrary_plist_string() {
+        assert!(is_disk_target(DATA_VOLUME));
+        assert!(is_disk_target("disk0"));
+        assert!(is_disk_target("disk12"));
+        assert!(!is_disk_target(""));
+        assert!(!is_disk_target("disk"));
+        assert!(!is_disk_target("disk0s2"));
+        assert!(!is_disk_target("/dev/disk0"));
+        assert!(!is_disk_target("disk0; rm -rf /"));
+        assert!(!is_disk_target("disk0\n-x"));
+    }
+
+    #[test]
+    fn health_cache_hits_ttl_and_coalesces_in_flight() {
+        let cell = Mutex::new(HealthCache::default());
+        let now = Instant::now();
+        let calls = std::cell::Cell::new(0usize);
+        let ok = || {
+            calls.set(calls.get() + 1);
+            Some(verified())
+        };
+        assert!(refresh_with(&cell, false, now, ok));
+        assert_eq!(cell.lock().unwrap().snapshot(), verified());
+        assert_eq!(calls.get(), 1);
+        // TTL 内不重复探测
+        assert!(!refresh_with(
+            &cell,
+            false,
+            now + HEALTH_TTL - Duration::from_secs(1),
+            ok
+        ));
+        assert_eq!(calls.get(), 1);
+        // force 强制刷新
+        assert!(refresh_with(&cell, true, now + Duration::from_secs(10), ok));
+        assert_eq!(calls.get(), 2);
+        // in_flight 期间合并并发请求
+        cell.lock().unwrap().in_flight = true;
+        assert!(!refresh_with(
+            &cell,
+            true,
+            now + Duration::from_secs(20),
+            ok
+        ));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn health_failure_keeps_stale_ok_and_retries_after_short_negative_ttl() {
+        let cell = Mutex::new(HealthCache::default());
+        let now = Instant::now();
+        assert!(refresh_with(&cell, false, now, || Some(verified())));
+
+        // 探测失败：保留上次成功值，不写 300s 负缓存
+        let fail_at = now + HEALTH_TTL + Duration::from_secs(1);
+        assert!(refresh_with(&cell, false, fail_at, || None));
+        assert_eq!(cell.lock().unwrap().snapshot(), verified());
+        assert!(!refresh_with(
+            &cell,
+            false,
+            fail_at + HEALTH_RETRY_TTL - Duration::from_secs(1),
+            || Some(HealthInfo {
+                smart: Some("Failing".to_string()),
+                ..Default::default()
+            })
+        ));
+
+        // 短负 TTL 过后重试并成功刷新
+        let retry_at = fail_at + HEALTH_RETRY_TTL + Duration::from_secs(1);
+        let updated = HealthInfo {
+            smart: Some("Failing".to_string()),
+            wear_pct: Some(30),
+            power_on_hours: Some(20000),
+        };
+        assert!(refresh_with(&cell, false, retry_at, || Some(
+            updated.clone()
+        )));
+        assert_eq!(cell.lock().unwrap().snapshot(), updated);
+        // 成功后 300s TTL 重新生效
+        assert!(!refresh_with(
+            &cell,
+            false,
+            retry_at + HEALTH_TTL - Duration::from_secs(1),
+            || None
+        ));
+    }
+
+    #[test]
+    fn health_probe_failure_without_prior_success_stays_empty() {
+        let cell = Mutex::new(HealthCache::default());
+        let now = Instant::now();
+        assert!(refresh_with(&cell, false, now, || None));
+        assert_eq!(cell.lock().unwrap().snapshot(), HealthInfo::default());
+        // force 可绕过短负 TTL 立即重试
+        assert!(refresh_with(
+            &cell,
+            true,
+            now + Duration::from_secs(1),
+            || { Some(verified()) }
+        ));
+        assert_eq!(cell.lock().unwrap().snapshot(), verified());
     }
 }

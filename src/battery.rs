@@ -1,5 +1,5 @@
 // 电池状态：ioreg AppleSmartBattery。
-// 仅菜单展开时读取并每 30 秒刷新，收起面板后后台线程阻塞等待，不 fork ioreg。
+// 仅菜单展开时由后台线程读取并每 30 秒刷新，主线程只读缓存；收起面板后后台线程阻塞等待，不 fork ioreg。
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -13,16 +13,25 @@ pub struct BatteryInfo {
     pub valid: bool,
 }
 
-static CACHE: OnceLock<Mutex<BatteryInfo>> = OnceLock::new();
-static ACTIVE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
-static REFRESHER_STARTED: OnceLock<()> = OnceLock::new();
-
-fn active_signal() -> &'static (Mutex<bool>, Condvar) {
-    ACTIVE.get_or_init(|| (Mutex::new(false), Condvar::new()))
+#[derive(Default)]
+struct Control {
+    active: bool,
+    generation: u64,  // 每次 set_active(true) 递增，唤醒后台线程立即刷新一次
+    no_battery: bool, // 探测无电池：回到 Condvar 等待下次激活/展开，避免空转
 }
 
-fn is_active() -> bool {
-    *active_signal().0.lock().unwrap()
+impl Control {
+    fn should_wait(&self) -> bool {
+        !self.active || self.no_battery
+    }
+}
+
+static CACHE: OnceLock<Mutex<BatteryInfo>> = OnceLock::new();
+static ACTIVE: OnceLock<(Mutex<Control>, Condvar)> = OnceLock::new();
+static REFRESHER_STARTED: OnceLock<()> = OnceLock::new();
+
+fn active_signal() -> &'static (Mutex<Control>, Condvar) {
+    ACTIVE.get_or_init(|| (Mutex::new(Control::default()), Condvar::new()))
 }
 
 fn cache() -> &'static Mutex<BatteryInfo> {
@@ -33,15 +42,20 @@ pub fn read() -> BatteryInfo {
     *cache().lock().unwrap()
 }
 
-// 菜单展开时立即同步取一次（单次 ioreg 调用），随后由后台线程每 30 秒更新；
-// 收起时后台线程阻塞在 Condvar，台式机无电池时也不再轮询
+// 菜单展开/收起或设置切换时调用：只更新激活状态并唤醒后台线程立即刷新，主线程不 fork ioreg；
+// 首次激活时启动后台线程（沿用项目既有的缓存 + 后台线程模式）
 pub fn set_active(active: bool) {
     let (lock, cv) = active_signal();
-    *lock.lock().unwrap() = active;
-    cv.notify_all();
+    {
+        let mut ctrl = lock.lock().unwrap();
+        ctrl.active = active;
+        if active {
+            ctrl.generation = ctrl.generation.wrapping_add(1);
+            ctrl.no_battery = false;
+        }
+        cv.notify_all();
+    }
     if active {
-        let info = read_fresh();
-        *cache().lock().unwrap() = info;
         REFRESHER_STARTED.get_or_init(|| {
             std::thread::spawn(refresher_loop);
         });
@@ -51,21 +65,36 @@ pub fn set_active(active: bool) {
 fn refresher_loop() {
     let (lock, cv) = active_signal();
     loop {
-        {
-            let mut active = lock.lock().unwrap();
-            while !*active {
-                active = cv.wait(active).unwrap();
+        let generation = {
+            let mut ctrl = lock.lock().unwrap();
+            while ctrl.should_wait() {
+                ctrl = cv.wait(ctrl).unwrap();
             }
+            ctrl.generation
+        };
+        let info = read_fresh();
+        *cache().lock().unwrap() = info;
+        if !info.valid {
+            // 无电池：标记并回到 Condvar 等待下次激活/展开，避免台式机空转 fork
+            let mut ctrl = lock.lock().unwrap();
+            ctrl.no_battery = true;
+            continue;
         }
-        while is_active() {
-            std::thread::sleep(Duration::from_secs(30));
-            if !is_active() {
+        loop {
+            let (ctrl, _) = cv
+                .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(30), |c| {
+                    !c.should_wait() && c.generation == generation
+                })
+                .unwrap();
+            if ctrl.should_wait() || ctrl.generation != generation {
                 break;
             }
             let info = read_fresh();
             *cache().lock().unwrap() = info;
             if !info.valid {
-                break; // 无电池：等下次展开菜单再试，避免台式机空转 fork
+                let mut ctrl = lock.lock().unwrap();
+                ctrl.no_battery = true;
+                break;
             }
         }
     }
@@ -94,15 +123,20 @@ fn parse_ioreg(out: &str) -> BatteryInfo {
     let current = get("CurrentCapacity").unwrap_or(0);
     let max = get("MaxCapacity").unwrap_or(0);
     let design = get("DesignCapacity").unwrap_or(0);
-    let percent = current.saturating_mul(100).checked_div(max).unwrap_or(0) as u32;
+    let percent = current
+        .saturating_mul(100)
+        .checked_div(max)
+        .unwrap_or(0)
+        .min(100) as u32;
     // Apple Silicon 上 MaxCapacity 已是 0–100 的百分比（DesignCapacity 仍是 mAh），
     // 需改用 AppleRawMaxCapacity / DesignCapacity 计算最大容量；x86 沿用原公式
     let raw = get("AppleRawMaxCapacity").unwrap_or(0);
-    let max_capacity = if max <= 100 && raw > 0 && design > 0 {
+    let max_capacity = (if max <= 100 && raw > 0 && design > 0 {
         raw.saturating_mul(100) / design
     } else {
         max.saturating_mul(100).checked_div(design).unwrap_or(100)
-    } as u32;
+    })
+    .min(100) as u32;
     let cycles = get("CycleCount").unwrap_or(0) as u32;
     // Temperature 单位是 1/100 °C
     let temp = get("Temperature").unwrap_or(0) as f64 / 100.0;
@@ -215,10 +249,41 @@ mod tests {
     }
 
     #[test]
+    fn parse_ioreg_clamps_abnormal_percentages() {
+        let sample = "\
+          \"MaxCapacity\" = 100
+          \"CurrentCapacity\" = 500
+          \"AppleRawMaxCapacity\" = 99999
+          \"DesignCapacity\" = 1000
+";
+        let info = parse_ioreg(sample);
+        assert_eq!(info.percent, 100);
+        assert_eq!(info.max_capacity, 100);
+    }
+
+    #[test]
     fn parse_ioreg_on_battery_is_invalid_without_keys() {
         let info = parse_ioreg("no battery keys here");
         assert!(!info.valid);
         assert_eq!(info.percent, 0);
+    }
+
+    #[test]
+    fn control_waits_until_reactivated_after_no_battery() {
+        let mut ctrl = Control {
+            active: true,
+            generation: 1,
+            no_battery: false,
+        };
+        assert!(!ctrl.should_wait());
+        ctrl.no_battery = true;
+        assert!(ctrl.should_wait());
+        // 重新激活（菜单再次展开）才清除 no_battery，回到等待永不触发空转
+        ctrl.active = false;
+        ctrl.active = true;
+        ctrl.generation += 1;
+        ctrl.no_battery = false;
+        assert!(!ctrl.should_wait());
     }
 
     #[test]

@@ -25,8 +25,51 @@ fn has_cjk(s: &str) -> bool {
     s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
 }
 
-static NAME_CACHE: OnceLock<Mutex<HashMap<(String, &'static str), String>>> = OnceLock::new();
-static ICON_CACHE: OnceLock<Mutex<HashMap<(String, &'static str), usize>>> = OnceLock::new();
+// 缓存按 bundle_path 单层键索引，语言/色调作为内部槽位：命中查询直接用 &str，免去每次构造组合键的分配
+struct NameSlots {
+    zh: Option<String>,
+    en: Option<String>,
+}
+
+impl NameSlots {
+    fn get(&self, lang: Lang) -> Option<&String> {
+        match lang {
+            Lang::Zh => self.zh.as_ref(),
+            Lang::En => self.en.as_ref(),
+        }
+    }
+
+    fn set(&mut self, lang: Lang, name: String) {
+        match lang {
+            Lang::Zh => self.zh = Some(name),
+            Lang::En => self.en = Some(name),
+        }
+    }
+}
+
+struct IconSlots {
+    color: Option<usize>,
+    mono: Option<usize>,
+}
+
+impl IconSlots {
+    fn get(&self, style: IconStyle) -> Option<usize> {
+        match style {
+            IconStyle::Color => self.color,
+            IconStyle::Mono => self.mono,
+        }
+    }
+
+    fn set(&mut self, style: IconStyle, ptr: usize) {
+        match style {
+            IconStyle::Color => self.color = Some(ptr),
+            IconStyle::Mono => self.mono = Some(ptr),
+        }
+    }
+}
+
+static NAME_CACHE: OnceLock<Mutex<HashMap<String, NameSlots>>> = OnceLock::new();
+static ICON_CACHE: OnceLock<Mutex<HashMap<String, IconSlots>>> = OnceLock::new();
 
 // 主线程每轮最多同步解析的冷名称/冷图标数，避免冷启动或切换语言/色调时在主线程连续读盘
 const MAX_SYNC_COLD: usize = 6;
@@ -129,12 +172,12 @@ fn cached_display_name(bundle_path: &str, lang: Lang) -> Option<String> {
     if bundle_path.is_empty() {
         return None;
     }
-    let key = (bundle_path.to_string(), lang.as_name());
     NAME_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
+        .get(bundle_path)
+        .and_then(|slots| slots.get(lang))
         .cloned()
 }
 
@@ -142,13 +185,12 @@ fn cached_icon(bundle_path: &str, style: IconStyle) -> Option<usize> {
     if bundle_path.is_empty() {
         return None;
     }
-    let key = (bundle_path.to_string(), style.as_name());
     ICON_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .copied()
+        .get(bundle_path)
+        .and_then(|slots| slots.get(style))
 }
 
 // 中文模式优先返回 InfoPlist.strings 的本地化名；无本地化时回退英文名/bundle 名
@@ -167,9 +209,13 @@ fn display_name_uncapped(bundle_path: &str, lang: Lang, fallback: &str) -> Strin
     if bundle_path.is_empty() {
         return fallback.to_string();
     }
-    let key = (bundle_path.to_string(), lang.as_name());
     let cache = NAME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(name) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    if let Some(name) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(bundle_path)
+        .and_then(|slots| slots.get(lang))
+    {
         return name.clone();
     }
     let name = localized_name(bundle_path, lang).unwrap_or_else(|| bundle_stem(bundle_path));
@@ -181,7 +227,9 @@ fn display_name_uncapped(bundle_path: &str, lang: Lang, fallback: &str) -> Strin
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key, name.clone());
+        .entry(bundle_path.to_string())
+        .or_insert_with(|| NameSlots { zh: None, en: None })
+        .set(lang, name.clone());
     name
 }
 
@@ -201,9 +249,13 @@ fn icon_for_bundle_uncapped(bundle_path: &str, style: IconStyle) -> Option<Id> {
     if bundle_path.is_empty() {
         return None;
     }
-    let key = (bundle_path.to_string(), style.as_name());
     let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(&p) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    if let Some(p) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(bundle_path)
+        .and_then(|slots| slots.get(style))
+    {
         return Some(p as Id);
     }
     let _pool = AutoreleasePool::new();
@@ -224,7 +276,12 @@ fn icon_for_bundle_uncapped(bundle_path: &str, style: IconStyle) -> Option<Id> {
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key, image as usize);
+        .entry(bundle_path.to_string())
+        .or_insert_with(|| IconSlots {
+            color: None,
+            mono: None,
+        })
+        .set(style, image as usize);
     Some(image)
 }
 

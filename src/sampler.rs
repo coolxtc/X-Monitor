@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config;
@@ -17,6 +18,11 @@ pub use crate::layout::{SortDir, SortKey};
 
 // 内部聚合用的系统/后台分组名（不随界面语言变化，仅用于归类，显示时走 i18n）
 const SYSTEM_APP: &str = "系统/后台";
+
+// 卡顿归因仅针对应用级进程；与选择性采集共用同一口径
+fn is_suspect_eligible(app: &str) -> bool {
+    app != SYSTEM_APP && app != "X-Monitor"
+}
 
 // 表头各列的显示文本（供自定义 view 的独立 label 更新，与数据列像素对齐）
 // 排序列在文案后加空格 + 方向箭头（macOS Finder 风格），不贴着文字
@@ -79,8 +85,6 @@ impl Snapshot {
 #[link(name = "proc")]
 extern "C" {
     fn proc_listallpids(buffer: *mut c_void, buffersize: i32) -> i32;
-    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut c_void, buffersize: i32) -> i32;
-    fn proc_pidpath(pid: i32, buffer: *mut c_void, buffersize: u32) -> i32;
     fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut c_void) -> i32;
 }
 
@@ -119,29 +123,6 @@ struct RusageInfoV3 {
     ri_cpu_time_qos_user_interactive: u64,
     ri_billed_system_time: u64,
     ri_serviced_system_time: u64,
-}
-
-const PROC_PIDT_SHORTBSDINFO: i32 = 13;
-const MAXCOMLEN: usize = 16;
-// proc_pidpath 缓冲区上限：sys/proc_info.h 定义 PROC_PIDPATHINFO_MAXSIZE = 4 * MAXPATHLEN = 4096
-const PROC_PIDPATHINFO_MAXSIZE: u32 = 4096;
-
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct ProcBsdShortInfo {
-    pbsi_pid: u32,
-    pbsi_ppid: u32,
-    pbsi_pgid: u32,
-    pbsi_status: u32,
-    pbsi_comm: [i8; MAXCOMLEN],
-    pbsi_flags: u32,
-    pbsi_uid: u32,
-    pbsi_gid: u32,
-    pbsi_ruid: u32,
-    pbsi_rgid: u32,
-    pbsi_svuid: u32,
-    pbsi_svgid: u32,
-    pbsi_rfu: u32,
 }
 
 pub struct ProcMeta {
@@ -210,14 +191,14 @@ pub struct AppStat {
     pub csw_delta: u64,         // 上下文切换增量
     pub threadnum_delta: i64,   // 线程数变化
     pub numrunning: u64,        // 运行中线程数
-    pub cpu_time_delta_ns: u64, // 累积 CPU 时间增量
     pub throttled_procs: usize, // 被系统节流/挂起的进程数
 }
 
 // 近 1 分钟峰值：某应用在窗口内出现过的最高 CPU 占用
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeakInfo {
-    pub name: String,
+    pub key: String,       // 内部聚合名（bundle 名，用于卡顿归因匹配）
+    pub icon_path: String, // 所属 .app bundle 路径（供 tooltip 按当前语言解析显示名）
     pub cpu: f64,
 }
 
@@ -226,63 +207,111 @@ const PEAK_WINDOW: Duration = Duration::from_secs(60);
 const PEAK_MIN_CPU: f64 = 1.0;
 
 // 峰值窗口内的单条记录：内部名 + bundle 路径 + CPU%，显示名在输出时按语言解析
+#[derive(Clone)]
 struct PeakSample {
-    name: String,
-    icon_path: String,
+    name: Arc<str>,
+    icon_path: Arc<str>,
     cpu: f64,
 }
 
-// 采样帧滚动窗口：每帧记录当轮全部 app 的峰值样本
+// 采样帧滚动窗口 + 按键维护的窗口最大值，避免每帧 O(帧×app) 全扫
 struct PeakWindow {
-    samples: VecDeque<(Instant, Vec<PeakSample>)>,
+    frames: VecDeque<(Instant, Vec<PeakSample>)>,
+    best: HashMap<Arc<str>, PeakSample>,
+    paths: HashSet<Arc<str>>, // 复用 bundle 路径引用，稳态帧几乎零字符串分配
 }
 
 impl PeakWindow {
     fn new() -> Self {
         Self {
-            samples: VecDeque::new(),
+            frames: VecDeque::new(),
+            best: HashMap::new(),
+            paths: HashSet::new(),
         }
     }
 
     // 记录当前帧并淘汰超出窗口的旧帧，返回窗口内历史最高的 app
-    // 帧内只存内部名与 bundle 路径，输出时按当前语言解析，避免语言切换后残留旧语言名称
-    fn record(&mut self, now: Instant, apps: &[AppStat], lang: Lang) -> Option<PeakInfo> {
-        let frame: Vec<PeakSample> = apps
-            .iter()
-            .map(|a| PeakSample {
-                name: a.name.clone(),
-                icon_path: a.icon_path.clone(),
+    // 只存内部名与 bundle 路径，输出时按当前语言解析，避免语言切换后残留旧语言名称
+    fn record(&mut self, now: Instant, apps: &[AppStat]) -> Option<PeakInfo> {
+        let mut frame = Vec::new();
+        for a in apps {
+            if !a.cpu.is_finite() || a.cpu < PEAK_MIN_CPU {
+                continue;
+            }
+            let name = self
+                .best
+                .get_key_value(a.name.as_str())
+                .map(|(k, _)| k.clone())
+                .unwrap_or_else(|| Arc::from(a.name.as_str()));
+            let icon_path = match self.paths.get(a.icon_path.as_str()) {
+                Some(p) => p.clone(),
+                None => {
+                    let p: Arc<str> = Arc::from(a.icon_path.as_str());
+                    self.paths.insert(p.clone());
+                    p
+                }
+            };
+            let sample = PeakSample {
+                name,
+                icon_path,
                 cpu: a.cpu,
-            })
-            .collect();
-        self.samples.push_back((now, frame));
+            };
+            match self.best.get(&sample.name) {
+                Some(b) if b.cpu >= sample.cpu => {}
+                _ => {
+                    self.best.insert(sample.name.clone(), sample.clone());
+                }
+            }
+            frame.push(sample);
+        }
+        self.frames.push_back((now, frame));
         // 用 saturating_duration_since 避免时钟回拨/异常时 Instant 减法 panic
-        while let Some((t, _)) = self.samples.front() {
-            if now.saturating_duration_since(*t) > PEAK_WINDOW {
-                self.samples.pop_front();
-            } else {
+        while self
+            .frames
+            .front()
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) > PEAK_WINDOW)
+        {
+            let Some((_, expired)) = self.frames.pop_front() else {
                 break;
+            };
+            // 仅当被淘汰帧恰好持有该键的最大值时才需重算，其余键不受影响
+            let dirty: Vec<Arc<str>> = expired
+                .iter()
+                .filter(|s| self.best.get(&s.name).is_some_and(|b| b.cpu == s.cpu))
+                .map(|s| s.name.clone())
+                .collect();
+            for key in dirty {
+                let mut max_sample: Option<&PeakSample> = None;
+                for (_, f) in &self.frames {
+                    for s in f {
+                        if s.name == key && max_sample.is_none_or(|m| s.cpu > m.cpu) {
+                            max_sample = Some(s);
+                        }
+                    }
+                }
+                match max_sample {
+                    Some(s) => {
+                        self.best.insert(key, s.clone());
+                    }
+                    None => {
+                        self.best.remove(&key);
+                    }
+                }
             }
         }
-        // 窗口内逐帧逐 app 取历史最大 CPU，再取全局最高者
-        let mut best: Option<&PeakSample> = None;
-        for (_, frame) in &self.samples {
-            for sample in frame {
-                if !sample.cpu.is_finite() {
-                    continue;
-                }
-                if best.is_none_or(|b| sample.cpu > b.cpu) {
-                    best = Some(sample);
-                }
-            }
-        }
-        match best {
-            Some(p) if p.cpu >= PEAK_MIN_CPU => Some(PeakInfo {
-                name: crate::appmeta::display_name(&p.icon_path, lang, &p.name),
+        self.best
+            .values()
+            .max_by(|a, b| {
+                a.cpu
+                    .partial_cmp(&b.cpu)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.name.cmp(&a.name))
+            })
+            .map(|p| PeakInfo {
+                key: p.name.to_string(),
+                icon_path: p.icon_path.to_string(),
                 cpu: p.cpu,
-            }),
-            _ => None,
-        }
+            })
     }
 }
 
@@ -414,7 +443,7 @@ fn evaluate_suspects(
     let mut out: Vec<(f64, SuspectApp)> = Vec::new();
 
     for a in apps {
-        if a.name == SYSTEM_APP || a.name == "X-Monitor" {
+        if !is_suspect_eligible(&a.name) {
             continue;
         }
         let name = a.name.clone();
@@ -423,7 +452,7 @@ fn evaluate_suspects(
         tr.ema60 += (a.cpu - tr.ema60) * alpha60;
         tr.ema300 += (a.cpu - tr.ema300) * alpha300;
 
-        let peak_cpu = peak.filter(|p| p.name == name).map_or(0.0, |p| p.cpu);
+        let peak_cpu = peak.filter(|p| p.key == name).map_or(0.0, |p| p.cpu);
         // 主因：占有 CPU / 内存 / 磁盘的直接证据，可独立触发嫌疑
         let mut primary: Vec<(f64, SuspectReason, String)> = Vec::new();
         // 辅助线索：正常事件驱动也可能出现，只用于补充主因，不能独立上屏
@@ -440,23 +469,28 @@ fn evaluate_suspects(
             primary.push((2.0, SuspectReason::PeakCpu, format!("{:.0}", peak_cpu)));
         }
         // 非 CPU 理由统一受系统压力门控，减少跨机型误报
+        // 阈值按 5s 标定，按实际采样间隔线性归一化，避免降频到 10s 后灵敏度翻倍
         if sys_pressure {
-            let page_floor = if mem.pressure_state >= 2 {
+            let scale = dt / 5.0;
+            let page_floor = (if mem.pressure_state >= 2 {
                 100
             } else {
                 SUSPECT_PAGE_FLOOR
-            };
-            if a.pageins_delta >= page_floor {
+            } as f64)
+                * scale;
+            if a.pageins_delta as f64 >= page_floor {
                 primary.push((2.0, SuspectReason::PageThrash, a.pageins_delta.to_string()));
             }
-            if a.threadnum_delta >= SUSPECT_THREAD_FLOOR && a.numrunning <= 2 {
+            if (a.threadnum_delta as f64) >= SUSPECT_THREAD_FLOOR as f64 * scale
+                && a.numrunning <= 2
+            {
                 secondary.push((
                     1.0,
                     SuspectReason::ThreadStorm,
                     format!("+{}", a.threadnum_delta),
                 ));
             }
-            if a.csw_delta >= SUSPECT_CSW_FLOOR && a.cpu < 10.0 {
+            if (a.csw_delta as f64) >= SUSPECT_CSW_FLOOR as f64 * scale && a.cpu < 10.0 {
                 secondary.push((1.0, SuspectReason::Blocked, a.csw_delta.to_string()));
             }
         }
@@ -804,21 +838,20 @@ struct Prev {
     mem_kb: u64,
     io_read: u64,
     io_write: u64,
-    task_cpu_ns: u64,
     pageins: u64,
     csw: u64,
     threadnum: u64,
     at: Instant,
 }
 
-// 单次 rusage + taskinfo 取回的进程样本
+// 单次 rusage 取回的基础进程样本，按需补充 taskinfo 与 bsd 信息
 struct ProcSample {
     cpu_ns: u64,
     mem_kb: u64,
     io_read: u64,
     io_write: u64,
     task: Option<crate::procinfo::TaskInfo>,
-    throttled: bool,
+    bsd: Option<crate::procinfo::ProcBsdInfo>,
 }
 
 // rusage 失败时的兜底样本：沿用上一轮 CPU/内存/IO 基线（差分为 0）。
@@ -830,7 +863,7 @@ fn carry_over(prev: &Prev) -> ProcSample {
         io_read: prev.io_read,
         io_write: prev.io_write,
         task: None,
-        throttled: false,
+        bsd: None,
     }
 }
 
@@ -881,44 +914,14 @@ impl Aggregator {
         buf
     }
 
-    // 获取失败返回 None（不伪造 ppid=1，避免被误判为应用主进程）
-    fn get_ppid(pid: i32) -> Option<i32> {
-        let mut info = ProcBsdShortInfo::default();
-        let ret = unsafe {
-            proc_pidinfo(
-                pid,
-                PROC_PIDT_SHORTBSDINFO,
-                0,
-                &mut info as *mut _ as *mut c_void,
-                std::mem::size_of::<ProcBsdShortInfo>() as i32,
-            )
-        };
-        if ret <= 0 {
-            None
-        } else {
-            Some(info.pbsi_ppid as i32)
-        }
-    }
-
     pub(crate) fn get_path(pid: i32) -> String {
-        let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE as usize];
-        let ret = unsafe {
-            proc_pidpath(
-                pid,
-                buf.as_mut_ptr() as *mut c_void,
-                PROC_PIDPATHINFO_MAXSIZE,
-            )
-        };
-        if ret <= 0 {
-            return String::new();
-        }
-        String::from_utf8_lossy(&buf[..ret as usize]).into_owned()
+        crate::procinfo::read_path(pid)
     }
 
     // 单次 rusage 取齐 CPU 时间(ns)、内存(KB)与磁盘累计字节；
     // 内存口径对齐活动监视器「内存」列：ri_phys_footprint（含已压缩/换出的内存），
     // 拿不到 footprint 时回退常驻集 ri_resident_size
-    fn get_rusage(pid: i32, collect_task: bool) -> Option<ProcSample> {
+    fn get_rusage(pid: i32) -> Option<ProcSample> {
         let mut info = RusageInfoV3::default();
         let ret =
             unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V3, &mut info as *mut _ as *mut c_void) };
@@ -930,16 +933,8 @@ impl Aggregator {
             mem_kb: memory_kb(info.ri_phys_footprint, info.ri_resident_size / 1024),
             io_read: info.ri_diskio_bytesread,
             io_write: info.ri_diskio_byteswritten,
-            task: if collect_task {
-                crate::procinfo::read_task_info(pid)
-            } else {
-                None
-            },
-            throttled: if collect_task {
-                crate::procinfo::is_throttled(pid)
-            } else {
-                false
-            },
+            task: None,
+            bsd: None,
         })
     }
 
@@ -963,25 +958,30 @@ impl Aggregator {
     #[cfg(test)]
     fn resolve_app(&self, pid: i32) -> String {
         let mut seen = HashSet::new();
-        self.resolve_app_with(pid, &mut seen)
+        Self::resolve_app_with(&self.meta, pid, &mut seen).to_string()
     }
 
-    // 复用调用方传入的 scratch 集合，避免每 pid 每次采样都新建 HashSet
-    fn resolve_app_with(&self, pid: i32, seen: &mut HashSet<i32>) -> String {
+    // 复用调用方传入的 scratch 集合，避免每 pid 每次采样都新建 HashSet；
+    // 只借用 meta 而非整个 Aggregator，使返回 &str 与采样中的 prev 更新互不冲突
+    fn resolve_app_with<'a>(
+        meta: &'a HashMap<i32, ProcMeta>,
+        pid: i32,
+        seen: &mut HashSet<i32>,
+    ) -> &'a str {
         seen.clear();
         let mut current = pid;
-        let mut app: Option<String> = None;
+        let mut app: Option<&str> = None;
         while seen.insert(current) {
-            match self.meta.get(&current) {
+            match meta.get(&current) {
                 Some(m) if m.app != SYSTEM_APP => {
-                    app = Some(m.app.clone());
+                    app = Some(m.app.as_str());
                     current = m.ppid;
                 }
                 Some(m) if app.is_none() => current = m.ppid,
                 _ => break,
             }
         }
-        app.unwrap_or_else(|| SYSTEM_APP.to_string())
+        app.unwrap_or(SYSTEM_APP)
     }
 
     pub fn sample(&mut self) -> Snapshot {
@@ -996,7 +996,7 @@ impl Aggregator {
         let mut carried: HashSet<i32> = HashSet::new();
 
         for &pid in &pids {
-            let sample = match Self::get_rusage(pid, collect_task) {
+            let mut sample = match Self::get_rusage(pid) {
                 Some(s) => s,
                 // 首次就失败（无权读取的 root 进程、进程刚退出等）则跳过本轮，不把 0 计入合计
                 None => match self.prev.get(&pid) {
@@ -1007,17 +1007,44 @@ impl Aggregator {
                     None => continue,
                 },
             };
-            // 首次解析或此前解析失败（ppid 获取失败/刚 fork-exec 路径为空）时本轮重试
+            // 首次解析或此前解析失败（ppid 获取失败/刚 fork-exec 路径为空）时本轮重试；
+            // 单次 SHORTBSDINFO 同时取 ppid 与节流标志，避免与 is_throttled 重复 syscall
             if !self.meta.get(&pid).is_some_and(|m| m.resolved) {
-                let ppid = Self::get_ppid(pid);
+                let bsd = crate::procinfo::read_bsd_info(pid);
                 let path = Self::get_path(pid);
-                self.meta.insert(pid, parse_proc_meta(ppid, &path));
+                self.meta
+                    .insert(pid, parse_proc_meta(bsd.map(|b| b.ppid), &path));
+                sample.bsd = bsd;
             }
             samples.insert(pid, sample);
         }
 
         self.meta.retain(|pid, _| samples.contains_key(pid));
         self.prev.retain(|pid, _| samples.contains_key(pid));
+
+        // 卡顿分析辅助信号只服务非系统应用（evaluate_suspects 跳过系统/后台与 X-Monitor），
+        // 因此仅对归因候选 pid 读取 TASKINFO/节流标志，省去约 700 个系统进程的重复 syscall
+        if collect_task {
+            let mut scratch: HashSet<i32> = HashSet::new();
+            let eligible: Vec<i32> = samples
+                .iter()
+                .filter(|(&pid, s)| {
+                    s.bsd.is_none()
+                        && is_suspect_eligible(Self::resolve_app_with(
+                            &self.meta,
+                            pid,
+                            &mut scratch,
+                        ))
+                })
+                .map(|(&pid, _)| pid)
+                .collect();
+            for pid in eligible {
+                if let Some(s) = samples.get_mut(&pid) {
+                    s.task = crate::procinfo::read_task_info(pid);
+                    s.bsd = crate::procinfo::read_bsd_info(pid);
+                }
+            }
+        }
 
         let dt = self
             .last_sample
@@ -1050,8 +1077,9 @@ impl Aggregator {
             tops: Vec<(f64, u64, i32)>,
         }
         let mut scratch: HashSet<i32> = HashSet::new();
-        let mut groups: HashMap<String, GroupAcc> = HashMap::new();
-        let mut system_procs: Vec<ProcRow> = Vec::new();
+        let mut groups: HashMap<&str, GroupAcc> = HashMap::new();
+        // 先按 (cpu, mem_kb, pid) 收集系统进程，排序截断后再取 comm，避免 ~700 次无用 clone
+        let mut system_procs: Vec<(f64, u64, i32)> = Vec::new();
         for (&pid, sample) in &samples {
             let ProcSample {
                 cpu_ns,
@@ -1059,15 +1087,15 @@ impl Aggregator {
                 io_read,
                 io_write,
                 task,
-                throttled,
+                bsd,
             } = *sample;
-            let app = self.resolve_app_with(pid, &mut scratch);
+            let app = Self::resolve_app_with(&self.meta, pid, &mut scratch);
             let is_system = app == SYSTEM_APP;
-            let g = groups.entry(app.clone()).or_insert_with(|| {
-                let (main_pid, bundle) = main_pids.get(app.as_str()).copied().unwrap_or((0, ""));
+            let g = groups.entry(app).or_insert_with(|| {
+                let (main_pid, bundle) = main_pids.get(app).copied().unwrap_or((0, ""));
                 GroupAcc {
                     stat: AppStat {
-                        name: app,
+                        name: app.to_string(),
                         display_name: String::new(),
                         icon_path: bundle.to_string(),
                         cpu: 0.0,
@@ -1083,7 +1111,6 @@ impl Aggregator {
                         csw_delta: 0,
                         threadnum_delta: 0,
                         numrunning: 0,
-                        cpu_time_delta_ns: 0,
                         throttled_procs: 0,
                     },
                     tops: Vec::new(),
@@ -1127,12 +1154,10 @@ impl Aggregator {
             let mut csw_delta = 0u64;
             let mut threadnum_delta = 0i64;
             let mut numrunning = 0u64;
-            let mut cpu_time_delta_ns = 0u64;
             if let (Some(t), Some(prev)) = (task, self.prev.get(&pid)) {
                 numrunning = t.numrunning;
                 pageins_delta = t.pageins.saturating_sub(prev.pageins);
                 csw_delta = t.csw.saturating_sub(prev.csw);
-                cpu_time_delta_ns = t.total_cpu_ns.saturating_sub(prev.task_cpu_ns);
                 threadnum_delta = t.threadnum as i64 - prev.threadnum as i64;
             }
             // 网络速率为 netinfo 每秒差分好的 B/s，直接取用
@@ -1142,8 +1167,7 @@ impl Aggregator {
             g.stat.csw_delta += csw_delta;
             g.stat.threadnum_delta += threadnum_delta;
             g.stat.numrunning += numrunning;
-            g.stat.cpu_time_delta_ns += cpu_time_delta_ns;
-            if throttled {
+            if bsd.is_some_and(|b| b.throttled) {
                 g.stat.throttled_procs += 1;
             }
             g.stat.io_read += read_rate;
@@ -1152,25 +1176,16 @@ impl Aggregator {
             g.stat.net_out += net_out_rate;
             g.tops.push((cpu, mem_kb, pid));
             if is_system && collect_system_procs {
-                let comm = self
-                    .meta
-                    .get(&pid)
-                    .map(|m| m.comm.clone())
-                    .unwrap_or_default();
-                system_procs.push(ProcRow {
-                    comm,
-                    pid,
-                    cpu,
-                    mem_kb,
-                });
+                system_procs.push((cpu, mem_kb, pid));
             }
             // 沿用旧基线的 pid 保留原 Prev（含旧 at），正常样本才刷新基线
             if !carried.contains(&pid) {
-                let (task_cpu_ns, pageins, csw, threadnum) = match task {
-                    Some(t) => (t.total_cpu_ns, t.pageins, t.csw, t.threadnum),
-                    None => self.prev.get(&pid).map_or((0, 0, 0, 0), |p| {
-                        (p.task_cpu_ns, p.pageins, p.csw, p.threadnum)
-                    }),
+                let (pageins, csw, threadnum) = match task {
+                    Some(t) => (t.pageins, t.csw, t.threadnum),
+                    None => self
+                        .prev
+                        .get(&pid)
+                        .map_or((0, 0, 0), |p| (p.pageins, p.csw, p.threadnum)),
                 };
                 self.prev.insert(
                     pid,
@@ -1179,7 +1194,6 @@ impl Aggregator {
                         mem_kb,
                         io_read,
                         io_write,
-                        task_cpu_ns,
                         pageins,
                         csw,
                         threadnum,
@@ -1220,17 +1234,31 @@ impl Aggregator {
         localize_system(&mut system, lang);
         // 峰值窗口在 system 移出之后记录，避免「系统/后台」挤占应用峰值
         let peak = if has_cpu {
-            self.peak.record(now, &ranked, lang)
+            self.peak.record(now, &ranked)
         } else {
             None
         };
         system_procs.sort_by(|a, b| {
-            b.cpu
-                .partial_cmp(&a.cpu)
+            b.0.partial_cmp(&a.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
         });
         let system_proc_count = system_procs.len();
         system_procs.truncate(layout::SYSTEM_PROC_ROWS);
+        let system_procs = system_procs
+            .into_iter()
+            .map(|(cpu, mem_kb, pid)| ProcRow {
+                comm: self
+                    .meta
+                    .get(&pid)
+                    .map(|m| m.comm.clone())
+                    .unwrap_or_default(),
+                pid,
+                cpu,
+                mem_kb,
+            })
+            .collect();
         let mem = meminfo::read();
         // 整机 CPU 使用率（决定状态栏指示点闪烁频率）
         let sys_cpu = self.host_cpu.usage();
@@ -1365,8 +1393,13 @@ impl Snapshot {
             Some(a) => format!("{} {:.1}%", a.display_or_name(), a.cpu),
             None => "-".to_string(),
         };
+        // 按当前界面语言即时解析峰值显示名，避免语言切换后残留旧语言名称
         let peak_str = match &self.peak {
-            Some(p) => format!("{} {:.1}%", p.name, p.cpu),
+            Some(p) => format!(
+                "{} {:.1}%",
+                crate::appmeta::display_name(&p.icon_path, lang, &p.key),
+                p.cpu
+            ),
             None => "-".to_string(),
         };
         let rotate_line = if self.rotation.candidates.is_empty() {
@@ -1771,7 +1804,6 @@ mod tests {
             mem_kb: 512,
             io_read: 4096,
             io_write: 8192,
-            task_cpu_ns: 1000,
             pageins: 10,
             csw: 100,
             threadnum: 20,
@@ -1838,7 +1870,6 @@ mod tests {
             csw_delta: 0,
             threadnum_delta: 0,
             numrunning: 0,
-            cpu_time_delta_ns: 0,
             throttled_procs: 0,
         }
     }
@@ -2249,7 +2280,8 @@ mod tests {
             sample_app("B", 20.0, 0, 1, 10.0 * 1024.0 * 1024.0, 0.0),
         ];
         let peak = Some(PeakInfo {
-            name: "A".to_string(),
+            key: "A".to_string(),
+            icon_path: String::new(),
             cpu: 95.0,
         });
         let eval = |apps: &[AppStat],
@@ -2619,27 +2651,24 @@ mod tests {
         let mut w = PeakWindow::new();
         let t0 = Instant::now();
         // 第一帧 Safari 冲到 60%，第二帧回落；窗口内仍应保留 Safari 60%
-        let r1 = w.record(
-            t0,
-            &peak_frame(&[("Safari", 60.0), ("Chrome", 5.0)]),
-            Lang::Zh,
-        );
+        let r1 = w.record(t0, &peak_frame(&[("Safari", 60.0), ("Chrome", 5.0)]));
         assert_eq!(
             r1,
             Some(PeakInfo {
-                name: "Safari".to_string(),
+                key: "Safari".to_string(),
+                icon_path: String::new(),
                 cpu: 60.0
             })
         );
         let r2 = w.record(
             t0 + Duration::from_secs(10),
             &peak_frame(&[("Safari", 10.0), ("Chrome", 30.0)]),
-            Lang::Zh,
         );
         assert_eq!(
             r2,
             Some(PeakInfo {
-                name: "Safari".to_string(),
+                key: "Safari".to_string(),
+                icon_path: String::new(),
                 cpu: 60.0
             })
         );
@@ -2647,34 +2676,36 @@ mod tests {
         let r3 = w.record(
             t0 + Duration::from_secs(20),
             &peak_frame(&[("Safari", 1.0), ("Chrome", 80.0)]),
-            Lang::Zh,
         );
         assert_eq!(
             r3,
             Some(PeakInfo {
-                name: "Chrome".to_string(),
+                key: "Chrome".to_string(),
+                icon_path: String::new(),
                 cpu: 80.0
             })
         );
         // 推到 81s：t0 / +10s / +20s 三帧距 now 都超过 60s 被淘汰，只剩当前帧
         let t_late = t0 + Duration::from_secs(81);
-        let r4 = w.record(t_late, &peak_frame(&[("Safari", 20.0)]), Lang::Zh);
+        let r4 = w.record(t_late, &peak_frame(&[("Safari", 20.0)]));
         assert_eq!(
             r4,
             Some(PeakInfo {
-                name: "Safari".to_string(),
+                key: "Safari".to_string(),
+                icon_path: String::new(),
                 cpu: 20.0
             })
         );
-        assert_eq!(w.samples.len(), 1);
+        assert_eq!(w.frames.len(), 1);
+        assert_eq!(w.best.len(), 1);
         // 当前帧也过期后只剩新帧，低于 1% 返回 None
         let r5 = w.record(
             t_late + Duration::from_secs(61),
             &peak_frame(&[("Safari", 0.5)]),
-            Lang::Zh,
         );
         assert_eq!(r5, None);
-        assert_eq!(w.samples.len(), 1);
+        assert_eq!(w.frames.len(), 1);
+        assert!(w.best.is_empty());
     }
 
     #[test]
@@ -2682,34 +2713,141 @@ mod tests {
         let t0 = Instant::now();
         // 全部低于 1% 返回 None
         let mut w = PeakWindow::new();
-        assert_eq!(
-            w.record(t0, &peak_frame(&[("A", 0.9), ("B", 0.5)]), Lang::Zh),
-            None
-        );
+        assert_eq!(w.record(t0, &peak_frame(&[("A", 0.9), ("B", 0.5)])), None);
         // 空 app 列表返回 None，仍记入一帧保证窗口推进
-        assert_eq!(w.record(t0 + Duration::from_secs(1), &[], Lang::Zh), None);
+        assert_eq!(w.record(t0 + Duration::from_secs(1), &[]), None);
         // 恰好等于 1% 视为达到阈值
         assert_eq!(
-            w.record(
-                t0 + Duration::from_secs(2),
-                &peak_frame(&[("A", 1.0)]),
-                Lang::Zh
-            ),
+            w.record(t0 + Duration::from_secs(2), &peak_frame(&[("A", 1.0)])),
             Some(PeakInfo {
-                name: "A".to_string(),
+                key: "A".to_string(),
+                icon_path: String::new(),
                 cpu: 1.0
             })
         );
         // 全新窗口直接喂空列表也返回 None
         let mut empty = PeakWindow::new();
-        assert_eq!(empty.record(t0, &[], Lang::Zh), None);
+        assert_eq!(empty.record(t0, &[]), None);
+    }
+
+    #[test]
+    fn localized_peak_triggers_peak_cpu_suspect() {
+        // 显示名与内部名不同（中文本地化应用）时，峰值仍须按内部 key 归因并触发 PeakCpu
+        let mut tracks = HashMap::new();
+        let t0 = Instant::now();
+        let mem = MemInfo {
+            pressure_free: 68,
+            pressure_state: 1,
+            physical_gb: 16.0,
+            used_gb: 12.0,
+            cached_gb: 4.0,
+            swap_used_gb: 0.0,
+            app_gb: 6.0,
+            wired_gb: 3.0,
+            compressed_gb: 1.0,
+        };
+        let mut app = sample_app("WeComMac", 2.0, 0, 1, 0.0, 0.0);
+        app.display_name = "企业微信".to_string();
+        let apps = vec![app];
+        let mut w = PeakWindow::new();
+        let peak = w.record(t0, &apps);
+        assert_eq!(
+            peak,
+            Some(PeakInfo {
+                key: "WeComMac".to_string(),
+                icon_path: String::new(),
+                cpu: 2.0
+            })
+        );
+        assert!(evaluate_suspects(&apps, None, &mem, None, 5.0, t0, &mut tracks).is_empty());
+        // 峰值达 85% 且显示名 ≠ 内部名：连续 2 帧确认后应触发 PeakCpu
+        let mut busy = sample_app("WeComMac", 3.0, 0, 1, 0.0, 0.0);
+        busy.display_name = "企业微信".to_string();
+        let mut peak_w = PeakWindow::new();
+        let peak = peak_w.record(t0, &peak_frame(&[("WeComMac", 85.0)]));
+        assert!(evaluate_suspects(
+            std::slice::from_ref(&busy),
+            peak.as_ref(),
+            &mem,
+            None,
+            5.0,
+            t0,
+            &mut tracks
+        )
+        .is_empty());
+        let s = evaluate_suspects(
+            std::slice::from_ref(&busy),
+            peak.as_ref(),
+            &mem,
+            None,
+            5.0,
+            t0 + Duration::from_secs(5),
+            &mut tracks,
+        );
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].name, "WeComMac");
+        assert_eq!(s[0].display, "企业微信");
+        assert_eq!(
+            s[0].reasons.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+            vec![SuspectReason::PeakCpu]
+        );
+    }
+
+    #[test]
+    fn non_cpu_thresholds_normalize_by_dt() {
+        let mem = MemInfo {
+            pressure_free: 68,
+            pressure_state: 1,
+            physical_gb: 16.0,
+            used_gb: 12.0,
+            cached_gb: 4.0,
+            swap_used_gb: 0.0,
+            app_gb: 6.0,
+            wired_gb: 3.0,
+            compressed_gb: 1.0,
+        };
+        let load5 = Some(16.0); // 满足系统压力门控
+        let t0 = Instant::now();
+        let mk = |pageins: u64, csw: u64, threads: i64| {
+            let mut a = sample_app("A", 0.0, 0, 1, 0.0, 0.0);
+            a.pageins_delta = pageins;
+            a.csw_delta = csw;
+            a.threadnum_delta = threads;
+            a
+        };
+        let eval = |apps: &[AppStat], dt: f64, tracks: &mut HashMap<String, SuspectTrack>| {
+            evaluate_suspects(apps, None, &mem, load5, dt, t0, tracks)
+        };
+        // dt=5s 的基线：400 / 5000 / 100 恰好触发；dt=10s 的等价判据为 800 / 10000 / 200
+        let mut t5 = HashMap::new();
+        assert!(eval(&[mk(400, 5000, 100)], 5.0, &mut t5).is_empty());
+        let s5 = eval(&[mk(400, 5000, 100)], 5.0, &mut t5);
+        assert_eq!(s5.len(), 1);
+        assert_eq!(
+            s5[0].reasons.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+            vec![SuspectReason::PageThrash, SuspectReason::ThreadStorm]
+        );
+
+        let mut t10 = HashMap::new();
+        assert!(eval(&[mk(800, 10000, 200)], 10.0, &mut t10).is_empty());
+        let s10 = eval(&[mk(800, 10000, 200)], 10.0, &mut t10);
+        assert_eq!(s10.len(), 1);
+        assert_eq!(
+            s10[0].reasons.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+            vec![SuspectReason::PageThrash, SuspectReason::ThreadStorm]
+        );
+        // 低于归一化阈值时 dt=10s 不触发（若未归一化则会误报）
+        let mut t10_low = HashMap::new();
+        assert!(eval(&[mk(799, 9999, 199)], 10.0, &mut t10_low).is_empty());
+        assert!(eval(&[mk(799, 9999, 199)], 10.0, &mut t10_low).is_empty());
     }
 
     #[test]
     fn render_rows_omit_peak_line_but_keep_tooltip() {
         let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         snap.peak = Some(PeakInfo {
-            name: "Chrome".to_string(),
+            key: "Chrome".to_string(),
+            icon_path: String::new(),
             cpu: 92.4,
         });
         let rows = snap.render_rows();
@@ -2785,7 +2923,8 @@ mod tests {
         ]);
         snap.sys_cpu = 43.7;
         snap.peak = Some(PeakInfo {
-            name: "Safari".to_string(),
+            key: "Safari".to_string(),
+            icon_path: String::new(),
             cpu: 88.8,
         });
         let zh = snap.tooltip_text();
@@ -2830,7 +2969,7 @@ mod tests {
     }
 
     #[test]
-    fn peak_window_resolves_display_name_with_current_language() {
+    fn peak_tooltip_resolves_display_name_with_current_language() {
         let root = std::env::temp_dir().join(format!("xmon-peak-lang-{}", std::process::id()));
         for (lproj, name) in [("zh-Hans", "测试应用"), ("en", "TestApp")] {
             let dir = root
@@ -2847,20 +2986,20 @@ mod tests {
         app.icon_path = root.to_string_lossy().to_string();
         let mut w = PeakWindow::new();
         let now = Instant::now();
+        let peak = w.record(now, std::slice::from_ref(&app));
         assert_eq!(
-            w.record(now, std::slice::from_ref(&app), Lang::Zh),
+            peak,
             Some(PeakInfo {
-                name: "测试应用".to_string(),
+                key: "TestApp".to_string(),
+                icon_path: app.icon_path.clone(),
                 cpu: 42.0
             })
         );
-        assert_eq!(
-            w.record(now, std::slice::from_ref(&app), Lang::En),
-            Some(PeakInfo {
-                name: "TestApp".to_string(),
-                cpu: 42.0
-            })
-        );
+        let mut snap = sample_snap(vec![app]);
+        snap.peak = peak;
+        assert!(snap.tooltip_text().contains("1 分钟峰值: 测试应用 42.0%"));
+        snap.settings.lang = Lang::En;
+        assert!(snap.tooltip_text().contains("1m Peak: TestApp 42.0%"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

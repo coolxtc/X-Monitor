@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 typedef struct __NStatManager *NStatManagerRef;
 typedef struct __NStatSource *NStatSourceRef;
@@ -263,30 +264,61 @@ void xm_netstat_set_active(bool active) {
     pthread_mutex_unlock(&g_lock);
 }
 
-// 当前所有活跃 source 按 pid 汇总后的累计字节；返回条目数
+// 当前所有活跃 source 按 pid 汇总后的累计字节；返回条目数。
+// 锁内仅线性拷贝各 source 的 (pid, rx, tx) 快照，锁外以开放寻址哈希按 pid 聚合，
+// 消除锁内 O(S²) 线性扫描；保持「先到先得、max 上限」的返回条目语义不变。
+#define XM_SNAPSHOT_STACK 512
 int xm_netstat_snapshot(XmNetEntry *out, int max) {
     if (!out || max <= 0) return 0;
-    int n = 0;
+    XmNetEntry stack_buf[XM_SNAPSHOT_STACK];
+    XmNetEntry *buf = stack_buf;
+    size_t cap = XM_SNAPSHOT_STACK;
+    size_t count = 0;
     pthread_mutex_lock(&g_lock);
     for (XmSource *s = g_sources; s; s = s->next) {
         if (s->pid <= 0 || (s->rx == 0 && s->tx == 0)) continue;
-        int idx = -1;
-        for (int i = 0; i < n; i++) {
-            if (out[i].pid == s->pid) {
-                idx = i;
-                break;
-            }
+        if (count == cap) {
+            size_t next_cap = cap * 2;
+            XmNetEntry *grown = (XmNetEntry *)malloc(next_cap * sizeof(XmNetEntry));
+            if (!grown) break;
+            memcpy(grown, buf, count * sizeof(XmNetEntry));
+            if (buf != stack_buf) free(buf);
+            buf = grown;
+            cap = next_cap;
         }
-        if (idx < 0) {
-            if (n >= max) continue;
-            idx = n++;
-            out[idx].pid = s->pid;
-            out[idx].rx = 0;
-            out[idx].tx = 0;
-        }
-        out[idx].rx += s->rx;
-        out[idx].tx += s->tx;
+        buf[count].pid = s->pid;
+        buf[count].rx = s->rx;
+        buf[count].tx = s->tx;
+        count++;
     }
     pthread_mutex_unlock(&g_lock);
+
+    size_t table_cap = 16;
+    while (table_cap < count * 2 + 1) table_cap <<= 1;
+    int32_t *keys = (int32_t *)calloc(table_cap, sizeof(int32_t));
+    int32_t *slots = (int32_t *)malloc(table_cap * sizeof(int32_t));
+    int n = 0;
+    if (keys && slots) {
+        size_t mask = table_cap - 1;
+        for (size_t i = 0; i < count; i++) {
+            int32_t pid = buf[i].pid;
+            size_t h = (size_t)((uint32_t)pid * 2654435761u) & mask;
+            while (keys[h] != 0 && keys[h] != pid) h = (h + 1) & mask;
+            if (keys[h] == pid) {
+                out[slots[h]].rx += buf[i].rx;
+                out[slots[h]].tx += buf[i].tx;
+            } else if (n < max) {
+                keys[h] = pid;
+                slots[h] = n;
+                out[n].pid = pid;
+                out[n].rx = buf[i].rx;
+                out[n].tx = buf[i].tx;
+                n++;
+            }
+        }
+    }
+    free(keys);
+    free(slots);
+    if (buf != stack_buf) free(buf);
     return n;
 }

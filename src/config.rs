@@ -88,6 +88,15 @@ pub struct Settings {
 
 static SETTINGS: OnceLock<Mutex<Settings>> = OnceLock::new();
 
+// 轮播间隔的解析边界、默认与钳制策略共用同一组常量，防止外部配置与菜单勾选脱节
+const ROTATE_SECS_MIN: u8 = 5;
+const ROTATE_SECS_MAX: u8 = 30;
+const ROTATE_SECS_DEFAULT: u8 = 5;
+
+fn clamp_rotate_secs(v: u8) -> u8 {
+    v.clamp(ROTATE_SECS_MIN, ROTATE_SECS_MAX)
+}
+
 fn parse_bool(raw: Option<&str>, default: bool) -> bool {
     match raw {
         Some("0") => false,
@@ -129,7 +138,12 @@ fn parse_settings(get: &dyn Fn(&str) -> Option<String>) -> Settings {
         status_mode: get("XMonStatusMode")
             .and_then(|s| StatusMode::from_name(&s))
             .unwrap_or(StatusMode::Rotate),
-        rotate_secs: parse_range(get("XMonRotateInterval"), 5u8, 30, 5),
+        rotate_secs: parse_range(
+            get("XMonRotateInterval"),
+            ROTATE_SECS_MIN,
+            ROTATE_SECS_MAX,
+            ROTATE_SECS_DEFAULT,
+        ),
         alert_enabled: parse_bool(get("XMonAlert").as_deref(), false),
         alert_cpu: parse_range(get("XMonAlertCpu"), 50u8, 99, 90),
         alert_streak: parse_range(get("XMonAlertStreak"), 1u32, 60, 3),
@@ -235,7 +249,7 @@ pub fn set_status_mode(mode: StatusMode) -> Settings {
 }
 
 pub fn set_rotate_secs(v: u8) -> Settings {
-    update(|s| s.rotate_secs = v.clamp(5, 30))
+    update(|s| s.rotate_secs = clamp_rotate_secs(v))
 }
 
 pub fn set_alert_enabled(v: bool) -> Settings {
@@ -427,8 +441,14 @@ mod tests {
     #[test]
     fn rotate_interval_clamps_to_supported_range() {
         assert_eq!(parse(&[("XMonRotateInterval", "8")]).rotate_secs, 8);
+        assert_eq!(parse(&[("XMonRotateInterval", "30")]).rotate_secs, 30);
         assert_eq!(parse(&[("XMonRotateInterval", "4")]).rotate_secs, 5);
         assert_eq!(parse(&[("XMonRotateInterval", "99")]).rotate_secs, 5);
+        // 解析边界与 setter 的 clamp 策略共用同一组常量
+        assert_eq!(clamp_rotate_secs(0), ROTATE_SECS_MIN);
+        assert_eq!(clamp_rotate_secs(5), ROTATE_SECS_MIN);
+        assert_eq!(clamp_rotate_secs(30), ROTATE_SECS_MAX);
+        assert_eq!(clamp_rotate_secs(u8::MAX), ROTATE_SECS_MAX);
     }
 
     #[test]

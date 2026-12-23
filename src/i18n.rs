@@ -24,8 +24,23 @@ impl Lang {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Msg {
+// 由宏生成 Msg 与 ALL：新增变体时编译期强制纳入穷举清单，避免测试遗漏
+macro_rules! define_msg {
+    ($($variant:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Msg {
+            $($variant,)+
+        }
+
+        impl Msg {
+            // 仅单测穷举使用，非测试构建不直接读取
+            #[cfg_attr(not(test), allow(dead_code))]
+            pub const ALL: &'static [Msg] = &[$(Msg::$variant),+];
+        }
+    };
+}
+
+define_msg!(
     // 表头列（英文用短词，保证带方向箭头后不超出列宽）
     ColApp,
     ColCpu,
@@ -131,7 +146,12 @@ pub enum Msg {
     IconStyle,
     IconColor,
     IconMono,
-}
+    // 设置选项的格式化标签（{v} 为选项数值）
+    AlertCpuOption,
+    AlertStreakOption,
+    AlertCooldownOption,
+    RotateSecondsOption,
+);
 
 pub fn tr(lang: Lang, msg: Msg) -> &'static str {
     use Msg::*;
@@ -230,6 +250,10 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             IconStyle => "图标色调",
             IconColor => "彩色",
             IconMono => "黑白",
+            AlertCpuOption => "{v}%",
+            AlertStreakOption => "{v} 次",
+            AlertCooldownOption => "{v} 分钟",
+            RotateSecondsOption => "{v} 秒",
         },
         Lang::En => match msg {
             ColApp => "App",
@@ -325,6 +349,10 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             IconStyle => "Icon Style",
             IconColor => "Color",
             IconMono => "Monochrome",
+            AlertCpuOption => "{v}%",
+            AlertStreakOption => "{v} samples",
+            AlertCooldownOption => "{v} min",
+            RotateSecondsOption => "{v}s",
         },
     }
 }
@@ -375,97 +403,8 @@ mod tests {
     #[test]
     fn zh_and_en_placeholders_match_for_all_messages() {
         use Msg::*;
-        // 穷举全部 Msg 变体，避免新增文案漏测
-        let all = [
-            ColApp,
-            ColCpu,
-            ColMem,
-            ColProc,
-            ColNet,
-            ColDisk,
-            SystemBackground,
-            SystemProcCount,
-            SubHeader,
-            TopProcHint,
-            UserAppsTotal,
-            TotalLoad,
-            MemorySection,
-            BatterySection,
-            StorageSection,
-            OpenActivity,
-            QuitSelf,
-            QuitVerb,
-            Settings,
-            ShowBattery,
-            ShowStorage,
-            LaunchAtLogin,
-            Language,
-            Sampling,
-            MemoryPressure,
-            Normal,
-            Warning,
-            Critical,
-            PhysicalMemory,
-            UsedMemory,
-            WiredMemory,
-            CachedFiles,
-            Compressed,
-            SwapUsed,
-            AppMemory,
-            Battery,
-            PowerSource,
-            PowerAdapter,
-            MaxCapacity,
-            CycleCount,
-            Temperature,
-            NotAvailable,
-            StorageLabel,
-            StorageUsedTotal,
-            StorageFree,
-            StorageHealth,
-            StorageWear,
-            StoragePowerOn,
-            SmartVerified,
-            SmartFailing,
-            PeakLabel,
-            SuspectHeading,
-            SuspectNone,
-            SuspectSustained,
-            SuspectPeak,
-            SuspectDisk,
-            SuspectPageThrash,
-            SuspectThreadStorm,
-            SuspectBlocked,
-            SuspectThrottled,
-            ExplainSustainedCpu,
-            ExplainPeakCpu,
-            ExplainPageThrash,
-            ExplainDiskIo,
-            ExplainThreadStorm,
-            ExplainBlocked,
-            ExplainThrottled,
-            TopApp,
-            StatusBarMode,
-            StatusRotate,
-            RotateInterval,
-            StatusCpu,
-            StatusDot,
-            MemShort,
-            NotifyAlert,
-            ForceQuitVerb,
-            CopyDetails,
-            AlertCpu,
-            AlertMem,
-            AlertLeak,
-            AlertRules,
-            AlertRulesDesc,
-            AlertCpuHeading,
-            AlertStreakHeading,
-            AlertCooldownHeading,
-            LeakAlert,
-            LeakDesc,
-        ];
-        for msg in all {
+        // Msg::ALL 由 define_msg! 生成：新增变体自动纳入穷举
+        for &msg in Msg::ALL {
             let zh = placeholders(tr(Lang::Zh, msg));
             let en = placeholders(tr(Lang::En, msg));
             assert_eq!(
@@ -477,6 +416,8 @@ mod tests {
         // CPU 通知正文必须包含连续采样次数占位符
         assert!(placeholders(tr(Lang::Zh, AlertCpu)).contains("s"));
         assert!(placeholders(tr(Lang::En, AlertCpu)).contains("s"));
+        assert!(Msg::ALL.contains(&ShowAppIcons));
+        assert!(Msg::ALL.contains(&RotateSecondsOption));
     }
 
     #[test]

@@ -118,6 +118,16 @@ pub fn call1(receiver: Id, selector: Sel, arg: Id) -> Id {
     )
 }
 
+// void 返回的选择器（setHidden: / setToolTip: / addItem: 等）使用独立的 void 签名
+pub fn call1_void(receiver: Id, selector: Sel, arg: Id) {
+    msg_send!(
+        unsafe extern "C" fn(Id, Sel, Id) -> (),
+        receiver,
+        selector,
+        arg
+    )
+}
+
 pub fn call1f(receiver: Id, selector: Sel, arg: f64) -> Id {
     msg_send!(
         unsafe extern "C" fn(Id, Sel, f64) -> Id,
@@ -616,7 +626,7 @@ pub fn set_sub_title(item: Id, text: &str, size: f64) {
 }
 
 // 按菜单等宽字体实测宽度截断文本（超长进程名用省略号），保证不会冲破列 tabStop
-pub fn truncate_menu_text(text: &str, max_width: f64, size: f64) -> String {
+fn truncate_menu_text_uncached(text: &str, max_width: f64, size: f64) -> String {
     let _pool = AutoreleasePool::new();
     let attrs = status_attrs(mono_font(size)); // +1
     if status_measure(text, attrs) <= max_width {
@@ -638,6 +648,34 @@ pub fn truncate_menu_text(text: &str, max_width: f64, size: f64) -> String {
     release(attrs);
     let prefix: String = chars[..lo].iter().collect();
     format!("{prefix}…")
+}
+
+// 按 (文本, max_width, size) 缓存截断结果，避免菜单展开时逐行重复建池与约 6 次 sizeWithAttributes:
+// 桶键含宽度与字号位，语言/字体变化自动隔离；单桶条目有界，防止内存随进程名无限增长。
+const TRUNC_CACHE_MAX: usize = 512;
+type TruncBucket = HashMap<Box<str>, String>;
+type TruncCache = HashMap<(u64, u64), TruncBucket>;
+static TRUNC_CACHE: OnceLock<Mutex<TruncCache>> = OnceLock::new();
+
+pub fn truncate_menu_text(text: &str, max_width: f64, size: f64) -> String {
+    let bucket = (max_width.to_bits(), size.to_bits());
+    let cache = TRUNC_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(res) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&bucket)
+        .and_then(|m| m.get(text))
+    {
+        return res.clone();
+    }
+    let out = truncate_menu_text_uncached(text, max_width, size);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.entry(bucket).or_default();
+    if map.len() >= TRUNC_CACHE_MAX {
+        map.clear();
+    }
+    map.insert(text.into(), out.clone());
+    out
 }
 
 // 字体与属性字典按字号缓存：菜单每 tick 更新约 30~50 个标题，
@@ -769,6 +807,30 @@ pub fn prepare_icon(image: Id, size: f64, mono: bool) -> Option<Id> {
     }
 }
 
+// 警告色 NSColor 静态单例（+1 长期持有），避免每次嫌疑行重绘都新建颜色对象
+static WARN_COLOR: OnceLock<usize> = OnceLock::new();
+
+fn warn_color() -> Id {
+    if let Some(&p) = WARN_COLOR.get() {
+        return p as Id;
+    }
+    let _pool = AutoreleasePool::new();
+    let color: Id = msg_send!(
+        unsafe extern "C" fn(Id, Sel, f64, f64, f64, f64) -> Id,
+        class("NSColor"),
+        sel("colorWithRed:green:blue:alpha:"),
+        0.72f64,
+        0.22f64,
+        0.14f64,
+        1.0f64
+    );
+    let retained = call0(color, sel("retain")); // +1，进程生命周期内不释放
+    if WARN_COLOR.set(retained as usize).is_err() {
+        release(retained);
+    }
+    *WARN_COLOR.get().unwrap() as Id
+}
+
 // 应用行：在名称列前插入应用图标（NSTextAttachment），后续列的 tabStops 保持不变
 pub fn set_app_title(item: Id, text: &str, size: f64, icon: Option<Id>, warn: bool) {
     let _pool = AutoreleasePool::new();
@@ -827,15 +889,7 @@ pub fn set_app_title(item: Id, text: &str, size: f64, icon: Option<Id>, warn: bo
     }
     if warn {
         // 卡顿嫌疑行用低饱和深红提示（比 systemOrangeColor 对比度高、不晃眼），不占列宽、不动 tab 对齐
-        let color: Id = msg_send!(
-            unsafe extern "C" fn(Id, Sel, f64, f64, f64, f64) -> Id,
-            class("NSColor"),
-            sel("colorWithRed:green:blue:alpha:"),
-            0.72f64,
-            0.22f64,
-            0.14f64,
-            1.0f64
-        );
+        let color = warn_color();
         let len: u64 = msg_send!(
             unsafe extern "C" fn(Id, Sel) -> u64,
             attr_str,
@@ -958,15 +1012,6 @@ pub fn plist_string(dict: Id, key: &str) -> Option<String> {
     ns_to_string(plist_object(dict, key))
 }
 
-pub fn plist_bool(dict: Id, key: &str) -> Option<bool> {
-    let _pool = AutoreleasePool::new();
-    let obj = plist_object(dict, key);
-    if obj.is_null() || !is_kind_of_class(obj, "NSNumber") {
-        return None;
-    }
-    Some(msg_send!(unsafe extern "C" fn(Id, Sel) -> i8, obj, sel("boolValue")) != 0)
-}
-
 pub fn plist_i64(dict: Id, key: &str) -> Option<i64> {
     let _pool = AutoreleasePool::new();
     let obj = plist_object(dict, key);
@@ -1012,7 +1057,7 @@ pub fn defaults_set_string(key: &str, value: &str) {
 // 设置视图的悬停提示（状态栏按钮 tooltip）
 pub fn set_tooltip(view: Id, text: &str) {
     let _pool = AutoreleasePool::new();
-    call1(view, sel("setToolTip:"), str_to_ns(text));
+    call1_void(view, sel("setToolTip:"), str_to_ns(text));
 }
 
 // 写入系统剪贴板（纯文本）
@@ -1080,7 +1125,6 @@ mod tests {
             plist_string(dict, "SMARTStatus").as_deref(),
             Some("Verified")
         );
-        assert_eq!(plist_bool(dict, "SolidState"), Some(true));
         assert_eq!(
             plist_string(dict, "ParentWholeDisk").as_deref(),
             Some("disk0")
@@ -1215,6 +1259,22 @@ mod tests {
             crate::layout::STATUS_FONT_SIZE_MIN,
         );
         assert!(out.ends_with("… 100%"));
+    }
+
+    #[test]
+    fn truncate_menu_text_cache_is_bounded_and_consistent() {
+        let bucket = (crate::layout::SUB_NAME_MAX_W.to_bits(), 13.0f64.to_bits());
+        for i in 0..(TRUNC_CACHE_MAX + 40) {
+            let name = format!("ProcessName{i}VeryLongSuffix");
+            assert_eq!(
+                truncate_menu_text(&name, crate::layout::SUB_NAME_MAX_W, 13.0),
+                truncate_menu_text_uncached(&name, crate::layout::SUB_NAME_MAX_W, 13.0)
+            );
+        }
+        let guard = TRUNC_CACHE.get().unwrap().lock().unwrap();
+        assert!(guard
+            .get(&bucket)
+            .is_some_and(|m| m.len() <= TRUNC_CACHE_MAX));
     }
 
     #[test]

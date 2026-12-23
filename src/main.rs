@@ -252,14 +252,16 @@ fn tick(state: &mut AppState) -> f64 {
     let mem_free = snap.mem.pressure_free;
     let top_cpu_app = top_app_by(&snap, |a| a.cpu, settings.lang);
     let top_mem_app = top_app_by(&snap, |a| a.mem_kb as f64, settings.lang);
-    let leak_samples = if config::leak_alert_enabled() && has_cpu {
-        Some(
-            snap.apps
-                .iter()
-                .map(|a| (a.name.clone(), a.mem_kb))
-                .collect::<Vec<_>>(),
-        )
+    // 内存泄漏观察哨（默认关闭）：纯内存滚动窗口，不落盘；直接以 &str 引用快照，不克隆应用名
+    let leak_event = if config::leak_alert_enabled() && has_cpu {
+        let samples: Vec<(&str, u64)> = snap
+            .apps
+            .iter()
+            .map(|a| (a.name.as_str(), a.mem_kb))
+            .collect();
+        state.leak.observe(now, &samples)
     } else {
+        state.leak.reset();
         None
     };
     // 缓存本次采样：点击表头排序时用它立即重排刷新
@@ -290,18 +292,14 @@ fn tick(state: &mut AppState) -> f64 {
         state.alert.reset();
     }
 
-    // 内存泄漏观察哨（默认关闭）：纯内存滚动窗口，不落盘
-    if let Some(samples) = leak_samples {
-        if let Some(ev) = state.leak.observe(now, &samples) {
-            let body = tr(settings.lang, Msg::AlertLeak)
-                .replace("{delta}", &sampler::human_mem(ev.delta_kb))
-                .replace("{from}", &sampler::human_mem(ev.from_kb))
-                .replace("{to}", &sampler::human_mem(ev.to_kb))
-                .replace("{app}", &ev.app);
-            let _ = notify::send("X-Monitor", &body);
-        }
-    } else {
-        state.leak.reset();
+    // 内存泄漏观察哨：通知在状态栏刷新后统一发出
+    if let Some(ev) = leak_event {
+        let body = tr(settings.lang, Msg::AlertLeak)
+            .replace("{delta}", &sampler::human_mem(ev.delta_kb))
+            .replace("{from}", &sampler::human_mem(ev.from_kb))
+            .replace("{to}", &sampler::human_mem(ev.to_kb))
+            .replace("{app}", &ev.app);
+        let _ = notify::send("X-Monitor", &body);
     }
     total_cpu
 }
@@ -351,6 +349,8 @@ fn apply_settings() {
             None => return,
         };
         let settings = config::settings();
+        // 菜单保持展开时切换「显示电池」也要立即同步采集状态
+        battery::set_active(state.menu_open && settings.show_battery);
         let snap = match state.last_snap.as_mut() {
             Some(s) => s,
             None => return,
@@ -762,7 +762,6 @@ mod tests {
             csw_delta: 0,
             threadnum_delta: 0,
             numrunning: 0,
-            cpu_time_delta_ns: 0,
             throttled_procs: 0,
         };
         let text = app_details_with_path(
