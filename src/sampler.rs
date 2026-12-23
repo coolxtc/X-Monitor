@@ -878,7 +878,7 @@ impl Snapshot {
             action: RowAction::OpenActivity,
         });
         rows.push(Row::Action {
-            // 版本号右对齐在 ACTION_TABS[1]，便于一眼确认当前运行版本
+            // 版本号由 ACTION_TABS[1] 的左对齐 tab 定位到 610pt，便于一眼确认当前运行版本
             text: format!(
                 "{}\tv{}",
                 tr(lang, Msg::QuitSelf),

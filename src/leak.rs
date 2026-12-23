@@ -1,9 +1,10 @@
 // 内存泄漏观察哨：纯内存滚动窗口状态机，无系统依赖、无 I/O、无额外线程。
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-// 帧数与每 app 状态表上限，保证长期运行内存有界
-const MAX_FRAMES: usize = 180;
+// 单 app 历史长度与状态表上限；总历史由 10 分钟时间窗口天然有界，不设全局配额
+// （每 app 最多 120 帧 @5s，数百应用合计约 1~2MB，避免配额削短窗口导致漏报）
+const MAX_APP_SAMPLES: usize = 180;
 const MAX_STATES: usize = 16;
 
 /// 泄漏判定结果
@@ -15,7 +16,7 @@ pub struct LeakEvent {
     pub delta_kb: u64,
 }
 
-/// 判定参数：默认 10 分钟窗口、8 分钟最小跨度、512MB 增长、10% 回落、6 个样本、2 小时冷却
+/// 判定参数：默认 10 分钟窗口、8 分钟最小跨度、512MiB 增长、10% 回落、6 个样本、2 小时冷却
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LeakConfig {
     pub window: Duration,
@@ -26,15 +27,12 @@ pub struct LeakConfig {
     pub cooldown: Duration,
 }
 
-// f64 字段的 PartialEq 已提供，按契约保留 Eq 标记以便配置结构体整体比较
-impl Eq for LeakConfig {}
-
 impl Default for LeakConfig {
     fn default() -> Self {
         Self {
             window: Duration::from_secs(600),
             min_span: Duration::from_secs(480),
-            min_growth_kb: 512 * 1024,
+            min_growth_kb: 512 * 1024, // 512MiB
             max_regression_ratio: 0.1,
             min_samples: 6,
             cooldown: Duration::from_secs(2 * 3600),
@@ -49,11 +47,11 @@ struct AppState {
     baseline: Option<(Instant, u64)>,
 }
 
-/// 泄漏观察哨：按 app 名维护滚动采样帧与冷却/基线状态
+/// 泄漏观察哨：按 app 名维护有界采样历史与冷却/基线状态
 #[derive(Debug, Clone, Default)]
 pub struct LeakWatch {
     config: LeakConfig,
-    frames: VecDeque<(Instant, Vec<(String, u64)>)>,
+    history: HashMap<String, VecDeque<(Instant, u64)>>,
     states: VecDeque<(String, AppState)>,
 }
 
@@ -71,22 +69,23 @@ impl LeakWatch {
         }
     }
 
-    /// 清空全部窗口帧与每 app 冷却/基线状态
+    /// 清空全部采样历史与每 app 冷却/基线状态
     pub fn reset(&mut self) {
-        self.frames.clear();
+        self.history.clear();
         self.states.clear();
+    }
+
+    /// 当前历史中的总样本数（测试用）
+    #[cfg(test)]
+    fn total_samples(&self) -> usize {
+        self.history.values().map(VecDeque::len).sum()
     }
 
     /// 每轮采样调用一次；返回增长绝对量最大的合格 app（每轮至多一个事件）
     pub fn observe(&mut self, now: Instant, samples: &[(String, u64)]) -> Option<LeakEvent> {
-        // 淘汰超出时间窗口的旧帧
-        while let Some((t, _)) = self.frames.front() {
-            if now.saturating_duration_since(*t) > self.config.window {
-                self.frames.pop_front();
-            } else {
-                break;
-            }
-        }
+        // 按时间窗口与单 app 上限裁剪历史，并清理失效的冷却/基线状态
+        self.prune_history(now);
+        self.cleanup_states(now);
 
         // 逐 app 评估当前候选，选出增长绝对量最大者（同量时按 app 名字典序保证确定性）
         let mut best: Option<LeakEvent> = None;
@@ -104,28 +103,55 @@ impl LeakWatch {
             }
         }
 
-        // 记录本轮帧，只存本轮出现的 (app, kb)；帧数有界
-        self.frames.push_back((now, samples.to_vec()));
-        while self.frames.len() > MAX_FRAMES {
-            self.frames.pop_front();
+        // 增量记录本轮采样；历史长度由 prune_history 的时间窗口与单 app 上限约束
+        for (app, kb) in samples {
+            let queue = self.history.entry(app.clone()).or_default();
+            queue.push_back((now, *kb));
+            while queue.len() > MAX_APP_SAMPLES {
+                queue.pop_front();
+            }
         }
 
-        // 维护最近活跃的 app 状态表，容量有界
-        for (app, _) in samples {
-            self.touch_state(app);
-        }
-
-        // 触发后：记录该 app 冷却起点，并把观察基线重置为当前值，清理该 app 的历史帧
+        // 只为触发事件的 app 维护冷却/基线状态，避免无状态 app 挤掉冷却条目
         if let Some(ev) = &best {
-            let state = self.touch_state(&ev.app);
+            let state = self.touch_state(&ev.app, now);
             state.cooldown_since = Some(now);
             state.baseline = Some((now, ev.to_kb));
-            for (_, frame) in &mut self.frames {
-                frame.retain(|(name, _)| name != &ev.app);
+            // 触发后清理该 app 历史，避免旧增长立刻参与下一轮判定
+            if let Some(queue) = self.history.get_mut(&ev.app) {
+                queue.clear();
             }
         }
 
         best
+    }
+
+    // 按时间窗口与单 app 上限淘汰最旧样本，并移除空队列
+    fn prune_history(&mut self, now: Instant) {
+        for queue in self.history.values_mut() {
+            while let Some(&(t, _)) = queue.front() {
+                if now.saturating_duration_since(t) > self.config.window
+                    || queue.len() > MAX_APP_SAMPLES
+                {
+                    queue.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.history.retain(|_, queue| !queue.is_empty());
+    }
+
+    // 冷却结束或基线超过窗口的条目不再占位，避免长期挤占状态表
+    fn cleanup_states(&mut self, now: Instant) {
+        self.states.retain(|(_, state)| {
+            state
+                .cooldown_since
+                .is_some_and(|since| now.saturating_duration_since(since) < self.config.cooldown)
+                || state
+                    .baseline
+                    .is_some_and(|(bt, _)| now.saturating_duration_since(bt) <= self.config.window)
+        });
     }
 
     // 查找指定 app 的状态
@@ -136,8 +162,8 @@ impl LeakWatch {
             .map(|(_, state)| state)
     }
 
-    // 将 app 标记为最近活跃并返回其可变状态；超出上限时清理最旧项
-    fn touch_state(&mut self, app: &str) -> &mut AppState {
+    // 将 app 标记为最近活跃并返回其可变状态；超限时优先淘汰失效或最旧的活跃项
+    fn touch_state(&mut self, app: &str, now: Instant) -> &mut AppState {
         if let Some(idx) = self.states.iter().position(|(name, _)| name == app) {
             if let Some((_, state)) = self.states.remove(idx) {
                 self.states.push_back((app.to_string(), state));
@@ -146,7 +172,18 @@ impl LeakWatch {
             self.states
                 .push_back((app.to_string(), AppState::default()));
             while self.states.len() > MAX_STATES {
-                self.states.pop_front();
+                let idx = self
+                    .states
+                    .iter()
+                    .position(|(_, s)| {
+                        !(s.cooldown_since.is_some_and(|since| {
+                            now.saturating_duration_since(since) < self.config.cooldown
+                        }) || s.baseline.is_some_and(|(bt, _)| {
+                            now.saturating_duration_since(bt) <= self.config.window
+                        }))
+                    })
+                    .unwrap_or(0);
+                self.states.remove(idx);
             }
         }
         // 刚完成 push_back，back_mut 必然存在
@@ -162,21 +199,24 @@ impl LeakWatch {
                 return None;
             }
         }
-        let baseline = state.and_then(|s| s.baseline);
+        // 基线超过窗口后失效，保证 first_t 落在窗口内
+        let baseline = state
+            .and_then(|s| s.baseline)
+            .filter(|(bt, _)| now.saturating_duration_since(*bt) <= self.config.window);
 
-        // 汇总基线点与窗口内该 app 的历史采样，再追加本轮采样
+        // 汇总窗口内基线与该 app 的历史采样，再追加本轮采样
         let mut points: Vec<(Instant, u64)> = Vec::new();
         if let Some((bt, bv)) = baseline {
             points.push((bt, bv));
         }
-        for (t, frame) in &self.frames {
-            if let Some((bt, _)) = baseline {
-                if *t <= bt {
-                    continue;
+        if let Some(queue) = self.history.get(app) {
+            for &(t, kb) in queue {
+                if let Some((bt, _)) = baseline {
+                    if t <= bt {
+                        continue;
+                    }
                 }
-            }
-            if let Some((_, kb)) = frame.iter().find(|(name, _)| name == app) {
-                points.push((*t, *kb));
+                points.push((t, kb));
             }
         }
         points.push((now, current_kb));
@@ -197,6 +237,10 @@ impl LeakWatch {
         }
         let delta_kb = last_kb - first_kb;
         if delta_kb < self.config.min_growth_kb {
+            return None;
+        }
+        // 至少 3 个采样点高于首值，排除长期持平后单次突增
+        if points.iter().filter(|&&(_, kb)| kb > first_kb).count() < 3 {
             return None;
         }
 
@@ -395,14 +439,38 @@ mod tests {
     fn bounds_are_capped() {
         let w = &mut LeakWatch::new();
         let base = Instant::now();
+        let mut last = base;
         for i in 0..300u64 {
             let app = format!("App{}", i % 40);
-            let _ = push(w, base, i * 2, &app, 1_000_000);
+            last = base + Duration::from_secs(i * 2);
+            let _ = w.observe(last, &[(app, 1_000_000)]);
         }
-        assert!(w.frames.len() <= MAX_FRAMES);
+        assert!(w.history.values().all(|q| q.len() <= MAX_APP_SAMPLES));
+        assert!(w.history.values().all(|q| q
+            .front()
+            .is_some_and(|(t, _)| last.saturating_duration_since(*t) <= w.config.window)));
         assert!(w.states.len() <= MAX_STATES);
-        // 每帧只存本轮出现的 app
-        assert!(w.frames.iter().all(|(_, frame)| frame.len() == 1));
+        // 未触发告警的 app 不占用状态表
+        assert!(w.states.is_empty());
+    }
+
+    // 应用数量增长不削短单 app 窗口：历史只受时间窗口与单 app 帧数约束
+    #[test]
+    fn history_window_does_not_shrink_with_many_apps() {
+        let w = &mut LeakWatch::new();
+        let base = Instant::now();
+        let samples: Vec<(String, u64)> =
+            (0..100).map(|i| (format!("App{}", i), 1_000_000)).collect();
+        for i in 0..200u64 {
+            let now = base + Duration::from_secs(i * 2);
+            let _ = w.observe(now, &samples);
+            assert!(w.history.values().all(|q| q.len() <= MAX_APP_SAMPLES));
+            assert!(w.history.values().all(|q| q
+                .front()
+                .is_some_and(|(t, _)| now.saturating_duration_since(*t) <= w.config.window)));
+        }
+        assert_eq!(w.history.len(), 100);
+        assert!(w.states.is_empty());
     }
 
     // reset 清空状态
@@ -414,7 +482,8 @@ mod tests {
             push(w, base, i * 100, "App", 1_000_000 + i * 160_000);
         }
         w.reset();
-        assert!(w.frames.is_empty());
+        assert!(w.history.is_empty());
+        assert_eq!(w.total_samples(), 0);
         assert!(w.states.is_empty());
         // 冷却与历史均已清除，重新喂入同样序列应再次触发
         let mut got = None;
@@ -483,5 +552,104 @@ mod tests {
             got2 = push(w2, base, i * 100, "Big", u64::MAX - i * 200);
         }
         assert!(got2.is_none());
+    }
+
+    // 冷却期内样本数与增长均充分仍不触发；冷却结束后同样序列可触发
+    #[test]
+    fn cooldown_suppresses_qualified_growth() {
+        let base = Instant::now();
+        let run = |cooldown: Duration| -> Option<LeakEvent> {
+            let w = &mut LeakWatch::with_config(LeakConfig {
+                cooldown,
+                ..Default::default()
+            });
+            for i in 0..6u64 {
+                let got = push(w, base, i * 100, "App", 1_000_000 + i * 160_000);
+                if i < 5 {
+                    assert!(got.is_none());
+                } else {
+                    assert_eq!(got.expect("首次应触发").delta_kb, 800_000);
+                }
+            }
+            // 首次触发在 t=500；此后样本数、跨度与增长都充分
+            for i in 1..=6u64 {
+                if let Some(ev) = push(w, base, 500 + i * 100, "App", 1_800_000 + i * 150_000) {
+                    return Some(ev);
+                }
+            }
+            None
+        };
+        assert!(
+            run(Duration::from_secs(2 * 3600)).is_none(),
+            "长冷却期内不应重触发"
+        );
+        let ev = run(Duration::from_secs(60)).expect("短冷却结束后应重触发");
+        assert_eq!(ev.from_kb, 1_800_000);
+        assert_eq!(ev.delta_kb, 750_000);
+    }
+
+    // 很多无状态 app 轮转时，触发过的 app 冷却/基线不被挤出
+    #[test]
+    fn cooldown_state_survives_stateless_app_rotation() {
+        let w = &mut LeakWatch::new();
+        let base = Instant::now();
+        for i in 0..6u64 {
+            push(w, base, i * 100, "A", 1_000_000 + i * 160_000);
+        }
+        assert!(w.find_state("A").is_some());
+        // 30 轮 × 16 个无状态 app 轮转
+        for i in 0..30u64 {
+            let samples: Vec<(String, u64)> = (0..16)
+                .map(|j| (format!("Other{}", j), 1_000_000))
+                .collect();
+            let _ = w.observe(base + Duration::from_secs(600 + i * 10), &samples);
+        }
+        let state = w.find_state("A").expect("A 的冷却/基线应保留");
+        assert!(state.cooldown_since.is_some());
+        assert_eq!(
+            state.baseline,
+            Some((base + Duration::from_secs(500), 1_800_000))
+        );
+        assert_eq!(w.states.len(), 1);
+    }
+
+    // 基线超过窗口后丢弃，保证 first_t 落在窗口内
+    #[test]
+    fn expired_baseline_is_discarded() {
+        let cfg = LeakConfig {
+            cooldown: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let w = &mut LeakWatch::with_config(cfg);
+        let base = Instant::now();
+        for i in 0..6u64 {
+            push(w, base, i * 100, "App", 1_000_000 + i * 160_000);
+        }
+        // t=500 触发，基线 (500, 1_800_000)；之后缓慢增长，累计不足以触发
+        for i in 1..=6u64 {
+            let got = push(w, base, 500 + i * 100, "App", 1_800_000 + i * 80_000);
+            assert!(got.is_none());
+        }
+        // t=1110：旧基线已超出 600s 窗口，窗口内首点为 (600, 1_880_000)
+        let ev = push(w, base, 1110, "App", 2_880_000).expect("窗口内持续增长应触发");
+        assert_eq!(ev.from_kb, 1_880_000);
+        assert_eq!(ev.delta_kb, 1_000_000);
+    }
+
+    // 窗口内长期持平后仅末次突增，不满足持续增长语义
+    #[test]
+    fn flat_then_single_spike_does_not_trigger() {
+        let w = &mut LeakWatch::new();
+        let base = Instant::now();
+        for i in 0..8u64 {
+            assert!(push(w, base, i * 60, "App", 1_000_000).is_none());
+        }
+        // 前 8 分钟持平，末次 +600MB；仅 1 个采样点高于首值
+        assert!(push(w, base, 480, "App", 1_600_000).is_none());
+        assert!(push(w, base, 540, "App", 1_900_000).is_none());
+        // 后续继续增长，窗口内至少 3 点高于首值才触发
+        let ev = push(w, base, 600, "App", 2_200_000).expect("持续增长应触发");
+        assert_eq!(ev.from_kb, 1_000_000);
+        assert_eq!(ev.delta_kb, 1_200_000);
     }
 }

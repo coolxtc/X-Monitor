@@ -50,6 +50,7 @@ extern "C" {
     fn CFAbsoluteTimeGetCurrent() -> CFAbsoluteTime;
     fn CFRelease(cf: *const c_void);
     static kCFRunLoopCommonModes: CFStringRef;
+    static kCFRunLoopDefaultMode: CFStringRef;
 }
 
 struct AppState {
@@ -135,15 +136,7 @@ unsafe extern "C" fn apply_menu_events_callback(timer: CFRunLoopTimerRef, _info:
             Some(s) => s,
             None => return,
         };
-        if menu_diff != 0 {
-            state.menu_open = menu_diff > 0;
-            if !state.menu_open {
-                state.submenu_open = 0;
-                state.frozen_order = None;
-            } else {
-                refresh_on_menu_open(state);
-            }
-        }
+        // 先处理子菜单事件，再处理主菜单事件：主菜单关闭分支仍会把 submenu_open/frozen_order 清零
         if submenu_diff != 0 {
             let next = (state.submenu_open as i32 + submenu_diff).max(0) as u32;
             if next == 0 {
@@ -155,6 +148,15 @@ unsafe extern "C" fn apply_menu_events_callback(timer: CFRunLoopTimerRef, _info:
                     .map(|snap| snap.apps.iter().map(|a| a.name.clone()).collect());
             }
             state.submenu_open = next;
+        }
+        if menu_diff != 0 {
+            state.menu_open = menu_diff > 0;
+            if !state.menu_open {
+                state.submenu_open = 0;
+                state.frozen_order = None;
+            } else {
+                refresh_on_menu_open(state);
+            }
         }
     });
     CFRelease(timer as *const c_void);
@@ -170,10 +172,11 @@ fn refresh_on_menu_open(state: &mut AppState) {
         menu_builder,
         last_snap,
         menu_has_data,
+        submenu_open,
         ..
     } = state;
     if let Some(snap) = last_snap.as_ref() {
-        menu_builder.update(snap, true);
+        menu_builder.update(snap, *submenu_open == 0);
         menu_builder.sync_settings(&snap.settings);
         *menu_has_data = snap.has_cpu;
     }
@@ -263,10 +266,10 @@ fn tick(state: &mut AppState) -> f64 {
     if let Some(samples) = leak_samples {
         if let Some(ev) = state.leak.observe(now, &samples) {
             let body = tr(settings.lang, Msg::AlertLeak)
-                .replace("{app}", &ev.app)
                 .replace("{delta}", &sampler::human_mem(ev.delta_kb))
                 .replace("{from}", &sampler::human_mem(ev.from_kb))
-                .replace("{to}", &sampler::human_mem(ev.to_kb));
+                .replace("{to}", &sampler::human_mem(ev.to_kb))
+                .replace("{app}", &ev.app);
             let _ = notify::send("X-Monitor", &body);
         }
     } else {
@@ -296,7 +299,8 @@ pub fn on_settings_changed() {
                 flag.set(false);
                 return;
             }
-            CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+            // DefaultMode：menu tracking 期间 spin 的不是该 mode，真正延后到 tracking 结束
+            CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopDefaultMode);
         }
     });
 }
@@ -438,6 +442,25 @@ pub fn copy_app_details(name: &str) {
     });
 }
 
+// 退出/强制退出前核对 PID 与期望应用名：以最近一次快照为准，避免 PID 复用或行错配误杀
+pub(crate) fn verify_quit_target(pid: i32, expected_name: &str) -> bool {
+    if pid <= 1 || expected_name.is_empty() {
+        return false;
+    }
+    STATE.with(|cell| {
+        let guard = cell.borrow();
+        let Some(state) = guard.as_ref() else {
+            return false;
+        };
+        let Some(snap) = state.last_snap.as_ref() else {
+            return false;
+        };
+        snap.apps
+            .iter()
+            .any(|app| app.name == expected_name && app.main_pid == pid)
+    })
+}
+
 fn idle_interval(state: &AppState) -> f64 {
     if state.idle_ticks >= 3 {
         10.0
@@ -475,7 +498,7 @@ pub fn refresh_after_sort() {
             None => return,
         };
         snap.resort();
-        state.menu_builder.update(snap, true);
+        state.menu_builder.update(snap, state.submenu_open == 0);
     });
 }
 

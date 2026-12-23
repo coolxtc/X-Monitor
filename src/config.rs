@@ -168,31 +168,48 @@ pub fn set_alert_enabled(v: bool) -> Settings {
     update(|s| s.alert_enabled = v)
 }
 
+// 纯 clamp 函数：与 parse_range 的上下界保持一致，便于无副作用单测
+fn clamp_alert_cpu(v: u8) -> u8 {
+    v.clamp(50, 99)
+}
+
+fn clamp_alert_streak(v: u32) -> u32 {
+    v.clamp(1, 60)
+}
+
+fn clamp_alert_cooldown_min(v: u64) -> u64 {
+    v.clamp(1, 1440)
+}
+
 pub fn set_alert_cpu(v: u8) -> Settings {
-    update(|s| s.alert_cpu = v.clamp(50, 99))
+    update(|s| s.alert_cpu = clamp_alert_cpu(v))
 }
 
 pub fn set_alert_streak(v: u32) -> Settings {
-    update(|s| s.alert_streak = v.clamp(1, 60))
+    update(|s| s.alert_streak = clamp_alert_streak(v))
 }
 
 pub fn set_alert_cooldown_min(v: u64) -> Settings {
-    update(|s| s.alert_cooldown_min = v.clamp(1, 1440))
+    update(|s| s.alert_cooldown_min = clamp_alert_cooldown_min(v))
 }
 
 pub fn set_leak_alert(v: bool) -> Settings {
     update(|s| s.leak_alert = v)
 }
 
-// 从当前生效配置材质化告警状态机参数；设置菜单切换即时反映到下一轮采样
-pub fn alert_config() -> crate::alert::AlertConfig {
-    let s = settings();
+// 纯换算：从 Settings 材质化告警状态机参数（阈值减 10 为迟滞下限，冷却分钟换算为秒）
+fn alert_config_from(s: Settings) -> crate::alert::AlertConfig {
     crate::alert::AlertConfig {
         cpu_threshold: s.alert_cpu as f64,
         cpu_exit_threshold: s.alert_cpu as f64 - 10.0,
         streak: s.alert_streak,
         cooldown: std::time::Duration::from_secs(s.alert_cooldown_min * 60),
     }
+}
+
+// 从当前生效配置材质化告警状态机参数；设置菜单切换即时反映到下一轮采样
+pub fn alert_config() -> crate::alert::AlertConfig {
+    alert_config_from(settings())
 }
 
 pub fn leak_alert_enabled() -> bool {
@@ -353,5 +370,77 @@ mod tests {
         assert_eq!(s.alert_cpu, 90);
         assert_eq!(s.alert_streak, 3);
         assert_eq!(s.alert_cooldown_min, 30);
+    }
+
+    #[test]
+    fn parse_range_includes_bounds_and_falls_back_outside() {
+        // CPU 阈值 50..=99，默认 90
+        assert_eq!(parse_range(Some("50".into()), 50u8, 99, 90), 50);
+        assert_eq!(parse_range(Some("99".into()), 50u8, 99, 90), 99);
+        assert_eq!(parse_range(Some("49".into()), 50u8, 99, 90), 90);
+        assert_eq!(parse_range(Some("100".into()), 50u8, 99, 90), 90);
+        // 连续次数 1..=60，默认 3
+        assert_eq!(parse_range(Some("1".into()), 1u32, 60, 3), 1);
+        assert_eq!(parse_range(Some("60".into()), 1u32, 60, 3), 60);
+        assert_eq!(parse_range(Some("0".into()), 1u32, 60, 3), 3);
+        assert_eq!(parse_range(Some("61".into()), 1u32, 60, 3), 3);
+        // 冷却分钟 1..=1440，默认 30
+        assert_eq!(parse_range(Some("1".into()), 1u64, 1440, 30), 1);
+        assert_eq!(parse_range(Some("1440".into()), 1u64, 1440, 30), 1440);
+        assert_eq!(parse_range(Some("0".into()), 1u64, 1440, 30), 30);
+        assert_eq!(parse_range(Some("1441".into()), 1u64, 1440, 30), 30);
+        // 非法字符串与缺失值同样回退默认值
+        assert_eq!(parse_range(Some("abc".into()), 50u8, 99, 90), 90);
+        assert_eq!(parse_range::<u8>(None, 50, 99, 90), 90);
+    }
+
+    #[test]
+    fn alert_setters_clamp_to_allowed_ranges() {
+        assert_eq!(clamp_alert_cpu(0), 50);
+        assert_eq!(clamp_alert_cpu(49), 50);
+        assert_eq!(clamp_alert_cpu(50), 50);
+        assert_eq!(clamp_alert_cpu(99), 99);
+        assert_eq!(clamp_alert_cpu(100), 99);
+        assert_eq!(clamp_alert_cpu(u8::MAX), 99);
+
+        assert_eq!(clamp_alert_streak(0), 1);
+        assert_eq!(clamp_alert_streak(1), 1);
+        assert_eq!(clamp_alert_streak(60), 60);
+        assert_eq!(clamp_alert_streak(61), 60);
+        assert_eq!(clamp_alert_streak(u32::MAX), 60);
+
+        assert_eq!(clamp_alert_cooldown_min(0), 1);
+        assert_eq!(clamp_alert_cooldown_min(1), 1);
+        assert_eq!(clamp_alert_cooldown_min(1440), 1440);
+        assert_eq!(clamp_alert_cooldown_min(1441), 1440);
+        assert_eq!(clamp_alert_cooldown_min(u64::MAX), 1440);
+    }
+
+    #[test]
+    fn alert_config_converts_exit_threshold_and_cooldown() {
+        let def = alert_config_from(parse(&[]));
+        assert_eq!(def.cpu_threshold, 90.0);
+        assert_eq!(def.cpu_exit_threshold, def.cpu_threshold - 10.0);
+        assert_eq!(def.streak, 3);
+        assert_eq!(def.cooldown, std::time::Duration::from_secs(30 * 60));
+
+        let custom = alert_config_from(parse(&[
+            ("XMonAlertCpu", "70"),
+            ("XMonAlertStreak", "5"),
+            ("XMonAlertCooldownMin", "10"),
+        ]));
+        assert_eq!(custom.cpu_threshold, 70.0);
+        assert_eq!(custom.cpu_exit_threshold, 60.0);
+        assert_eq!(custom.cpu_exit_threshold, custom.cpu_threshold - 10.0);
+        assert_eq!(custom.streak, 5);
+        assert_eq!(custom.cooldown, std::time::Duration::from_secs(10 * 60));
+
+        let bounds = alert_config_from(parse(&[
+            ("XMonAlertCpu", "50"),
+            ("XMonAlertStreak", "60"),
+            ("XMonAlertCooldownMin", "1440"),
+        ]));
+        assert_eq!(bounds.cpu_exit_threshold, bounds.cpu_threshold - 10.0);
+        assert_eq!(bounds.cooldown, std::time::Duration::from_secs(1440 * 60));
     }
 }

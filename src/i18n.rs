@@ -155,7 +155,7 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             NotifyAlert => "高负载通知",
             ForceQuitVerb => "强制退出",
             CopyDetails => "复制进程详情",
-            AlertCpu => "整机 CPU 持续高于 {t}%，当前 {v}%，最高：{app}",
+            AlertCpu => "整机 CPU 持续高于 {t}% 连续 {s} 次，当前 {v}%，最高：{app}",
             AlertMem => "内存压力持续偏高，当前 {v}，最高：{app}",
             AlertLeak => "「{app}」内存持续增长 {delta}（{from} → {to}），可能存在泄漏",
             AlertRules => "告警规则",
@@ -164,7 +164,7 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             AlertStreakHeading => "连续次数（5s/10s 采样，3 次约 15–30 秒）",
             AlertCooldownHeading => "通知冷却（同类通知最短间隔）",
             LeakAlert => "内存泄漏观察哨",
-            LeakDesc => "10 分钟增长 ≥512MB 时提醒；仅内存窗口、不落盘",
+            LeakDesc => "10 分钟增长 ≥512 MiB 时提醒；仅内存窗口、不落盘",
         },
         Lang::En => match msg {
             ColApp => "App",
@@ -227,7 +227,7 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             AlertStreakHeading => "Consecutive Samples (3 ≈ 15–30s at 5s/10s)",
             AlertCooldownHeading => "Cooldown (min gap per alert type)",
             LeakAlert => "Memory Leak Watch",
-            LeakDesc => "Alerts on ≥512MB growth in 10 min; in-memory only",
+            LeakDesc => "Alerts on ≥512 MiB growth in 10 min; in-memory only",
         },
     }
 }
@@ -256,5 +256,118 @@ mod tests {
         assert_eq!(tr(Lang::En, Sampling), "Sampling…");
         // CPU 缩写两种语言一致
         assert_eq!(tr(Lang::Zh, ColCpu), tr(Lang::En, ColCpu));
+    }
+
+    // 提取文案中 {...} 占位符名，用于中英文一致性校验
+    fn placeholders(s: &str) -> std::collections::BTreeSet<&str> {
+        let mut set = std::collections::BTreeSet::new();
+        let mut rest = s;
+        while let Some(start) = rest.find('{') {
+            let tail = &rest[start + 1..];
+            match tail.find('}') {
+                Some(end) => {
+                    set.insert(&tail[..end]);
+                    rest = &tail[end + 1..];
+                }
+                None => break,
+            }
+        }
+        set
+    }
+
+    #[test]
+    fn zh_and_en_placeholders_match_for_all_messages() {
+        use Msg::*;
+        // 穷举全部 Msg 变体，避免新增文案漏测
+        let all = [
+            ColApp,
+            ColCpu,
+            ColMem,
+            ColProc,
+            ColNet,
+            ColDisk,
+            SystemBackground,
+            UserAppsTotal,
+            TotalLoad,
+            MemorySection,
+            BatterySection,
+            StorageSection,
+            OpenActivity,
+            QuitSelf,
+            QuitVerb,
+            Settings,
+            ShowBattery,
+            ShowStorage,
+            LaunchAtLogin,
+            Language,
+            Sampling,
+            MemoryPressure,
+            Normal,
+            Warning,
+            Critical,
+            PhysicalMemory,
+            UsedMemory,
+            WiredMemory,
+            CachedFiles,
+            Compressed,
+            SwapUsed,
+            AppMemory,
+            Battery,
+            PowerSource,
+            PowerAdapter,
+            MaxCapacity,
+            CycleCount,
+            Temperature,
+            NotAvailable,
+            StorageLabel,
+            UsedWord,
+            PeakLabel,
+            TopApp,
+            StatusBarMode,
+            StatusRotate,
+            StatusCpu,
+            StatusDot,
+            MemShort,
+            NotifyAlert,
+            ForceQuitVerb,
+            CopyDetails,
+            AlertCpu,
+            AlertMem,
+            AlertLeak,
+            AlertRules,
+            AlertRulesDesc,
+            AlertCpuHeading,
+            AlertStreakHeading,
+            AlertCooldownHeading,
+            LeakAlert,
+            LeakDesc,
+        ];
+        for msg in all {
+            let zh = placeholders(tr(Lang::Zh, msg));
+            let en = placeholders(tr(Lang::En, msg));
+            assert_eq!(
+                zh, en,
+                "中英文占位符不一致：{:?}（中文 {:?}，英文 {:?}）",
+                msg, zh, en
+            );
+        }
+        // CPU 通知正文必须包含连续采样次数占位符
+        assert!(placeholders(tr(Lang::Zh, AlertCpu)).contains("s"));
+        assert!(placeholders(tr(Lang::En, AlertCpu)).contains("s"));
+    }
+
+    #[test]
+    fn leak_desc_uses_mib_unit() {
+        for lang in [Lang::Zh, Lang::En] {
+            let desc = tr(lang, Msg::LeakDesc);
+            assert!(
+                desc.contains("512 MiB"),
+                "{:?} 文案缺少 512 MiB：{}",
+                lang,
+                desc
+            );
+            assert!(!desc.contains("512MB"));
+            assert!(!desc.contains("512 MB"));
+        }
     }
 }

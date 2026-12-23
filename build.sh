@@ -39,9 +39,11 @@ fi
 rm -rf "$STAGE"
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 cp "$BIN_PATH" "$STAGE/Contents/MacOS/$BIN_NAME"
-if [ -f "assets/AppIcon.icns" ]; then
-    cp "assets/AppIcon.icns" "$STAGE/Contents/Resources/AppIcon.icns"
+if [ ! -f "assets/AppIcon.icns" ]; then
+    echo "error: assets/AppIcon.icns is missing (required by CFBundleIconFile)" >&2
+    exit 1
 fi
+cp "assets/AppIcon.icns" "$STAGE/Contents/Resources/AppIcon.icns"
 
 cat > "$STAGE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

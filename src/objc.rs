@@ -157,21 +157,8 @@ pub fn call3(receiver: Id, selector: Sel, a: Id, b: Id, c: Id) -> Id {
     )
 }
 
-pub fn call_int_msg(receiver: Id, selector: Sel) -> i32 {
-    msg_send!(unsafe extern "C" fn(Id, Sel) -> i32, receiver, selector)
-}
-
 pub fn call_i64_msg(receiver: Id, selector: Sel) -> i64 {
     msg_send!(unsafe extern "C" fn(Id, Sel) -> i64, receiver, selector)
-}
-
-pub fn call_int_to_obj(receiver: Id, selector: Sel, value: i32) -> Id {
-    msg_send!(
-        unsafe extern "C" fn(Id, Sel, i32) -> Id,
-        receiver,
-        selector,
-        value
-    )
 }
 
 #[link(name = "AppKit", kind = "framework")]
@@ -567,7 +554,8 @@ fn add_attr(s: Id, name: Id, value: Id, range: NSRange) {
     }
 }
 
-// 等宽标题 + 指定区间基线偏移（用于动作项里的 ↗：SF Mono 箭头字形偏高，需下移对齐中文）
+// 等宽标题 + 指定区间基线偏移（用于动作项里的 ↗：SF Mono 箭头字形偏高，需下移对齐中文；
+// 版本号由 ACTION_TABS[1] 的左对齐 tab 定位到 610pt，而非右对齐）
 pub fn set_action_title(item: Id, text: &str, size: f64) {
     let _pool = AutoreleasePool::new();
     let attrs = cached_attrs(&ACTION_ATTRS, &layout::ACTION_TABS, size);
@@ -686,7 +674,7 @@ fn create_attrs(locations: &[f64], size: f64) -> Id {
     }
 }
 
-// 返回 +1 且由缓存（TABLE_ATTRS / BOARD_ATTRS）长期持有的属性字典
+// 返回 +1 且由缓存（TABLE_ATTRS / BOARD_ATTRS / ACTION_ATTRS）长期持有的属性字典
 fn cached_attrs(which: &OnceLock<Mutex<HashMap<u64, usize>>>, locations: &[f64], size: f64) -> Id {
     let key = size.to_bits();
     let cache = which.get_or_init(|| Mutex::new(HashMap::new()));
@@ -862,7 +850,7 @@ mod tests {
     fn ns_to_string_rejects_non_string() {
         let _pool = AutoreleasePool::new();
         assert_eq!(ns_to_string(std::ptr::null_mut()), None);
-        let num = call_int_to_obj(class("NSNumber"), sel("numberWithInt:"), 1);
+        let num = call1f(class("NSNumber"), sel("numberWithDouble:"), 1.0);
         assert_eq!(ns_to_string(num), None);
         assert_eq!(ns_to_string(str_to_ns("ok")).as_deref(), Some("ok"));
     }

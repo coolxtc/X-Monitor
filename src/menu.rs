@@ -221,29 +221,41 @@ extern "C" fn quit_self(_this: Id, _cmd: *const c_void, _sender: Id) {
     call1(app, sel("terminate:"), std::ptr::null_mut());
 }
 
-// 点击应用子菜单的退出按钮：从 sender (NSMenuItem) 取 representedObject (NSNumber pid)
-extern "C" fn quit_app(_this: Id, _cmd: *const c_void, sender: Id) {
+// 从退出/强制退出菜单项的 representedObject ("<pid>\t<app_name>") 解析目标身份
+fn quit_target(sender: Id) -> Option<(i32, String)> {
+    let _pool = AutoreleasePool::new();
     let obj = call0(sender, sel("representedObject"));
-    if obj.is_null() {
-        return;
+    let repr = objc::ns_to_string(obj)?;
+    let (pid_str, name) = repr.split_once('\t')?;
+    let pid = pid_str.parse::<i32>().ok()?;
+    if pid <= 1 || name.is_empty() {
+        return None;
     }
-    let pid = objc::call_int_msg(obj, sel("intValue"));
-    if pid > 1 {
-        // 直接 kill(2)，不 fork 子进程
-        unsafe { kill(pid, SIGTERM) };
-    }
+    Some((pid, name.to_string()))
 }
 
-// 点击应用子菜单的强制退出按钮：从 sender 取 representedObject (NSNumber pid) 后 SIGKILL
-extern "C" fn force_quit_app(_this: Id, _cmd: *const c_void, sender: Id) {
-    let obj = call0(sender, sel("representedObject"));
-    if obj.is_null() {
+// 点击应用子菜单的退出按钮：先核对身份，再直接 kill(2)，不 fork 子进程
+extern "C" fn quit_app(_this: Id, _cmd: *const c_void, sender: Id) {
+    let Some((pid, name)) = quit_target(sender) else {
+        return;
+    };
+    if !crate::verify_quit_target(pid, &name) {
+        eprintln!("[x-monitor] quit target mismatch: pid {pid} name {name}");
         return;
     }
-    let pid = objc::call_int_msg(obj, sel("intValue"));
-    if pid > 1 {
-        unsafe { kill(pid, SIGKILL) };
+    unsafe { kill(pid, SIGTERM) };
+}
+
+// 点击应用子菜单的强制退出按钮：先核对身份，再 SIGKILL
+extern "C" fn force_quit_app(_this: Id, _cmd: *const c_void, sender: Id) {
+    let Some((pid, name)) = quit_target(sender) else {
+        return;
+    };
+    if !crate::verify_quit_target(pid, &name) {
+        eprintln!("[x-monitor] force quit target mismatch: pid {pid} name {name}");
+        return;
     }
+    unsafe { kill(pid, SIGKILL) };
 }
 
 // 点击应用子菜单的复制进程详情按钮：从 sender 取 representedObject (NSString 应用名)
@@ -292,6 +304,7 @@ fn register_target_class() -> Id {
 
 // 某个应用行已建好的子菜单缓存：用于内容未变时只刷新 CPU 文本，不替换 submenu
 struct SubmenuState {
+    app: String, // 记录 app.name，用于冻结行序时校验行标题与子菜单身份一致
     main_pid: i32,
     names: Vec<(String, i32)>, // tops 的 (comm, pid) 列表（决定子项数量/顺序）
     items: Vec<Id>,            // tops 子项指针（由 submenu 持有，随 submenu 一起失效）
@@ -344,7 +357,7 @@ impl MenuBuilder {
         let responds = if target.is_null() {
             false
         } else {
-            // 关键 action 全部注册成功才算 target 可用（退出/强制退出/复制详情/设置）
+            // 关键 action 与 NSMenuDelegate 方法全部注册成功才算 target 可用
             unsafe {
                 let cls = objc::object_getClass(target);
                 [
@@ -352,6 +365,8 @@ impl MenuBuilder {
                     "forceQuitApp:",
                     "copyDetails:",
                     "settingsAction:",
+                    "menuWillOpen:",
+                    "menuDidClose:",
                 ]
                 .iter()
                 .all(|name| objc::class_respondsToSelector(cls, sel(name)))
@@ -389,15 +404,18 @@ impl MenuBuilder {
         }
     }
 
-    // 返回 +1 NSMenuItem
+    // 返回 +1 NSMenuItem：representedObject 携带 "<pid>\t<app_name>" 供点击时核对身份
     fn make_quit_item(&self, pid: i32, name: &str) -> Id {
         let _pool = AutoreleasePool::new();
         let lang = config::settings().lang;
         let title = format!("{} {}", tr(lang, Msg::QuitVerb), name);
         let item = objc::new_menu_item(&title);
         objc::set_monospace_title(item, &title, FONT_SIZE);
-        let num = objc::call_int_to_obj(class("NSNumber"), sel("numberWithInt:"), pid);
-        call1(item, sel("setRepresentedObject:"), num);
+        call1(
+            item,
+            sel("setRepresentedObject:"),
+            objc::str_to_ns(&format!("{pid}\t{name}")),
+        );
         call1(item, sel("setTarget:"), self.target);
         call1(item, sel("setAction:"), sel("quitApp:") as Id);
         item
@@ -416,15 +434,18 @@ impl MenuBuilder {
         item
     }
 
-    // 返回 +1 NSMenuItem：强制退出应用
+    // 返回 +1 NSMenuItem：强制退出应用，representedObject 同样携带 "<pid>\t<app_name>"
     fn make_force_quit_item(&self, pid: i32, name: &str) -> Id {
         let _pool = AutoreleasePool::new();
         let lang = config::settings().lang;
         let title = format!("{} {}", tr(lang, Msg::ForceQuitVerb), name);
         let item = objc::new_menu_item(&title);
         objc::set_monospace_title(item, &title, FONT_SIZE);
-        let num = objc::call_int_to_obj(class("NSNumber"), sel("numberWithInt:"), pid);
-        call1(item, sel("setRepresentedObject:"), num);
+        call1(
+            item,
+            sel("setRepresentedObject:"),
+            objc::str_to_ns(&format!("{pid}\t{name}")),
+        );
         call1(item, sel("setTarget:"), self.target);
         call1(item, sel("setAction:"), sel("forceQuitApp:") as Id);
         item
@@ -710,7 +731,8 @@ impl MenuBuilder {
             return;
         }
         if let Some(state) = &mut self.submenus[slot] {
-            let same = state.main_pid == app.main_pid
+            let same = state.app == app.name
+                && state.main_pid == app.main_pid
                 && state.names.len() == app.tops.len()
                 && state
                     .names
@@ -739,6 +761,7 @@ impl MenuBuilder {
         call1(item, sel("setSubmenu:"), submenu);
         objc::release(submenu);
         self.submenus[slot] = Some(SubmenuState {
+            app: app.name.clone(),
             main_pid: app.main_pid,
             names: app
                 .tops
@@ -849,6 +872,7 @@ impl MenuBuilder {
                                 call1(item, sel("setSubmenu:"), submenu);
                                 objc::release(submenu);
                                 sub_state = Some(SubmenuState {
+                                    app: app.name.clone(),
                                     main_pid: app.main_pid,
                                     names: app
                                         .tops
@@ -953,15 +977,28 @@ impl MenuBuilder {
                     }
                 }
                 Row::App { idx: app_idx, text } => {
-                    if self.text_changed(idx, text) {
-                        objc::set_monospace_title(item, text, FONT_SIZE);
-                        self.set_last_text(idx, text);
-                    }
-                    match snap.apps.get(*app_idx) {
-                        Some(app) => self.sync_submenu(idx, item, app, allow_submenu_rebuild),
-                        None => {
-                            if allow_submenu_rebuild {
-                                self.drop_submenu(idx, item);
+                    // 冻结期间若该行身份（app 名 / main_pid）与缓存子菜单不一致，
+                    // 说明靠前 app 退出导致行左移：整行跳过，保持标题与子菜单同属旧 app
+                    let current = snap
+                        .apps
+                        .get(*app_idx)
+                        .map(|app| (app.name.as_str(), app.main_pid));
+                    let cached = self
+                        .submenus
+                        .get(idx)
+                        .and_then(|s| s.as_ref())
+                        .map(|s| (s.app.as_str(), s.main_pid));
+                    if allow_submenu_rebuild || cached.is_none() || current == cached {
+                        if self.text_changed(idx, text) {
+                            objc::set_monospace_title(item, text, FONT_SIZE);
+                            self.set_last_text(idx, text);
+                        }
+                        match snap.apps.get(*app_idx) {
+                            Some(app) => self.sync_submenu(idx, item, app, allow_submenu_rebuild),
+                            None => {
+                                if allow_submenu_rebuild {
+                                    self.drop_submenu(idx, item);
+                                }
                             }
                         }
                     }

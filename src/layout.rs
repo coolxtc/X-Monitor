@@ -105,7 +105,7 @@ pub struct Column {
 pub const TABLE_TABS: [f64; 7] = [0.0, 64.0, 268.0, 348.0, 418.0, 484.0, 550.0];
 // 内存/电池/存储看板 tabStops：左 / 中 / 右
 pub const BOARD_TABS: [f64; 3] = [0.0, 230.0, 465.0];
-// 底部动作行 tabStops：左侧动作名 / 右侧版本号（贴近菜单右缘）
+// 底部动作行 tabStops：左侧动作名 / 版本号（左对齐 tab 定位到 610pt，贴近菜单右缘）
 pub const ACTION_TABS: [f64; 2] = [0.0, 610.0];
 
 // 列顺序即表头顺序；表头相对数据行整体右移（setView 后 AppKit 重置 origin，偏移加在 cell 相对 x 上）。

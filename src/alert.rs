@@ -88,18 +88,7 @@ impl AlertState {
         self.mem = Channel::default();
     }
 
-    // 默认配置的测试兼容包装（生产统一走 observe_with）
-    #[cfg(test)]
-    pub fn observe(
-        &mut self,
-        sys_cpu: f64,
-        mem_pressure_state: u64,
-        now: Instant,
-    ) -> Option<AlertKind> {
-        self.observe_with(sys_cpu, mem_pressure_state, now, AlertConfig::default())
-    }
-
-    // 使用自定义阈值/连续次数/冷却的采样判定；默认配置与 observe 完全一致
+    // 使用自定义阈值/连续次数/冷却的采样判定
     pub fn observe_with(
         &mut self,
         sys_cpu: f64,
@@ -124,7 +113,8 @@ impl AlertState {
 
         // 2. 判定：只有真正返回时才清零计数并记录时间，
         //    被 CPU 抢先的内存通道保留满计数到下一轮
-        if cpu.count >= cfg.streak && cpu.ready(now, cfg.cooldown) {
+        // 低于当前阈值时，旧饱和计数不得触发矛盾告警
+        if sys_cpu >= cfg.cpu_threshold && cpu.count >= cfg.streak && cpu.ready(now, cfg.cooldown) {
             cpu.fire(now);
             return Some(AlertKind::Cpu);
         }
@@ -146,9 +136,18 @@ mod tests {
         let at = |s: u64| base + Duration::from_secs(s);
         let mut st = AlertState::new();
         // 连续 2 次不触发，第 3 次触发
-        assert_eq!(st.observe(95.0, 0, at(0)), None);
-        assert_eq!(st.observe(95.0, 0, at(1)), None);
-        assert_eq!(st.observe(95.0, 0, at(2)), Some(AlertKind::Cpu));
+        assert_eq!(
+            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(1), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(2), AlertConfig::default()),
+            Some(AlertKind::Cpu)
+        );
     }
 
     #[test]
@@ -157,24 +156,63 @@ mod tests {
         let at = |s: u64| base + Duration::from_secs(s);
         // 恰好 90.0 算超限
         let mut st = AlertState::new();
-        assert_eq!(st.observe(CPU_THRESHOLD, 0, at(0)), None);
-        assert_eq!(st.observe(CPU_THRESHOLD, 0, at(1)), None);
-        assert_eq!(st.observe(CPU_THRESHOLD, 0, at(2)), Some(AlertKind::Cpu));
+        assert_eq!(
+            st.observe_with(CPU_THRESHOLD, 0, at(0), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(CPU_THRESHOLD, 0, at(1), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(CPU_THRESHOLD, 0, at(2), AlertConfig::default()),
+            Some(AlertKind::Cpu)
+        );
 
         // 恰好 80.0 不清零（仍保持计数），79.99 才清零
         let mut st = AlertState::new();
-        assert_eq!(st.observe(95.0, 0, at(0)), None);
-        assert_eq!(st.observe(95.0, 0, at(1)), None);
-        assert_eq!(st.observe(80.0, 0, at(2)), None);
-        assert_eq!(st.observe(95.0, 0, at(3)), Some(AlertKind::Cpu));
+        assert_eq!(
+            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(1), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(80.0, 0, at(2), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(3), AlertConfig::default()),
+            Some(AlertKind::Cpu)
+        );
 
         let mut st = AlertState::new();
-        assert_eq!(st.observe(95.0, 0, at(0)), None);
-        assert_eq!(st.observe(95.0, 0, at(1)), None);
-        assert_eq!(st.observe(79.99, 0, at(2)), None);
-        assert_eq!(st.observe(95.0, 0, at(3)), None);
-        assert_eq!(st.observe(95.0, 0, at(4)), None);
-        assert_eq!(st.observe(95.0, 0, at(5)), Some(AlertKind::Cpu));
+        assert_eq!(
+            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(1), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(79.99, 0, at(2), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(3), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(4), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(5), AlertConfig::default()),
+            Some(AlertKind::Cpu)
+        );
     }
 
     #[test]
@@ -182,20 +220,44 @@ mod tests {
         let base = Instant::now();
         let at = |s: u64| base + Duration::from_secs(s);
         let mut st = AlertState::new();
-        assert_eq!(st.observe(95.0, 0, at(0)), None);
-        assert_eq!(st.observe(95.0, 0, at(1)), None);
-        assert_eq!(st.observe(95.0, 0, at(2)), Some(AlertKind::Cpu));
+        assert_eq!(
+            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(1), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(2), AlertConfig::default()),
+            Some(AlertKind::Cpu)
+        );
 
         // 冷却期内再次连续 3 次超限：不触发，计数饱和停在 STREAK
         let inside = 2 + 29 * 60;
-        assert_eq!(st.observe(95.0, 0, at(inside)), None);
-        assert_eq!(st.observe(95.0, 0, at(inside + 1)), None);
-        assert_eq!(st.observe(95.0, 0, at(inside + 2)), None);
+        assert_eq!(
+            st.observe_with(95.0, 0, at(inside), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(inside + 1), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(inside + 2), AlertConfig::default()),
+            None
+        );
 
         // 恰好满 30 分钟：计数已满，直接触发并重新开始冷却
-        assert_eq!(st.observe(95.0, 0, at(2 + 30 * 60)), Some(AlertKind::Cpu));
+        assert_eq!(
+            st.observe_with(95.0, 0, at(2 + 30 * 60), AlertConfig::default()),
+            Some(AlertKind::Cpu)
+        );
         // 新冷却期内（再过 29 分钟）不应触发
-        assert_eq!(st.observe(95.0, 0, at(2 + 60 * 60 - 60)), None);
+        assert_eq!(
+            st.observe_with(95.0, 0, at(2 + 60 * 60 - 60), AlertConfig::default()),
+            None
+        );
     }
 
     #[test]
@@ -203,12 +265,27 @@ mod tests {
         let base = Instant::now();
         let at = |s: u64| base + Duration::from_secs(s);
         let mut st = AlertState::new();
-        assert_eq!(st.observe(95.0, 0, at(0)), None);
-        assert_eq!(st.observe(92.0, 0, at(1)), None);
+        assert_eq!(
+            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(92.0, 0, at(1), AlertConfig::default()),
+            None
+        );
         // 85 处于 [80, 90)：不清零也不自增，计数保持 2
-        assert_eq!(st.observe(85.0, 0, at(2)), None);
-        assert_eq!(st.observe(85.0, 0, at(3)), None);
-        assert_eq!(st.observe(95.0, 0, at(4)), Some(AlertKind::Cpu));
+        assert_eq!(
+            st.observe_with(85.0, 0, at(2), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(85.0, 0, at(3), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(4), AlertConfig::default()),
+            Some(AlertKind::Cpu)
+        );
     }
 
     #[test]
@@ -216,12 +293,30 @@ mod tests {
         let base = Instant::now();
         let at = |s: u64| base + Duration::from_secs(s);
         let mut st = AlertState::new();
-        assert_eq!(st.observe(95.0, 0, at(0)), None);
-        assert_eq!(st.observe(95.0, 0, at(1)), None);
-        assert_eq!(st.observe(79.0, 0, at(2)), None); // 低于 80：清零
-        assert_eq!(st.observe(95.0, 0, at(3)), None); // 重新从 1 开始计数
-        assert_eq!(st.observe(95.0, 0, at(4)), None);
-        assert_eq!(st.observe(95.0, 0, at(5)), Some(AlertKind::Cpu));
+        assert_eq!(
+            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(1), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(79.0, 0, at(2), AlertConfig::default()),
+            None
+        ); // 低于 80：清零
+        assert_eq!(
+            st.observe_with(95.0, 0, at(3), AlertConfig::default()),
+            None
+        ); // 重新从 1 开始计数
+        assert_eq!(
+            st.observe_with(95.0, 0, at(4), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(5), AlertConfig::default()),
+            Some(AlertKind::Cpu)
+        );
     }
 
     #[test]
@@ -230,16 +325,37 @@ mod tests {
         let at = |s: u64| base + Duration::from_secs(s);
         // 警告档位 2 连续 3 次触发
         let mut st = AlertState::new();
-        assert_eq!(st.observe(10.0, 1, at(0)), None);
-        assert_eq!(st.observe(10.0, 2, at(1)), None);
-        assert_eq!(st.observe(10.0, 2, at(2)), None);
-        assert_eq!(st.observe(10.0, 2, at(3)), Some(AlertKind::Memory));
+        assert_eq!(
+            st.observe_with(10.0, 1, at(0), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(10.0, 2, at(1), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(10.0, 2, at(2), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(10.0, 2, at(3), AlertConfig::default()),
+            Some(AlertKind::Memory)
+        );
 
         // 紧张档位 3 连续 3 次触发
         let mut st = AlertState::new();
-        assert_eq!(st.observe(10.0, 3, at(0)), None);
-        assert_eq!(st.observe(10.0, 3, at(1)), None);
-        assert_eq!(st.observe(10.0, 3, at(2)), Some(AlertKind::Memory));
+        assert_eq!(
+            st.observe_with(10.0, 3, at(0), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(10.0, 3, at(1), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(10.0, 3, at(2), AlertConfig::default()),
+            Some(AlertKind::Memory)
+        );
     }
 
     #[test]
@@ -247,13 +363,34 @@ mod tests {
         let base = Instant::now();
         let at = |s: u64| base + Duration::from_secs(s);
         let mut st = AlertState::new();
-        assert_eq!(st.observe(10.0, 3, at(0)), None);
-        assert_eq!(st.observe(10.0, 3, at(1)), None);
-        assert_eq!(st.observe(10.0, 1, at(2)), None); // 恢复正常：清零
-        assert_eq!(st.observe(10.0, 0, at(3)), None); // 更低档位同样清零
-        assert_eq!(st.observe(10.0, 2, at(4)), None);
-        assert_eq!(st.observe(10.0, 2, at(5)), None);
-        assert_eq!(st.observe(10.0, 2, at(6)), Some(AlertKind::Memory));
+        assert_eq!(
+            st.observe_with(10.0, 3, at(0), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(10.0, 3, at(1), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(10.0, 1, at(2), AlertConfig::default()),
+            None
+        ); // 恢复正常：清零
+        assert_eq!(
+            st.observe_with(10.0, 0, at(3), AlertConfig::default()),
+            None
+        ); // 更低档位同样清零
+        assert_eq!(
+            st.observe_with(10.0, 2, at(4), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(10.0, 2, at(5), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(10.0, 2, at(6), AlertConfig::default()),
+            Some(AlertKind::Memory)
+        );
     }
 
     #[test]
@@ -261,14 +398,29 @@ mod tests {
         let base = Instant::now();
         let at = |s: u64| base + Duration::from_secs(s);
         let mut st = AlertState::new();
-        assert_eq!(st.observe(95.0, 3, at(0)), None);
-        assert_eq!(st.observe(95.0, 3, at(1)), None);
+        assert_eq!(
+            st.observe_with(95.0, 3, at(0), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 3, at(1), AlertConfig::default()),
+            None
+        );
         // 两者同轮达到 STREAK：先返回 CPU
-        assert_eq!(st.observe(95.0, 3, at(2)), Some(AlertKind::Cpu));
+        assert_eq!(
+            st.observe_with(95.0, 3, at(2), AlertConfig::default()),
+            Some(AlertKind::Cpu)
+        );
         // 内存满足状态保留，下一轮触发
-        assert_eq!(st.observe(95.0, 3, at(3)), Some(AlertKind::Memory));
+        assert_eq!(
+            st.observe_with(95.0, 3, at(3), AlertConfig::default()),
+            Some(AlertKind::Memory)
+        );
         // 两者都进了冷却：不再触发
-        assert_eq!(st.observe(95.0, 3, at(4)), None);
+        assert_eq!(
+            st.observe_with(95.0, 3, at(4), AlertConfig::default()),
+            None
+        );
     }
 
     #[test]
@@ -276,13 +428,31 @@ mod tests {
         let base = Instant::now();
         let at = |s: u64| base + Duration::from_secs(s);
         let mut st = AlertState::new();
-        assert_eq!(st.observe(95.0, 0, at(0)), None);
-        assert_eq!(st.observe(95.0, 0, at(1)), None);
-        assert_eq!(st.observe(95.0, 0, at(2)), Some(AlertKind::Cpu));
+        assert_eq!(
+            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(1), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(2), AlertConfig::default()),
+            Some(AlertKind::Cpu)
+        );
         // CPU 刚通知 1 秒后：内存冷却从未开始，连续 3 次超限仍可正常触发
-        assert_eq!(st.observe(10.0, 3, at(3)), None);
-        assert_eq!(st.observe(10.0, 3, at(4)), None);
-        assert_eq!(st.observe(10.0, 3, at(5)), Some(AlertKind::Memory));
+        assert_eq!(
+            st.observe_with(10.0, 3, at(3), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(10.0, 3, at(4), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(10.0, 3, at(5), AlertConfig::default()),
+            Some(AlertKind::Memory)
+        );
     }
 
     #[test]
@@ -290,24 +460,57 @@ mod tests {
         let base = Instant::now();
         let at = |s: u64| base + Duration::from_secs(s);
         let mut st = AlertState::new();
-        assert_eq!(st.observe(95.0, 0, at(0)), None);
-        assert_eq!(st.observe(95.0, 0, at(1)), None);
-        assert_eq!(st.observe(95.0, 0, at(2)), Some(AlertKind::Cpu));
+        assert_eq!(
+            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(1), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(2), AlertConfig::default()),
+            Some(AlertKind::Cpu)
+        );
 
         st.reset();
         // 冷却被清除：紧接着重新从 0 计数，3 次后即可再次触发
-        assert_eq!(st.observe(95.0, 0, at(3)), None);
-        assert_eq!(st.observe(95.0, 0, at(4)), None);
-        assert_eq!(st.observe(95.0, 0, at(5)), Some(AlertKind::Cpu));
+        assert_eq!(
+            st.observe_with(95.0, 0, at(3), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(4), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(95.0, 0, at(5), AlertConfig::default()),
+            Some(AlertKind::Cpu)
+        );
 
         // 中途计数（未达 STREAK）同样被 reset 清掉
         st.reset();
-        assert_eq!(st.observe(10.0, 3, at(6)), None);
-        assert_eq!(st.observe(10.0, 3, at(7)), None);
+        assert_eq!(
+            st.observe_with(10.0, 3, at(6), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(10.0, 3, at(7), AlertConfig::default()),
+            None
+        );
         st.reset();
-        assert_eq!(st.observe(10.0, 3, at(8)), None);
-        assert_eq!(st.observe(10.0, 3, at(9)), None);
-        assert_eq!(st.observe(10.0, 3, at(10)), Some(AlertKind::Memory));
+        assert_eq!(
+            st.observe_with(10.0, 3, at(8), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(10.0, 3, at(9), AlertConfig::default()),
+            None
+        );
+        assert_eq!(
+            st.observe_with(10.0, 3, at(10), AlertConfig::default()),
+            Some(AlertKind::Memory)
+        );
     }
 
     #[test]
@@ -318,8 +521,8 @@ mod tests {
         let mut b = AlertState::default();
         for i in 0..3 {
             assert_eq!(
-                a.observe(95.0, 3, at(i)),
-                b.observe(95.0, 3, at(i)),
+                a.observe_with(95.0, 3, at(i), AlertConfig::default()),
+                b.observe_with(95.0, 3, at(i), AlertConfig::default()),
                 "new 与 default 行为应一致"
             );
         }
@@ -411,37 +614,31 @@ mod tests {
     }
 
     #[test]
-    fn observe_matches_observe_with_default() {
+    fn lowering_threshold_and_streak_does_not_fire_on_stale_saturated_count() {
         let base = Instant::now();
         let at = |s: u64| base + Duration::from_secs(s);
-        let mut a = AlertState::new();
-        let mut b = AlertState::new();
-        let samples = [
-            (95.0, 3),
-            (85.0, 3),
-            (95.0, 1),
-            (95.0, 3),
-            (95.0, 3),
-            (10.0, 3),
-            (10.0, 3),
-            (10.0, 3),
-            (95.0, 3),
-            (95.0, 3),
-            (95.0, 3),
-            (95.0, 3),
-        ];
-        for (i, &(cpu, mem)) in samples.iter().enumerate() {
-            let t = if i < 8 {
-                at(i as u64)
-            } else {
-                at(2 + 30 * 60 + (i as u64 - 8))
-            };
-            assert_eq!(
-                a.observe(cpu, mem, t),
-                b.observe_with(cpu, mem, t, AlertConfig::default()),
-                "默认配置下两种入口行为应一致（第 {} 轮）",
-                i
-            );
+        let old = AlertConfig {
+            streak: 10,
+            ..AlertConfig::default()
+        };
+        let new = AlertConfig {
+            cpu_threshold: 70.0,
+            cpu_exit_threshold: 60.0,
+            streak: 3,
+            ..AlertConfig::default()
+        };
+        let mut st = AlertState::new();
+        // 按旧配置累积 9 次 95%，计数饱和在 9
+        for i in 0..9 {
+            assert_eq!(st.observe_with(95.0, 0, at(i), old), None);
         }
+        // 改配后输入 65% 低于新阈值 70%：即便处于迟滞区间也不得触发旧计数告警
+        assert_eq!(st.observe_with(65.0, 0, at(9), new), None);
+        assert_eq!(st.observe_with(65.0, 0, at(10), new), None);
+        // 低于新退出阈值 60% 才清零旧计数，随后按新规则重新计数
+        assert_eq!(st.observe_with(59.0, 0, at(11), new), None);
+        assert_eq!(st.observe_with(70.0, 0, at(12), new), None);
+        assert_eq!(st.observe_with(70.0, 0, at(13), new), None);
+        assert_eq!(st.observe_with(70.0, 0, at(14), new), Some(AlertKind::Cpu));
     }
 }
