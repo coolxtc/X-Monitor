@@ -570,7 +570,7 @@ fn add_attr(s: Id, name: Id, value: Id, range: NSRange) {
 // 等宽标题 + 指定区间基线偏移（用于动作项里的 ↗：SF Mono 箭头字形偏高，需下移对齐中文）
 pub fn set_action_title(item: Id, text: &str, size: f64) {
     let _pool = AutoreleasePool::new();
-    let attrs = cached_attrs(&TABLE_ATTRS, &layout::TABLE_TABS, size);
+    let attrs = cached_attrs(&ACTION_ATTRS, &layout::ACTION_TABS, size);
     let attr_str = call2(
         call0(class("NSMutableAttributedString"), sel("alloc")),
         sel("initWithString:attributes:"),
@@ -606,6 +606,7 @@ pub fn set_mem_title(item: Id, text: &str, size: f64) {
 // 缓存值为 +1 长期持有（仅主线程访问，进程生命周期内不释放），命中直接复用。
 static TABLE_ATTRS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
 static BOARD_ATTRS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+static ACTION_ATTRS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
 static FONTS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
 
 fn create_font(size: f64) -> Id {

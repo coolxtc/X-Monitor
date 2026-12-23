@@ -37,8 +37,11 @@ else
 fi
 
 rm -rf "$STAGE"
-mkdir -p "$STAGE/Contents/MacOS"
+mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 cp "$BIN_PATH" "$STAGE/Contents/MacOS/$BIN_NAME"
+if [ -f "assets/AppIcon.icns" ]; then
+    cp "assets/AppIcon.icns" "$STAGE/Contents/Resources/AppIcon.icns"
+fi
 
 cat > "$STAGE/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -57,8 +60,11 @@ cat > "$STAGE/Contents/Info.plist" <<PLIST
     <string>$VERSION</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <!-- 启动台需要 LSUIElement=false；运行时 setActivationPolicy(1) 保持不占 Dock 图标 -->
     <key>LSUIElement</key>
-    <true/>
+    <false/>
 </dict>
 </plist>
 PLIST

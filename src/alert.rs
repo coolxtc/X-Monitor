@@ -1,6 +1,6 @@
 // 高负载通知状态机（纯逻辑，无系统依赖，便于单测）。
 // 规则：CPU 与内存各自维护「连续超限计数」与「上次通知时间」；
-// 连续 STREAK 个采样点超限且该类型冷却已过才通知，CPU 带迟滞（80~90 之间保持计数）。
+// 连续 cfg.streak 个采样点超限且该类型冷却已过才通知，CPU 带迟滞（默认 80~90 之间保持计数）。
 // 每轮采样最多返回一个通知类型（CPU 优先），内存满足状态保留到下一轮再触发。
 
 use std::time::{Duration, Instant};
@@ -17,6 +17,26 @@ pub enum AlertKind {
     Memory,
 }
 
+// 可配置的高负载通知参数（默认值与现有常量一致）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AlertConfig {
+    pub cpu_threshold: f64,
+    pub cpu_exit_threshold: f64,
+    pub streak: u32,
+    pub cooldown: Duration,
+}
+
+impl Default for AlertConfig {
+    fn default() -> Self {
+        Self {
+            cpu_threshold: CPU_THRESHOLD,
+            cpu_exit_threshold: CPU_EXIT_THRESHOLD,
+            streak: STREAK,
+            cooldown: COOLDOWN,
+        }
+    }
+}
+
 // 单个告警通道的连续计数与冷却状态
 #[derive(Debug, Clone, Copy, Default)]
 struct Channel {
@@ -25,17 +45,17 @@ struct Channel {
 }
 
 impl Channel {
-    // 冷却已过：从未通知过，或距上次通知已满 COOLDOWN
-    fn ready(&self, now: Instant) -> bool {
+    // 冷却已过：从未通知过，或距上次通知已满 cooldown
+    fn ready(&self, now: Instant, cooldown: Duration) -> bool {
         match self.last {
-            Some(t) => now.saturating_duration_since(t) >= COOLDOWN,
+            Some(t) => now.saturating_duration_since(t) >= cooldown,
             None => true,
         }
     }
 
-    // 连续计数只增到 STREAK（饱和），长时间高负载也不会溢出
-    fn bump(&mut self) {
-        if self.count < STREAK {
+    // 连续计数只增到 streak（饱和），长时间高负载也不会溢出
+    fn bump(&mut self, streak: u32) {
+        if self.count < streak {
             self.count += 1;
         }
     }
@@ -68,35 +88,47 @@ impl AlertState {
         self.mem = Channel::default();
     }
 
-    // 每轮采样调一次；返回本轮要发出的通知类型，最多一个（CPU 优先）
+    // 默认配置的测试兼容包装（生产统一走 observe_with）
+    #[cfg(test)]
     pub fn observe(
         &mut self,
         sys_cpu: f64,
         mem_pressure_state: u64,
         now: Instant,
     ) -> Option<AlertKind> {
+        self.observe_with(sys_cpu, mem_pressure_state, now, AlertConfig::default())
+    }
+
+    // 使用自定义阈值/连续次数/冷却的采样判定；默认配置与 observe 完全一致
+    pub fn observe_with(
+        &mut self,
+        sys_cpu: f64,
+        mem_pressure_state: u64,
+        now: Instant,
+        cfg: AlertConfig,
+    ) -> Option<AlertKind> {
         // 1. 先更新两条通道的连续计数：>= 触发阈值 +1；低于退出阈值清零；
-        //    CPU 处于 [80, 90) 时保持当前计数（迟滞）
+        //    CPU 处于 [cpu_exit_threshold, cpu_threshold) 时保持当前计数（迟滞）
         let cpu = &mut self.cpu;
-        if sys_cpu >= CPU_THRESHOLD {
-            cpu.bump();
-        } else if sys_cpu < CPU_EXIT_THRESHOLD {
+        if sys_cpu >= cfg.cpu_threshold {
+            cpu.bump(cfg.streak);
+        } else if sys_cpu < cfg.cpu_exit_threshold {
             cpu.clear();
         }
         let mem = &mut self.mem;
         if mem_pressure_state >= MEM_ALERT_STATE {
-            mem.bump();
+            mem.bump(cfg.streak);
         } else {
             mem.clear();
         }
 
         // 2. 判定：只有真正返回时才清零计数并记录时间，
         //    被 CPU 抢先的内存通道保留满计数到下一轮
-        if cpu.count >= STREAK && cpu.ready(now) {
+        if cpu.count >= cfg.streak && cpu.ready(now, cfg.cooldown) {
             cpu.fire(now);
             return Some(AlertKind::Cpu);
         }
-        if mem.count >= STREAK && mem.ready(now) {
+        if mem.count >= cfg.streak && mem.ready(now, cfg.cooldown) {
             mem.fire(now);
             return Some(AlertKind::Memory);
         }
@@ -289,6 +321,126 @@ mod tests {
                 a.observe(95.0, 3, at(i)),
                 b.observe(95.0, 3, at(i)),
                 "new 与 default 行为应一致"
+            );
+        }
+    }
+
+    #[test]
+    fn default_config_matches_existing_constants() {
+        let cfg = AlertConfig::default();
+        assert_eq!(cfg.cpu_threshold, CPU_THRESHOLD);
+        assert_eq!(cfg.cpu_exit_threshold, CPU_EXIT_THRESHOLD);
+        assert_eq!(cfg.streak, STREAK);
+        assert_eq!(cfg.cooldown, COOLDOWN);
+    }
+
+    #[test]
+    fn custom_cpu_threshold_and_hysteresis() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        let cfg = AlertConfig {
+            cpu_threshold: 70.0,
+            cpu_exit_threshold: 60.0,
+            ..AlertConfig::default()
+        };
+        let mut st = AlertState::new();
+        assert_eq!(st.observe_with(75.0, 0, at(0), cfg), None);
+        // 65 处于 [60, 70)：保持计数 1
+        assert_eq!(st.observe_with(65.0, 0, at(1), cfg), None);
+        // 低于 60：清零
+        assert_eq!(st.observe_with(59.9, 0, at(2), cfg), None);
+        assert_eq!(st.observe_with(70.0, 0, at(3), cfg), None); // 恰好 70 算超限
+        assert_eq!(st.observe_with(75.0, 0, at(4), cfg), None);
+        assert_eq!(st.observe_with(60.0, 0, at(5), cfg), None); // 恰好 60 保持计数
+        assert_eq!(st.observe_with(75.0, 0, at(6), cfg), Some(AlertKind::Cpu));
+    }
+
+    #[test]
+    fn custom_streak_one_and_five() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        let one = AlertConfig {
+            streak: 1,
+            ..AlertConfig::default()
+        };
+        let mut st = AlertState::new();
+        assert_eq!(st.observe_with(95.0, 0, at(0), one), Some(AlertKind::Cpu));
+        assert_eq!(
+            st.observe_with(10.0, 2, at(1), one),
+            Some(AlertKind::Memory)
+        );
+
+        let five = AlertConfig {
+            streak: 5,
+            ..AlertConfig::default()
+        };
+        let mut st = AlertState::new();
+        for i in 0..4 {
+            assert_eq!(st.observe_with(95.0, 3, at(i), five), None);
+        }
+        assert_eq!(st.observe_with(95.0, 3, at(4), five), Some(AlertKind::Cpu));
+        assert_eq!(
+            st.observe_with(10.0, 3, at(5), five),
+            Some(AlertKind::Memory)
+        );
+    }
+
+    #[test]
+    fn custom_cooldown() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        let cfg = AlertConfig {
+            streak: 1,
+            cooldown: Duration::from_secs(10),
+            ..AlertConfig::default()
+        };
+        let mut st = AlertState::new();
+        assert_eq!(st.observe_with(95.0, 0, at(0), cfg), Some(AlertKind::Cpu));
+        assert_eq!(st.observe_with(95.0, 0, at(9), cfg), None);
+        assert_eq!(st.observe_with(95.0, 0, at(10), cfg), Some(AlertKind::Cpu));
+        // 内存通道独立冷却
+        assert_eq!(
+            st.observe_with(10.0, 2, at(11), cfg),
+            Some(AlertKind::Memory)
+        );
+        assert_eq!(st.observe_with(10.0, 2, at(20), cfg), None);
+        assert_eq!(
+            st.observe_with(10.0, 2, at(21), cfg),
+            Some(AlertKind::Memory)
+        );
+    }
+
+    #[test]
+    fn observe_matches_observe_with_default() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        let mut a = AlertState::new();
+        let mut b = AlertState::new();
+        let samples = [
+            (95.0, 3),
+            (85.0, 3),
+            (95.0, 1),
+            (95.0, 3),
+            (95.0, 3),
+            (10.0, 3),
+            (10.0, 3),
+            (10.0, 3),
+            (95.0, 3),
+            (95.0, 3),
+            (95.0, 3),
+            (95.0, 3),
+        ];
+        for (i, &(cpu, mem)) in samples.iter().enumerate() {
+            let t = if i < 8 {
+                at(i as u64)
+            } else {
+                at(2 + 30 * 60 + (i as u64 - 8))
+            };
+            assert_eq!(
+                a.observe(cpu, mem, t),
+                b.observe_with(cpu, mem, t, AlertConfig::default()),
+                "默认配置下两种入口行为应一致（第 {} 轮）",
+                i
             );
         }
     }

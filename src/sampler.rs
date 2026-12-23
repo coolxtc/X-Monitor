@@ -180,7 +180,7 @@ pub struct AppStat {
     pub mem_kb: u64,
     pub count: usize,
     pub main_pid: i32, // 0 表示未识别到主进程（不提供退出入口）
-    pub tops: Vec<(f64, u64, String)>,
+    pub tops: Vec<(f64, u64, i32, String)>, // (CPU%, 内存KB, PID, 进程名)
     pub io_read: f64,  // B/s
     pub io_write: f64, // B/s
     pub net_in: f64,   // B/s
@@ -272,17 +272,11 @@ pub enum RowAction {
 pub enum Row {
     Header(String), // 表头（菜单用自定义 view；文本仅供 --dump）
     Sep,
-    App {
-        idx: usize,
-        text: String,
-    }, // idx → Snapshot.apps
-    Mem(String),            // 三栏看板行（内存/电池/存储）
-    Text(String),           // 普通等宽行
-    Settings(&'static str), // 设置子菜单入口（内容由 menu.rs 构建）
-    Action {
-        text: &'static str,
-        action: RowAction,
-    },
+    App { idx: usize, text: String }, // idx → Snapshot.apps
+    Mem(String),                      // 三栏看板行（内存/电池/存储）
+    Text(String),                     // 普通等宽行
+    Settings(&'static str),           // 设置子菜单入口（内容由 menu.rs 构建）
+    Action { text: String, action: RowAction },
 }
 
 impl Row {
@@ -290,7 +284,7 @@ impl Row {
         match self {
             Row::Header(t) | Row::App { text: t, .. } | Row::Mem(t) | Row::Text(t) => t,
             Row::Settings(t) => t,
-            Row::Action { text, .. } => text,
+            Row::Action { text, .. } => text.as_str(),
             Row::Sep => "",
         }
     }
@@ -344,6 +338,11 @@ impl Aggregator {
         }
     }
 
+    // 状态栏轮播推进：仅在菜单未展开时由 tick() 调用，避免读菜单时余光被翻动
+    pub fn bump_title(&mut self) {
+        self.title_idx = (self.title_idx + 1) % 3;
+    }
+
     fn list_pids() -> Vec<i32> {
         let size = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
         if size <= 0 {
@@ -382,7 +381,7 @@ impl Aggregator {
         }
     }
 
-    fn get_path(pid: i32) -> String {
+    pub(crate) fn get_path(pid: i32) -> String {
         let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE as usize];
         let ret = unsafe {
             proc_pidpath(
@@ -604,7 +603,7 @@ impl Aggregator {
                         .get(&pid)
                         .map(|m| m.comm.clone())
                         .unwrap_or_default();
-                    (cpu, mem_kb, comm)
+                    (cpu, mem_kb, pid, comm)
                 })
                 .collect();
             ranked.push(g.stat);
@@ -623,8 +622,6 @@ impl Aggregator {
         let mem = meminfo::read();
         // 整机 CPU 使用率（决定状态栏指示点闪烁频率）
         let sys_cpu = self.host_cpu.usage();
-        // 状态栏轮播：每次采样切到 CPU 前3中的下一个
-        self.title_idx = (self.title_idx + 1) % 3;
         Snapshot {
             apps: ranked,
             system,
@@ -670,7 +667,7 @@ impl Snapshot {
                 } else {
                     top.truncate(3);
                 }
-                let idx = self.title_idx.min(top.len().saturating_sub(1));
+                let idx = self.title_idx % top.len().max(1);
                 match top.get(idx) {
                     Some(a) => objc::fit_status_name(&a.name, &format!(" {:.0}%", a.cpu)),
                     None => ("0%".to_string(), objc::fit_font_size("0%")),
@@ -864,11 +861,16 @@ impl Snapshot {
         rows.push(Row::Sep);
         rows.push(Row::Settings(tr(lang, Msg::Settings)));
         rows.push(Row::Action {
-            text: tr(lang, Msg::OpenActivity),
+            text: tr(lang, Msg::OpenActivity).to_string(),
             action: RowAction::OpenActivity,
         });
         rows.push(Row::Action {
-            text: tr(lang, Msg::QuitSelf),
+            // 版本号右对齐在 ACTION_TABS[1]，便于一眼确认当前运行版本
+            text: format!(
+                "{}\tv{}",
+                tr(lang, Msg::QuitSelf),
+                env!("CARGO_PKG_VERSION")
+            ),
             action: RowAction::QuitSelf,
         });
         rows
@@ -1190,6 +1192,10 @@ mod tests {
                 lang: Lang::Zh,
                 status_mode: config::StatusMode::Rotate,
                 alert_enabled: false,
+                alert_cpu: 90,
+                alert_streak: 3,
+                alert_cooldown_min: 30,
+                leak_alert: false,
             },
         }
     }
@@ -1378,7 +1384,7 @@ mod tests {
         assert!(rows.iter().any(|r| matches!(r, Row::Settings("Settings"))));
         assert!(rows
             .iter()
-            .any(|r| matches!(r, Row::Action { text, .. } if *text == "Quit X-Monitor")));
+            .any(|r| matches!(r, Row::Action { text, .. } if text.starts_with("Quit X-Monitor"))));
         let header = rows.iter().find_map(|r| match r {
             Row::Header(t) => Some(t.clone()),
             _ => None,
@@ -1433,7 +1439,20 @@ mod tests {
             sample_app("B", 7.0, 0, 1, 0.0, 0.0),
         ]);
         snap.title_idx = 2;
-        assert_eq!(snap.title(), "B 7%"); // 仅 1 项时索引钳到 0
+        assert_eq!(snap.title(), "B 7%"); // 仅 1 项时取模归零
+    }
+
+    #[test]
+    fn title_rotates_evenly_with_two_candidates() {
+        // 2 个候选时严格 A,B,A,B，不再出现 A,B,B 的 1:2 偏斜
+        let mut snap = sample_snap(vec![
+            sample_app("A", 50.0, 0, 1, 0.0, 0.0),
+            sample_app("B", 20.0, 0, 1, 0.0, 0.0),
+        ]);
+        for (idx, expected) in ["A 50%", "B 20%", "A 50%", "B 20%"].iter().enumerate() {
+            snap.title_idx = idx;
+            assert_eq!(snap.title(), *expected);
+        }
     }
 
     // 构造峰值窗口测试用的 app 列表

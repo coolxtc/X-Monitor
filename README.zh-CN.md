@@ -21,6 +21,7 @@
 - **高负载通知（默认关闭）**：开启后整机 CPU ≥ 90% 连续 3 个采样点（迟滞退出线 80%），或内存压力档位 ≥ 警告 连续 3 个采样点，发一条系统通知（`UNUserNotificationCenter`，经 `src/notify_shim.c` 投递）；同类通知 30 分钟冷却；仅打包后的 `.app` 可用，首次开启时系统会请求通知授权。
 - **快捷操作**：打开活动监视器、退出 X-Monitor（也可用 `Command+Q`，面板展开时同样有效）。
 - **启动即采样**：启动时立即做一次基线采样（菜单立刻可用），约 1 秒后得到首份真实 CPU 数据。
+- **安静易用细节**：展开菜单时状态栏轮播暂停且按候选数严格均衡；点开菜单时若数据超过 2 秒未刷新则立即补采一帧；「复制进程详情」附主进程路径和 Top 子进程的 PID/内存；高负载通知点名最高应用且阈值可配；可选的「内存泄漏观察哨」（默认关闭）仅用内存滚动窗口识别 10 分钟内持续增长 ≥512MB 的应用。
 
 ## 环境与构建
 
@@ -47,7 +48,7 @@ cp -R X-Monitor.app /Applications/
 - 点击应用行的 `›` 展开子菜单，可查看其 Top 3 子进程、复制进程详情、退出（`SIGTERM`）或强制退出（`SIGKILL`）该应用（仅对当前用户有权限发信号的进程有效）。
 - 「设置」子菜单：状态栏显示模式（4 选 1）与「高负载通知」开关即时生效；勾选/取消「显示电池」「显示存储」后菜单行会立即增减；「开机自启」走系统登录项（macOS 13+，需已签名的 `.app`）；语言可随时切换，无需重启。
 - 桌面 Mac（无电池）上「电池状态」固定显示占位行，不影响菜单行数（关闭电池看板后整段隐藏）。
-- 配置也可在终端读写，重启应用生效：
+- 告警规则（CPU 阈值、连续次数、冷却时间、内存泄漏观察哨）可在 **设置 › 告警规则** 中图形化调整，菜单内含说明且即时生效。配置也可在终端读写，重启应用生效：
 
 ```bash
 defaults write com.echo.x-monitor XMonLang -string zh              # 界面语言：en / zh（默认 en）
@@ -57,6 +58,10 @@ defaults write com.echo.x-monitor XMonSortKey -string mem          # 排序列�
 defaults write com.echo.x-monitor XMonSortDir -string asc          # 排序方向：asc / desc
 defaults write com.echo.x-monitor XMonStatusMode -string cpu      # 状态栏模式：rotate / cpu / mem / dot（默认 rotate）
 defaults write com.echo.x-monitor XMonAlert -string 1             # 高负载通知：1 开 / 0 关（默认 0）
+defaults write com.echo.x-monitor XMonAlertCpu -string 70         # 高负载 CPU 阈值：50-99（默认 90；退出线 = 阈值 - 10）
+defaults write com.echo.x-monitor XMonAlertStreak -string 5       # 连续超限采样次数：1-60（默认 3）
+defaults write com.echo.x-monitor XMonAlertCooldownMin -string 10 # 同类通知冷却分钟数：1-1440（默认 30）
+defaults write com.echo.x-monitor XMonLeakAlert -string 1         # 内存泄漏观察哨：1 开 / 0 关（默认 0）
 ```
 
 ### 指标口径

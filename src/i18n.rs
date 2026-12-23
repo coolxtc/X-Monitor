@@ -89,6 +89,15 @@ pub enum Msg {
     CopyDetails,
     AlertCpu,
     AlertMem,
+    AlertLeak,
+    // 告警图形化设置（设置 › 告警规则）
+    AlertRules,
+    AlertRulesDesc,
+    AlertCpuHeading,
+    AlertStreakHeading,
+    AlertCooldownHeading,
+    LeakAlert,
+    LeakDesc,
 }
 
 pub fn tr(lang: Lang, msg: Msg) -> &'static str {
@@ -146,8 +155,16 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             NotifyAlert => "高负载通知",
             ForceQuitVerb => "强制退出",
             CopyDetails => "复制进程详情",
-            AlertCpu => "整机 CPU 持续高于 90%，当前 {v}%",
-            AlertMem => "内存压力持续偏高，当前 {v}",
+            AlertCpu => "整机 CPU 持续高于 {t}%，当前 {v}%，最高：{app}",
+            AlertMem => "内存压力持续偏高，当前 {v}，最高：{app}",
+            AlertLeak => "「{app}」内存持续增长 {delta}（{from} → {to}），可能存在泄漏",
+            AlertRules => "告警规则",
+            AlertRulesDesc => "需先开启「高负载通知」；以下修改即时生效",
+            AlertCpuHeading => "CPU 阈值（低于阈值 10% 才解除）",
+            AlertStreakHeading => "连续次数（5s/10s 采样，3 次约 15–30 秒）",
+            AlertCooldownHeading => "通知冷却（同类通知最短间隔）",
+            LeakAlert => "内存泄漏观察哨",
+            LeakDesc => "10 分钟增长 ≥512MB 时提醒；仅内存窗口、不落盘",
         },
         Lang::En => match msg {
             ColApp => "App",
@@ -201,8 +218,16 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             NotifyAlert => "High-Load Alerts",
             ForceQuitVerb => "Force Quit",
             CopyDetails => "Copy Details",
-            AlertCpu => "CPU has been above 90% (now {v}%)",
-            AlertMem => "Memory pressure is high (now {v})",
+            AlertCpu => "CPU above {t}% for {s} samples (now {v}%), top: {app}",
+            AlertMem => "Memory pressure is high (now {v}), top: {app}",
+            AlertLeak => "{app} memory grew by {delta} ({from} → {to}); possible leak",
+            AlertRules => "Alert Rules",
+            AlertRulesDesc => "Requires High-Load Alerts on; changes apply immediately",
+            AlertCpuHeading => "CPU Threshold (exit at threshold − 10%)",
+            AlertStreakHeading => "Consecutive Samples (3 ≈ 15–30s at 5s/10s)",
+            AlertCooldownHeading => "Cooldown (min gap per alert type)",
+            LeakAlert => "Memory Leak Watch",
+            LeakDesc => "Alerts on ≥512MB growth in 10 min; in-memory only",
         },
     }
 }

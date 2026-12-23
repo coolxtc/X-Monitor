@@ -8,6 +8,7 @@ mod battery;
 mod config;
 mod i18n;
 mod layout;
+mod leak;
 mod meminfo;
 mod menu;
 mod netinfo;
@@ -22,7 +23,7 @@ use objc::{call0, call1, call1ll, class, sel, AutoreleasePool};
 use sampler::{Aggregator, Row};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 type CFRunLoopRef = *mut c_void;
 type CFRunLoopTimerRef = *mut c_void;
@@ -64,6 +65,8 @@ struct AppState {
     menu_open: bool,          // 菜单是否展开：展开时随每次采样原地更新菜单项，关闭时跳过重建
     menu_has_data: bool,      // 菜单里是否已写入过含 CPU 数据的快照（首轮基线全 0，需补一次刷新）
     alert: alert::AlertState, // 高负载通知状态机（默认关闭，连续超限才通知）
+    leak: leak::LeakWatch,    // 内存泄漏观察哨（默认关闭，纯内存窗口）
+    last_sample_at: Instant,  // 上次采样时刻，用于点开菜单时判断是否需要补采
 }
 
 // 所有访问都发生在主线程（timer 回调、菜单点击/展开回调、main 初始化）
@@ -86,6 +89,12 @@ pub fn on_menu_open() {
             None => return,
         };
         state.menu_open = true;
+        // 距上次采样超过 2s 时补采一帧，避免菜单打开后数据慢半拍；
+        // 2s 保护保证 CPU/磁盘差分窗口足够宽，不额外提高定时器频率
+        if state.last_sample_at.elapsed() >= Duration::from_secs(2) {
+            tick(state);
+            return;
+        }
         let AppState {
             menu_builder,
             last_snap,
@@ -93,7 +102,7 @@ pub fn on_menu_open() {
             ..
         } = state;
         if let Some(snap) = last_snap.as_ref() {
-            menu_builder.update(snap);
+            menu_builder.update(snap, false);
             menu_builder.sync_settings(&snap.settings);
             *menu_has_data = snap.has_cpu;
         }
@@ -110,6 +119,12 @@ pub fn on_menu_close() {
 
 // 执行一轮采样，刷新状态栏标题与菜单（仅展开时），返回本轮总 CPU 用于降频判断
 fn tick(state: &mut AppState) -> f64 {
+    // 仅菜单未展开时推进轮播：读菜单时文字不再在余光里翻动
+    if !state.menu_open {
+        state.agg.bump_title();
+    }
+    let now = Instant::now();
+    state.last_sample_at = now;
     let item = state.status_item as *mut c_void;
     let snap = state.agg.sample();
     let (title, font_size) = snap.title_size();
@@ -125,7 +140,7 @@ fn tick(state: &mut AppState) -> f64 {
     } else if state.menu_open || !state.menu_has_data {
         // 菜单关闭时跳过重建：省掉每轮约 40 个富文本标题与子菜单同步；
         // 例外：首轮基线无 CPU 数据（全 0、无序），有数据的首轮补刷新一次
-        state.menu_builder.update(&snap);
+        state.menu_builder.update(&snap, !state.menu_open);
         state.menu_builder.sync_settings(&snap.settings);
         state.menu_has_data = snap.has_cpu;
     }
@@ -134,29 +149,58 @@ fn tick(state: &mut AppState) -> f64 {
     let settings = snap.settings;
     let mem_state = snap.mem.pressure_state;
     let mem_free = snap.mem.pressure_free;
+    let top_cpu_app = top_app_by(&snap, |a| a.cpu, settings.lang);
+    let top_mem_app = top_app_by(&snap, |a| a.mem_kb as f64, settings.lang);
+    let leak_samples = if config::leak_alert_enabled() && has_cpu {
+        Some(
+            snap.apps
+                .iter()
+                .map(|a| (a.name.clone(), a.mem_kb))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
     // 缓存本次采样：点击表头排序时用它立即重排刷新
     state.last_snap = Some(snap);
 
     apply_status(state, &title, font_size, width, &tooltip, sys_cpu);
 
-    // 高负载通知（默认关闭）：连续 3 个采样点超限才发，同类通知 30 分钟冷却
-    if settings.alert_enabled {
-        if has_cpu {
-            if let Some(kind) = state.alert.observe(sys_cpu, mem_state, Instant::now()) {
-                let body = match kind {
-                    alert::AlertKind::Cpu => {
-                        tr(settings.lang, Msg::AlertCpu).replace("{v}", &format!("{:.1}", sys_cpu))
-                    }
-                    alert::AlertKind::Memory => tr(settings.lang, Msg::AlertMem).replace(
+    // 高负载通知（默认关闭）：阈值/连续次数/冷却可配，正文点名最高应用
+    if settings.alert_enabled && has_cpu {
+        let cfg = config::alert_config();
+        if let Some(kind) = state.alert.observe_with(sys_cpu, mem_state, now, cfg) {
+            let body = match kind {
+                alert::AlertKind::Cpu => tr(settings.lang, Msg::AlertCpu)
+                    .replace("{t}", &format!("{:.0}", cfg.cpu_threshold))
+                    .replace("{s}", &cfg.streak.to_string())
+                    .replace("{v}", &format!("{:.1}", sys_cpu))
+                    .replace("{app}", &top_cpu_app),
+                alert::AlertKind::Memory => tr(settings.lang, Msg::AlertMem)
+                    .replace(
                         "{v}",
                         meminfo::level_name(mem_state, mem_free, settings.lang),
-                    ),
-                };
-                let _ = notify::send("X-Monitor", &body);
-            }
+                    )
+                    .replace("{app}", &top_mem_app),
+            };
+            let _ = notify::send("X-Monitor", &body);
         }
     } else {
         state.alert.reset();
+    }
+
+    // 内存泄漏观察哨（默认关闭）：纯内存滚动窗口，不落盘
+    if let Some(samples) = leak_samples {
+        if let Some(ev) = state.leak.observe(now, &samples) {
+            let body = tr(settings.lang, Msg::AlertLeak)
+                .replace("{app}", &ev.app)
+                .replace("{delta}", &sampler::human_mem(ev.delta_kb))
+                .replace("{from}", &sampler::human_mem(ev.from_kb))
+                .replace("{to}", &sampler::human_mem(ev.to_kb));
+            let _ = notify::send("X-Monitor", &body);
+        }
+    } else {
+        state.leak.reset();
     }
     total_cpu
 }
@@ -233,8 +277,38 @@ fn rate_text(bytes_per_sec: f64) -> String {
     }
 }
 
-// 纯文本进程详情：应用汇总行 + 主进程 PID + CPU 最高的子进程（供「复制进程详情」写入剪贴板）
-fn app_details(app: &sampler::AppStat) -> String {
+// 按指定指标取最高应用名；系统/后台更高时单独标注，供点名通知使用
+fn top_app_by(
+    snap: &sampler::Snapshot,
+    metric: impl Fn(&sampler::AppStat) -> f64,
+    lang: i18n::Lang,
+) -> String {
+    let top = snap
+        .apps
+        .iter()
+        .max_by(|a, b| {
+            metric(a)
+                .partial_cmp(&metric(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|a| (a.name.as_str(), metric(a)));
+    let sys = snap.system.as_ref().map(metric).unwrap_or(0.0);
+    match top {
+        Some((name, v)) if v >= sys && v > 0.0 => name.to_string(),
+        _ if sys > 0.0 => {
+            if lang == i18n::Lang::Zh {
+                "系统/后台".to_string()
+            } else {
+                "System/Background".to_string()
+            }
+        }
+        _ => "-".to_string(),
+    }
+}
+
+// 纯文本进程详情：应用汇总行 + 主进程 PID/路径 + Top3 子进程的 PID/内存
+// 路径按需获取，拆出纯函数便于单测不依赖系统进程表
+fn app_details_with_path(app: &sampler::AppStat, main_path: &str) -> String {
     let mut out = format!(
         "{}  CPU {:.1}%  Mem {}  Proc {}p  Net {}  Disk {}",
         app.name,
@@ -246,11 +320,29 @@ fn app_details(app: &sampler::AppStat) -> String {
     );
     if app.main_pid > 1 {
         out.push_str(&format!("  PID {}", app.main_pid));
+        if !main_path.is_empty() {
+            out.push_str(&format!("\n  {}", main_path));
+        }
     }
-    for (cpu, _mem, comm) in &app.tops {
-        out.push_str(&format!("\n  {}  {:.1}%", comm, cpu));
+    for (cpu, mem_kb, pid, comm) in &app.tops {
+        out.push_str(&format!(
+            "\n  {}  PID {}  {:.1}%  {}",
+            comm,
+            pid,
+            cpu,
+            sampler::human_mem(*mem_kb)
+        ));
     }
     out
+}
+
+fn app_details(app: &sampler::AppStat) -> String {
+    let path = if app.main_pid > 1 {
+        Aggregator::get_path(app.main_pid)
+    } else {
+        String::new()
+    };
+    app_details_with_path(app, &path)
 }
 
 // 应用子菜单「复制进程详情」：按应用名从最近一次快照取数据写入剪贴板
@@ -304,7 +396,7 @@ pub fn refresh_after_sort() {
             None => return,
         };
         snap.resort();
-        state.menu_builder.update(snap);
+        state.menu_builder.update(snap, false);
     });
 }
 
@@ -421,7 +513,7 @@ fn main() {
             let menu = mb.build(&snap);
             let count = objc::call_i64_msg(menu, sel("numberOfItems"));
             eprintln!("[selftest] 菜单项数量: {}", count);
-            mb.update(&snap);
+            mb.update(&snap, true);
             eprintln!("[selftest] 菜单更新完成");
             objc::release(menu);
             eprintln!("[selftest] 菜单构建完成（无崩溃 = 子菜单/noop/quit 链路正常）");
@@ -432,7 +524,7 @@ fn main() {
         call1ll(app, sel("setActivationPolicy:"), 1);
         objc::setup_main_menu(config::settings().lang);
         // 通知提醒默认关闭；已开启时启动即确认授权（幂等，不重复弹窗）
-        if config::settings().alert_enabled {
+        if config::settings().alert_enabled || config::leak_alert_enabled() {
             let _ = notify::request_auth();
         }
 
@@ -458,6 +550,8 @@ fn main() {
                 menu_open: false,
                 menu_has_data: false,
                 alert: alert::AlertState::new(),
+                leak: leak::LeakWatch::new(),
+                last_sample_at: Instant::now(),
             });
         });
 
@@ -504,21 +598,25 @@ mod tests {
             mem_kb: 1024 * 1024 * 2,
             count: 5,
             main_pid: 4321,
-            tops: vec![(50.0, 100, "Chrome Helper".to_string())],
+            tops: vec![(50.0, 100 * 1024, 9876, "Chrome Helper".to_string())],
             io_read: 0.0,
             io_write: 0.0,
             net_in: 2048.0,
             net_out: 0.0,
         };
-        let text = app_details(&app);
+        let text = app_details_with_path(
+            &app,
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        );
         assert!(text.starts_with("Chrome  CPU 12.3%  Mem 2.00G  Proc 5p  Net 2K  Disk -  PID 4321"));
-        assert!(text.contains("\n  Chrome Helper  50.0%"));
+        assert!(text.contains("\n  /Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
+        assert!(text.contains("\n  Chrome Helper  PID 9876  50.0%  "));
         // 无主进程（main_pid=0）时不写 PID 行
         let no_pid = sampler::AppStat {
             main_pid: 0,
             tops: vec![],
             ..app
         };
-        assert!(!app_details(&no_pid).contains("PID"));
+        assert!(!app_details_with_path(&no_pid, "").contains("PID"));
     }
 }

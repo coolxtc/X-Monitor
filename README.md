@@ -21,6 +21,7 @@ A macOS menu-bar performance monitor that aggregates CPU, memory, processes, dis
 - **High-load alerts (off by default)**: when enabled, a system notification is posted after whole-machine CPU stays ≥ 90% for 3 consecutive samples (80% hysteresis exit), or memory pressure stays ≥ Warning for 3 consecutive samples (`UNUserNotificationCenter` via `src/notify_shim.c`); 30-minute cooldown per alert kind; bundled `.app` only, and the first enable triggers the system authorization prompt.
 - **Quick actions**: Open Activity Monitor, Quit X-Monitor (also `Command+Q`, including while the panel is open).
 - **Fast startup**: a baseline sample runs immediately at launch (the menu is ready at once) and the first real CPU reading arrives about 1 s later.
+- **Quiet usability tweaks**: status bar rotation pauses while the menu is open and alternates evenly across candidates; opening the menu refreshes a stale sample (>2 s); "Copy Details" includes the main process path and every top process's PID and memory; high-load alerts name the top app and accept configurable thresholds; an optional memory-leak watch (off by default) reports sustained ≥512 MB growth over 10 minutes from an in-memory window only.
 
 ## Requirements & Build
 
@@ -47,7 +48,7 @@ cp -R X-Monitor.app /Applications/
 - Click `›` on an app row to open its submenu: top 3 processes, Copy Details, Quit (`SIGTERM`) or Force Quit (`SIGKILL`) the app (only works for processes owned by the current user).
 - Settings submenu: the status bar display mode (4 choices) and the "High-Load Alerts" toggle take effect immediately; toggling "Show Battery" / "Show Storage" adds or removes rows immediately; "Launch at Login" uses the system login items API (macOS 13+, signed `.app` required); language switches instantly, no restart.
 - On desktop Macs without a battery, the Battery dashboard shows placeholder rows (menu row count stays stable; disable it in Settings to hide the whole section).
-- Preferences can also be edited from the terminal (restart the app to apply):
+- Alert rules (CPU threshold, consecutive samples, cooldown, memory-leak watch) can be set graphically in **Settings › Alert Rules**, with inline explanations and immediate effect. Preferences can also be edited from the terminal (restart the app to apply):
 
 ```bash
 defaults write com.echo.x-monitor XMonLang -string zh              # UI language: en / zh (default en)
@@ -57,6 +58,10 @@ defaults write com.echo.x-monitor XMonSortKey -string mem          # sort column
 defaults write com.echo.x-monitor XMonSortDir -string asc          # sort direction: asc / desc
 defaults write com.echo.x-monitor XMonStatusMode -string cpu      # status bar mode: rotate / cpu / mem / dot (default rotate)
 defaults write com.echo.x-monitor XMonAlert -string 1             # high-load alerts: 1 on / 0 off (default 0)
+defaults write com.echo.x-monitor XMonAlertCpu -string 70         # alert CPU threshold: 50-99 (default 90; exit = threshold - 10)
+defaults write com.echo.x-monitor XMonAlertStreak -string 5       # consecutive over-limit samples: 1-60 (default 3)
+defaults write com.echo.x-monitor XMonAlertCooldownMin -string 10 # per-kind alert cooldown in minutes: 1-1440 (default 30)
+defaults write com.echo.x-monitor XMonLeakAlert -string 1         # memory-leak watch: 1 on / 0 off (default 0)
 ```
 
 <details>

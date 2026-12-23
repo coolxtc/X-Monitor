@@ -1,5 +1,5 @@
-// 用户配置：显示电池/存储看板、界面语言、排序偏好；持久化到 NSUserDefaults。
-// 兼容外部修改：`defaults write com.echo.x-monitor XMonLang en` 后重启生效。
+// 用户配置：看板开关、界面语言、状态栏模式、告警参数、泄漏观察哨与排序偏好；
+// 持久化到 NSUserDefaults。设置菜单内切换即时生效；外部 `defaults write` 需重启应用。
 
 use crate::i18n::Lang;
 use crate::layout::{SortDir, SortKey};
@@ -51,6 +51,10 @@ pub struct Settings {
     pub lang: Lang,
     pub status_mode: StatusMode,
     pub alert_enabled: bool,
+    pub alert_cpu: u8,           // 整机 CPU 告警阈值（50..=99，默认 90）
+    pub alert_streak: u32,       // 连续超限采样次数（1..=60，默认 3）
+    pub alert_cooldown_min: u64, // 同类通知冷却分钟数（1..=1440，默认 30）
+    pub leak_alert: bool,        // 内存泄漏观察哨（默认关闭）
 }
 
 static SETTINGS: OnceLock<Mutex<Settings>> = OnceLock::new();
@@ -63,8 +67,23 @@ fn parse_bool(raw: Option<&str>, default: bool) -> bool {
     }
 }
 
+fn parse_range<T: PartialOrd + std::str::FromStr>(
+    raw: Option<String>,
+    min: T,
+    max: T,
+    default: T,
+) -> T {
+    match raw {
+        Some(s) => match s.parse::<T>() {
+            Ok(v) if v >= min && v <= max => v,
+            _ => default,
+        },
+        None => default,
+    }
+}
+
 // 纯解析：缺省显示全部看板、界面英文（可在设置中切换为简体中文）、
-// 状态栏轮播应用、高负载通知关闭（opt-in）
+// 状态栏轮播应用、高负载通知关闭（opt-in）、告警参数取 v1.1.0 默认值
 fn parse_settings(get: &dyn Fn(&str) -> Option<String>) -> Settings {
     Settings {
         show_battery: parse_bool(get("XMonShowBattery").as_deref(), true),
@@ -76,6 +95,10 @@ fn parse_settings(get: &dyn Fn(&str) -> Option<String>) -> Settings {
             .and_then(|s| StatusMode::from_name(&s))
             .unwrap_or(StatusMode::Rotate),
         alert_enabled: parse_bool(get("XMonAlert").as_deref(), false),
+        alert_cpu: parse_range(get("XMonAlertCpu"), 50u8, 99, 90),
+        alert_streak: parse_range(get("XMonAlertStreak"), 1u32, 60, 3),
+        alert_cooldown_min: parse_range(get("XMonAlertCooldownMin"), 1u64, 1440, 30),
+        leak_alert: parse_bool(get("XMonLeakAlert").as_deref(), false),
     }
 }
 
@@ -110,6 +133,18 @@ fn update(f: impl FnOnce(&mut Settings)) -> Settings {
     if s.alert_enabled != before.alert_enabled {
         objc::defaults_set_string("XMonAlert", if s.alert_enabled { "1" } else { "0" });
     }
+    if s.alert_cpu != before.alert_cpu {
+        objc::defaults_set_string("XMonAlertCpu", &s.alert_cpu.to_string());
+    }
+    if s.alert_streak != before.alert_streak {
+        objc::defaults_set_string("XMonAlertStreak", &s.alert_streak.to_string());
+    }
+    if s.alert_cooldown_min != before.alert_cooldown_min {
+        objc::defaults_set_string("XMonAlertCooldownMin", &s.alert_cooldown_min.to_string());
+    }
+    if s.leak_alert != before.leak_alert {
+        objc::defaults_set_string("XMonLeakAlert", if s.leak_alert { "1" } else { "0" });
+    }
     s
 }
 
@@ -131,6 +166,37 @@ pub fn set_status_mode(mode: StatusMode) -> Settings {
 
 pub fn set_alert_enabled(v: bool) -> Settings {
     update(|s| s.alert_enabled = v)
+}
+
+pub fn set_alert_cpu(v: u8) -> Settings {
+    update(|s| s.alert_cpu = v.clamp(50, 99))
+}
+
+pub fn set_alert_streak(v: u32) -> Settings {
+    update(|s| s.alert_streak = v.clamp(1, 60))
+}
+
+pub fn set_alert_cooldown_min(v: u64) -> Settings {
+    update(|s| s.alert_cooldown_min = v.clamp(1, 1440))
+}
+
+pub fn set_leak_alert(v: bool) -> Settings {
+    update(|s| s.leak_alert = v)
+}
+
+// 从当前生效配置材质化告警状态机参数；设置菜单切换即时反映到下一轮采样
+pub fn alert_config() -> crate::alert::AlertConfig {
+    let s = settings();
+    crate::alert::AlertConfig {
+        cpu_threshold: s.alert_cpu as f64,
+        cpu_exit_threshold: s.alert_cpu as f64 - 10.0,
+        streak: s.alert_streak,
+        cooldown: std::time::Duration::from_secs(s.alert_cooldown_min * 60),
+    }
+}
+
+pub fn leak_alert_enabled() -> bool {
+    settings().leak_alert
 }
 
 // 上次排序偏好写入 NSUserDefaults，重启后保留；无记录时默认 CPU 降序
@@ -257,5 +323,35 @@ mod tests {
             assert_eq!(StatusMode::from_name(mode.as_name()), Some(mode));
         }
         assert_eq!(StatusMode::from_name(""), None);
+    }
+
+    #[test]
+    fn alert_config_defaults_and_overrides() {
+        let s = parse(&[]);
+        assert_eq!(s.alert_cpu, 90);
+        assert_eq!(s.alert_streak, 3);
+        assert_eq!(s.alert_cooldown_min, 30);
+        assert!(!s.leak_alert);
+
+        let s = parse(&[
+            ("XMonAlertCpu", "70"),
+            ("XMonAlertStreak", "5"),
+            ("XMonAlertCooldownMin", "10"),
+            ("XMonLeakAlert", "1"),
+        ]);
+        assert_eq!(s.alert_cpu, 70);
+        assert_eq!(s.alert_streak, 5);
+        assert_eq!(s.alert_cooldown_min, 10);
+        assert!(s.leak_alert);
+
+        // 越界值回退到默认值
+        let s = parse(&[
+            ("XMonAlertCpu", "20"),
+            ("XMonAlertStreak", "0"),
+            ("XMonAlertCooldownMin", "9999"),
+        ]);
+        assert_eq!(s.alert_cpu, 90);
+        assert_eq!(s.alert_streak, 3);
+        assert_eq!(s.alert_cooldown_min, 30);
     }
 }
