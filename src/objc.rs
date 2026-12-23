@@ -166,6 +166,7 @@ extern "C" {
     static NSFontAttributeName: Id;
     static NSParagraphStyleAttributeName: Id;
     static NSBaselineOffsetAttributeName: Id;
+    static NSForegroundColorAttributeName: Id;
     static NSKernAttributeName: Id;
 }
 
@@ -245,7 +246,7 @@ fn measure_at_size(text: &str, size: f64) -> f64 {
 
 // 按文本实测宽度在 [MIN, MAX] 内选字号：取能让整段文本放下的最大字号。
 // 短文本（五六个字符）长到 MAX 有效利用固定宽度；长文本逐步缩到 MIN 尽量多显示字；
-// 连 MIN 都放不下时返回 MIN，由 fit_status_name 在 MIN 字号下截断加省略号。
+// 连 MIN 都放不下时返回 MIN，由 truncate_status_name_at 在 MIN 字号下截断加省略号。
 pub fn fit_font_size(text: &str) -> f64 {
     let budget = status_text_budget();
     let (min, max) = (
@@ -272,20 +273,17 @@ pub fn fit_font_size(text: &str) -> f64 {
     lo
 }
 
-// 按真实字形宽截断应用名：整名在选定字号下放得下原样返回，否则取最长可容纳前缀
-// + 「…」+ suffix（字号取到 MIN 仍放不下时按 MIN 截断）。
-// 比例字体下不按字符格估算，避免窄字符浪费预算、宽字符溢出。
-// 返回（显示文本, 选定字号）：字号由调用方传给 set_status_text，避免二次测量。
-pub fn fit_status_name(name: &str, suffix: &str) -> (String, f64) {
+// 按真实字形宽截断应用名：整名在给定字号下放得下原样返回，否则取最长可容纳前缀
+// + 「…」+ suffix。比例字体下不按字符格估算，避免窄字符浪费预算、宽字符溢出。
+pub fn truncate_status_name_at(name: &str, suffix: &str, size: f64) -> String {
     let _pool = AutoreleasePool::new();
     let full = format!("{name}{suffix}");
-    let size = fit_font_size(&full);
     let font = status_font(size);
     let attrs = status_attrs(font); // +1
     let budget = status_text_budget();
     if status_measure(&full, attrs) <= budget {
         release(attrs);
-        return (full, size);
+        return full;
     }
     // 二分最大前缀长度：候选 = 前缀 + 「…」+ suffix
     let chars: Vec<char> = name.chars().collect();
@@ -303,7 +301,29 @@ pub fn fit_status_name(name: &str, suffix: &str) -> (String, f64) {
     }
     release(attrs);
     let prefix: String = chars[..lo].iter().collect();
-    (format!("{prefix}…{suffix}"), size)
+    format!("{prefix}…{suffix}")
+}
+
+// 按名字选整 pt 档位（11..=13），按最坏后缀「 100%」测宽，
+// 让该应用名顶满固定宽度；同一应用字号恒定，不受其他候选牵连。
+pub fn fit_rotation_font_size(names: &[&str]) -> f64 {
+    let _pool = AutoreleasePool::new();
+    let budget = status_text_budget();
+    for size in (crate::layout::STATUS_FONT_SIZE_MIN as u8
+        ..=crate::layout::STATUS_FONT_SIZE_MAX as u8)
+        .rev()
+    {
+        let font = status_font(size as f64);
+        let attrs = status_attrs(font); // +1
+        let fits = names
+            .iter()
+            .all(|name| status_measure(&format!("{name} 100%"), attrs) <= budget);
+        release(attrs);
+        if fits {
+            return size as f64;
+        }
+    }
+    crate::layout::STATUS_FONT_SIZE_MIN
 }
 
 // CALayer 对象（+1，进程生命周期内不释放）与当前呼吸周期
@@ -454,7 +474,7 @@ pub fn update_breath_period(period: f64) {
 
 // 状态栏文字（不含圆点）：沿用 button 系统居中标题（高亮自动反色、无裁剪），
 // 量出文本排版宽后把 ● 圆点 layer 摆到文字左侧并整体居中。
-// font_size 由 fit_status_name 选定，这里不再重复测量选字号。
+// font_size 由调用方（fit_font_size 或候选集统一字号）选定，这里不再重复测量选字号。
 pub fn set_status_text(button: Id, text: &str, font_size: f64) {
     let _pool = AutoreleasePool::new();
     let font = status_font(font_size);
@@ -589,12 +609,44 @@ pub fn set_mem_title(item: Id, text: &str, size: f64) {
     set_title_with_attrs(item, text, attrs);
 }
 
+// 详情子菜单行：按 SUB_TABS 对齐进程名 / PID / CPU / 内存
+pub fn set_sub_title(item: Id, text: &str, size: f64) {
+    let attrs = cached_attrs(&SUB_ATTRS, &layout::SUB_TABS, size);
+    set_title_with_attrs(item, text, attrs);
+}
+
+// 按菜单等宽字体实测宽度截断文本（超长进程名用省略号），保证不会冲破列 tabStop
+pub fn truncate_menu_text(text: &str, max_width: f64, size: f64) -> String {
+    let _pool = AutoreleasePool::new();
+    let attrs = status_attrs(mono_font(size)); // +1
+    if status_measure(text, attrs) <= max_width {
+        release(attrs);
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let prefix: String = chars[..mid].iter().collect();
+        if status_measure(&format!("{prefix}…"), attrs) <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    release(attrs);
+    let prefix: String = chars[..lo].iter().collect();
+    format!("{prefix}…")
+}
+
 // 字体与属性字典按字号缓存：菜单每 tick 更新约 30~50 个标题，
 // 之前每次都重建 font/tabs/paragraphStyle 是主要热点。
 // 缓存值为 +1 长期持有（仅主线程访问，进程生命周期内不释放），命中直接复用。
 static TABLE_ATTRS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
 static BOARD_ATTRS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
 static ACTION_ATTRS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+static SUB_ATTRS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
 static FONTS: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
 
 fn create_font(size: f64) -> Id {
@@ -718,7 +770,7 @@ pub fn prepare_icon(image: Id, size: f64, mono: bool) -> Option<Id> {
 }
 
 // 应用行：在名称列前插入应用图标（NSTextAttachment），后续列的 tabStops 保持不变
-pub fn set_app_title(item: Id, text: &str, size: f64, icon: Option<Id>) {
+pub fn set_app_title(item: Id, text: &str, size: f64, icon: Option<Id>, warn: bool) {
     let _pool = AutoreleasePool::new();
     let attrs = cached_attrs(&TABLE_ATTRS, &layout::TABLE_TABS, size);
     let attr_str = call2(
@@ -772,6 +824,33 @@ pub fn set_app_title(item: Id, text: &str, size: f64, icon: Option<Id>) {
             }
             release(prefix);
         }
+    }
+    if warn {
+        // 卡顿嫌疑行用低饱和深红提示（比 systemOrangeColor 对比度高、不晃眼），不占列宽、不动 tab 对齐
+        let color: Id = msg_send!(
+            unsafe extern "C" fn(Id, Sel, f64, f64, f64, f64) -> Id,
+            class("NSColor"),
+            sel("colorWithRed:green:blue:alpha:"),
+            0.72f64,
+            0.22f64,
+            0.14f64,
+            1.0f64
+        );
+        let len: u64 = msg_send!(
+            unsafe extern "C" fn(Id, Sel) -> u64,
+            attr_str,
+            sel("length")
+        );
+        let key: Id = unsafe { NSForegroundColorAttributeName };
+        add_attr(
+            attr_str,
+            key,
+            color,
+            NSRange {
+                location: 0,
+                length: len,
+            },
+        );
     }
     call1(item, sel_c(c"setAttributedTitle:"), attr_str);
     release(attr_str);
@@ -830,6 +909,84 @@ pub fn ns_to_string(obj: Id) -> Option<String> {
             .ok()
             .map(|s| s.to_owned())
     }
+}
+
+// XML plist 解析 helper（供 diskutil -plist 输出使用；返回 +1 字典，调用方 release）
+pub fn plist_dict_from_bytes(bytes: &[u8]) -> Id {
+    let _pool = AutoreleasePool::new();
+    let data: Id = msg_send!(
+        unsafe extern "C" fn(Id, Sel, *const u8, usize) -> Id,
+        class("NSData"),
+        sel("dataWithBytes:length:"),
+        bytes.as_ptr(),
+        bytes.len()
+    );
+    if data.is_null() {
+        return std::ptr::null_mut();
+    }
+    // NSPropertyListFormat 是 NSUInteger（64 位 8 字节），不能用 u32 否则栈被写坏
+    let mut fmt: u64 = 0;
+    let dict: Id = msg_send!(
+        unsafe extern "C" fn(Id, Sel, Id, u64, *mut u64, *mut Id) -> Id,
+        class("NSPropertyListSerialization"),
+        sel("propertyListWithData:options:format:error:"),
+        data,
+        0u64,
+        &mut fmt,
+        std::ptr::null_mut::<Id>()
+    );
+    if dict.is_null() || !is_kind_of_class(dict, "NSDictionary") {
+        return std::ptr::null_mut();
+    }
+    call0(dict, sel("retain"))
+}
+
+fn plist_object(dict: Id, key: &str) -> Id {
+    if dict.is_null() {
+        return std::ptr::null_mut();
+    }
+    msg_send!(
+        unsafe extern "C" fn(Id, Sel, Id) -> Id,
+        dict,
+        sel("objectForKey:"),
+        str_to_ns(key)
+    )
+}
+
+pub fn plist_string(dict: Id, key: &str) -> Option<String> {
+    let _pool = AutoreleasePool::new();
+    ns_to_string(plist_object(dict, key))
+}
+
+pub fn plist_bool(dict: Id, key: &str) -> Option<bool> {
+    let _pool = AutoreleasePool::new();
+    let obj = plist_object(dict, key);
+    if obj.is_null() || !is_kind_of_class(obj, "NSNumber") {
+        return None;
+    }
+    Some(msg_send!(unsafe extern "C" fn(Id, Sel) -> i8, obj, sel("boolValue")) != 0)
+}
+
+pub fn plist_i64(dict: Id, key: &str) -> Option<i64> {
+    let _pool = AutoreleasePool::new();
+    let obj = plist_object(dict, key);
+    if obj.is_null() || !is_kind_of_class(obj, "NSNumber") {
+        return None;
+    }
+    Some(msg_send!(
+        unsafe extern "C" fn(Id, Sel) -> i64,
+        obj,
+        sel("longLongValue")
+    ))
+}
+
+pub fn plist_dict_value(dict: Id, key: &str) -> Id {
+    let _pool = AutoreleasePool::new();
+    let obj = plist_object(dict, key);
+    if obj.is_null() || !is_kind_of_class(obj, "NSDictionary") {
+        return std::ptr::null_mut();
+    }
+    call0(obj, sel("retain"))
 }
 
 // NSUserDefaults 读写（偏好设置，持久化到应用域 plist）
@@ -908,6 +1065,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plist_dict_from_bytes_parses_simple_plist() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>SMARTStatus</key><string>Verified</string>
+<key>SolidState</key><true/>
+<key>ParentWholeDisk</key><string>disk0</string>
+<key>PERCENTAGE_USED</key><integer>12</integer>
+</dict></plist>"#;
+        let dict = plist_dict_from_bytes(xml);
+        assert!(!dict.is_null());
+        assert_eq!(
+            plist_string(dict, "SMARTStatus").as_deref(),
+            Some("Verified")
+        );
+        assert_eq!(plist_bool(dict, "SolidState"), Some(true));
+        assert_eq!(
+            plist_string(dict, "ParentWholeDisk").as_deref(),
+            Some("disk0")
+        );
+        assert_eq!(plist_i64(dict, "PERCENTAGE_USED"), Some(12));
+        release(dict);
+    }
+
+    #[test]
     fn set_status_text_keeps_text() {
         let _app = call0(class("NSApplication"), sel("sharedApplication"));
         let btn = call0(class("NSButton"), sel("new"));
@@ -929,7 +1111,7 @@ mod tests {
             "/System/Applications/Utilities/Activity Monitor.app",
             crate::config::IconStyle::Color,
         );
-        set_app_title(item, text, 13.0, icon);
+        set_app_title(item, text, 13.0, icon, false);
         let att = call0(item, sel("attributedTitle"));
         assert!(!att.is_null());
         let s = ns_to_string(call0(att, sel("string"))).unwrap_or_default();
@@ -981,18 +1163,17 @@ mod tests {
     }
 
     #[test]
-    fn fit_status_name_truncates_by_measured_pixel_width() {
+    fn truncate_status_name_at_uses_measured_pixel_width() {
         let (min, max) = (
             crate::layout::STATUS_FONT_SIZE_MIN,
             crate::layout::STATUS_FONT_SIZE_MAX,
         );
         // 短名放得下：原样返回，不加省略号
-        let (short, size) = fit_status_name("A", " 50%");
-        assert_eq!(short, "A 50%");
-        assert_eq!(size, max);
+        assert_eq!(truncate_status_name_at("A", " 50%", max), "A 50%");
         // 超长名：截断后保留后缀、带省略号，且实测宽度不超过预算
         let long = "AnExtremelyLongApplicationNameThatCannotFit";
-        let (out, size) = fit_status_name(long, " 100%");
+        let size = fit_font_size(&format!("{long} 100%"));
+        let out = truncate_status_name_at(long, " 100%", size);
         assert!(out.ends_with("… 100%"));
         assert!(out.len() < long.len() + 6);
         assert!((min..=max).contains(&size), "size {}", size);
@@ -1001,9 +1182,39 @@ mod tests {
         assert!(status_measure(&out, attrs) <= status_text_budget());
         release(attrs);
         // 中文名同样按实测宽度截断
-        let (zh, zh_size) = fit_status_name("活动监视器测试应用名称", " 42%");
-        assert!(zh.ends_with("… 42%"));
-        assert!((min..=max).contains(&zh_size), "size {}", zh_size);
+        let zh_size = fit_font_size("活动监视器测试应用名称 42%");
+        assert!(
+            truncate_status_name_at("活动监视器测试应用名称", " 42%", zh_size).ends_with("… 42%")
+        );
+    }
+
+    #[test]
+    fn rotation_font_size_is_integer_and_fits_all_candidates() {
+        let names = ["A", "Safari"];
+        let size = fit_rotation_font_size(&names);
+        assert_eq!(size.fract(), 0.0);
+        assert!(
+            (crate::layout::STATUS_FONT_SIZE_MIN..=crate::layout::STATUS_FONT_SIZE_MAX)
+                .contains(&size)
+        );
+        let _pool = AutoreleasePool::new();
+        let attrs = status_attrs(status_font(size));
+        for name in &names {
+            assert!(status_measure(&format!("{name} 100%"), attrs) <= status_text_budget());
+        }
+        release(attrs);
+        assert!(fit_rotation_font_size(&["AnExtremelyLongApplicationNameForTesting"]) < size);
+    }
+
+    #[test]
+    fn truncate_status_name_at_keeps_suffix() {
+        assert_eq!(truncate_status_name_at("A", " 50%", 12.0), "A 50%");
+        let out = truncate_status_name_at(
+            "AnExtremelyLongApplicationNameForTesting",
+            " 100%",
+            crate::layout::STATUS_FONT_SIZE_MIN,
+        );
+        assert!(out.ends_with("… 100%"));
     }
 
     #[test]
@@ -1018,10 +1229,10 @@ mod tests {
             fit_font_size("AnExtremelyLongApplicationNameThatCannotFit 100%"),
             min
         );
-        let mid = fit_font_size("Visual Studio Code 25%");
+        let t = "Microsoft Edge 2%";
+        let mid = fit_font_size(t);
         assert!((min..=max).contains(&mid), "size {}", mid);
         // 选定字号下整段文本一定不超过预算
-        let t = "Visual Studio Code 25%";
         assert!(measure_at_size(t, mid) <= status_text_budget());
         // 字号越小宽度越小（单调性）
         assert!(measure_at_size("WorkBuddy 40%", min) < measure_at_size("WorkBuddy 40%", max));

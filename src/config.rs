@@ -72,10 +72,13 @@ impl IconStyle {
 pub struct Settings {
     pub show_battery: bool,
     pub show_storage: bool,
+    pub show_totals: bool, // 显示合计行（用户应用合计 / 系统后台 / 整机负载）
+    pub show_lag_analysis: bool, // 显示卡顿分析小节
     pub show_app_icons: bool,
     pub icon_style: IconStyle,
     pub lang: Lang,
     pub status_mode: StatusMode,
+    pub rotate_secs: u8, // 状态栏轮播停留秒数（5..=30，默认 5）
     pub alert_enabled: bool,
     pub alert_cpu: u8,           // 整机 CPU 告警阈值（50..=99，默认 90）
     pub alert_streak: u32,       // 连续超限采样次数（1..=60，默认 3）
@@ -114,6 +117,8 @@ fn parse_settings(get: &dyn Fn(&str) -> Option<String>) -> Settings {
     Settings {
         show_battery: parse_bool(get("XMonShowBattery").as_deref(), true),
         show_storage: parse_bool(get("XMonShowStorage").as_deref(), true),
+        show_totals: parse_bool(get("XMonShowTotals").as_deref(), true),
+        show_lag_analysis: parse_bool(get("XMonShowLagAnalysis").as_deref(), true),
         show_app_icons: parse_bool(get("XMonShowAppIcons").as_deref(), true),
         icon_style: get("XMonIconStyle")
             .and_then(|s| IconStyle::from_name(&s))
@@ -124,6 +129,7 @@ fn parse_settings(get: &dyn Fn(&str) -> Option<String>) -> Settings {
         status_mode: get("XMonStatusMode")
             .and_then(|s| StatusMode::from_name(&s))
             .unwrap_or(StatusMode::Rotate),
+        rotate_secs: parse_range(get("XMonRotateInterval"), 5u8, 30, 5),
         alert_enabled: parse_bool(get("XMonAlert").as_deref(), false),
         alert_cpu: parse_range(get("XMonAlertCpu"), 50u8, 99, 90),
         alert_streak: parse_range(get("XMonAlertStreak"), 1u32, 60, 3),
@@ -154,6 +160,15 @@ fn update(f: impl FnOnce(&mut Settings)) -> Settings {
     if s.show_storage != before.show_storage {
         objc::defaults_set_string("XMonShowStorage", if s.show_storage { "1" } else { "0" });
     }
+    if s.show_totals != before.show_totals {
+        objc::defaults_set_string("XMonShowTotals", if s.show_totals { "1" } else { "0" });
+    }
+    if s.show_lag_analysis != before.show_lag_analysis {
+        objc::defaults_set_string(
+            "XMonShowLagAnalysis",
+            if s.show_lag_analysis { "1" } else { "0" },
+        );
+    }
     if s.show_app_icons != before.show_app_icons {
         objc::defaults_set_string("XMonShowAppIcons", if s.show_app_icons { "1" } else { "0" });
     }
@@ -165,6 +180,9 @@ fn update(f: impl FnOnce(&mut Settings)) -> Settings {
     }
     if s.status_mode != before.status_mode {
         objc::defaults_set_string("XMonStatusMode", s.status_mode.as_name());
+    }
+    if s.rotate_secs != before.rotate_secs {
+        objc::defaults_set_string("XMonRotateInterval", &s.rotate_secs.to_string());
     }
     if s.alert_enabled != before.alert_enabled {
         objc::defaults_set_string("XMonAlert", if s.alert_enabled { "1" } else { "0" });
@@ -192,6 +210,14 @@ pub fn set_show_storage(v: bool) -> Settings {
     update(|s| s.show_storage = v)
 }
 
+pub fn set_show_totals(v: bool) -> Settings {
+    update(|s| s.show_totals = v)
+}
+
+pub fn set_show_lag_analysis(v: bool) -> Settings {
+    update(|s| s.show_lag_analysis = v)
+}
+
 pub fn set_show_app_icons(v: bool) -> Settings {
     update(|s| s.show_app_icons = v)
 }
@@ -206,6 +232,10 @@ pub fn set_lang(lang: Lang) -> Settings {
 
 pub fn set_status_mode(mode: StatusMode) -> Settings {
     update(|s| s.status_mode = mode)
+}
+
+pub fn set_rotate_secs(v: u8) -> Settings {
+    update(|s| s.rotate_secs = v.clamp(5, 30))
 }
 
 pub fn set_alert_enabled(v: bool) -> Settings {
@@ -336,10 +366,13 @@ mod tests {
         let s = parse(&[]);
         assert!(s.show_battery);
         assert!(s.show_storage);
+        assert!(s.show_totals);
+        assert!(s.show_lag_analysis);
         assert!(s.show_app_icons);
         assert_eq!(s.icon_style, IconStyle::Color);
         assert_eq!(s.lang, Lang::En);
         assert_eq!(s.status_mode, StatusMode::Rotate);
+        assert_eq!(s.rotate_secs, 5);
         assert!(!s.alert_enabled);
     }
 
@@ -348,18 +381,24 @@ mod tests {
         let s = parse(&[
             ("XMonShowBattery", "0"),
             ("XMonShowStorage", "0"),
+            ("XMonShowTotals", "0"),
+            ("XMonShowLagAnalysis", "0"),
             ("XMonShowAppIcons", "0"),
             ("XMonIconStyle", "mono"),
             ("XMonLang", "zh"),
             ("XMonStatusMode", "cpu"),
+            ("XMonRotateInterval", "12"),
             ("XMonAlert", "1"),
         ]);
         assert!(!s.show_battery);
         assert!(!s.show_storage);
+        assert!(!s.show_totals);
+        assert!(!s.show_lag_analysis);
         assert!(!s.show_app_icons);
         assert_eq!(s.icon_style, IconStyle::Mono);
         assert_eq!(s.lang, Lang::Zh);
         assert_eq!(s.status_mode, StatusMode::Cpu);
+        assert_eq!(s.rotate_secs, 12);
         assert!(s.alert_enabled);
     }
 
@@ -370,15 +409,26 @@ mod tests {
             ("XMonShowStorage", "1"),
             ("XMonLang", "fr"),
             ("XMonStatusMode", "bogus"),
+            ("XMonRotateInterval", "1"),
             ("XMonAlert", "maybe"),
         ]);
         assert!(s.show_battery);
         assert!(s.show_storage);
+        assert!(s.show_totals);
+        assert!(s.show_lag_analysis);
         assert!(s.show_app_icons);
         assert_eq!(s.icon_style, IconStyle::Color);
         assert_eq!(s.lang, Lang::En);
         assert_eq!(s.status_mode, StatusMode::Rotate);
+        assert_eq!(s.rotate_secs, 5);
         assert!(!s.alert_enabled);
+    }
+
+    #[test]
+    fn rotate_interval_clamps_to_supported_range() {
+        assert_eq!(parse(&[("XMonRotateInterval", "8")]).rotate_secs, 8);
+        assert_eq!(parse(&[("XMonRotateInterval", "4")]).rotate_secs, 5);
+        assert_eq!(parse(&[("XMonRotateInterval", "99")]).rotate_secs, 5);
     }
 
     #[test]

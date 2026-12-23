@@ -1,172 +1,279 @@
 # X-Monitor
 
+A macOS menu-bar performance monitor that aggregates CPU, memory, process count, network and disk activity **per application**, so you can see at a glance what is eating resources. Pure Rust standard library + system C / Objective-C FFI, **zero third-party crates** — built for macOS users who want a quick answer in the menu bar without a heavyweight monitoring suite.
+
 English | [简体中文](README.zh-CN.md)
 
-A macOS menu-bar performance monitor that aggregates CPU, memory, processes, disk and network **per application**. Pure Rust standard library + system C APIs / Objective-C runtime FFI (plus a tiny compile-time C shim), **zero third-party crates**; the release binary is ~400 KB.
+[![CI](https://github.com/coolxtc/X-Monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/coolxtc/X-Monitor/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/coolxtc/X-Monitor)](https://github.com/coolxtc/X-Monitor/releases)
+[![License](https://img.shields.io/github/license/coolxtc/X-Monitor)](LICENSE)
+![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
+
+> Tracks current `master` · Last updated: 2026-12-23
 
 ![Status bar item](docs/screenshot-menubar.png)
 
-![Expanded monitor menu](docs/screenshot-menu-en.png)
-
-## Features
-
-- **Status bar title**: fixed width (128pt), so rotating between different app names never makes the menu bar jump. Rotates through the top 3 apps with CPU ≥ 10% (app name + CPU% in a monospaced-digit font whose size adapts between 9 and 13 pt to the measured text width — short names grow to 13 pt to use the fixed width, long names shrink to 9 pt to show more characters, and only names still too wide at 9 pt are truncated by measured pixel width with a trailing "…"); when all are below 10%, shows the single highest one. The leading `●` breathes (smooth opacity fade between 1.0 and 0.15) at a pace driven by whole-machine CPU usage (same `host_statistics(HOST_CPU_LOAD_INFO)` basis as RunCat): whole-machine CPU usage: up to 30% counts as light load and stays around 2.8–2.4 s per cycle, then speeds up markedly (≈ 1.46 s at 50%, ≈ 0.87 s at 70%) and keeps accelerating under high load (≈ 0.71 s at 80%, ≈ 0.60 s at 90%) to about 0.53 s per cycle at full load; a single logistic curve, smooth with no piecewise kink. `●` reflects system-wide load, not a specific app.
-- **Status bar display modes & tooltip**: besides the default "App Rotation", Settings can switch the status bar to whole-machine CPU (`CPU 46%`), memory pressure (`Mem Normal/Warning/Critical`) or dot-only (the status item narrows to 28 pt). Hovering the status item shows a tooltip with whole-machine CPU, memory used/total and pressure band, the current top app and the 1-minute peak app.
-- **1-minute peak**: a 60-second in-memory rolling window (nothing persisted) rendered as a fixed "1m Peak <App> <CPU%>" row under Overall Load; it only sees sample-time values (5s/10s cadence) and shows `-` when the best is below 1%.
-- **App ranking**: aggregates CPU, memory, process count, network and disk per application (Helper processes included; network/disk show real-time rates). Defaults to CPU descending; click any column header to sort by it, click the same column again to toggle ascending/descending (arrow marks direction). Sort preference is persisted in `NSUserDefaults`. Sampling interval backs off from 5s to 10s when idle.
-- **Overall load row**: below the per-app totals, an "Overall Load" row summarises the whole machine — CPU from `host_statistics` (same basis as the breathing dot, 0–100% across cores), memory as whole-machine "Memory Used" (anonymous + wired + compressed, same source as the Memory dashboard below, never exceeding physical RAM; the per-app rows above report each process's physical footprint including shared/compressed/swapped pages, so summing them can exceed physical RAM — this row deliberately does not sum them), plus process count, network and disk summed across all rows.
-- **App submenu**: each app row opens a submenu with its top 3 CPU-burning processes (process name + CPU%), "Copy Details" (summary row + main PID + top processes as plain text copied to the clipboard), "Quit <App>" (`SIGTERM` to the main process) and "Force Quit <App>" (`SIGKILL`, for hung apps).
-- **System dashboards**: Memory (pressure band, physical/used/cached/swap, App/Wired/Compressed), Battery (charge, power source, max capacity, cycle count, temperature), Storage (usage, used/total, progress bar), aligned with Activity Monitor definitions.
-- **Settings submenu**: switch the status bar display mode (App Rotation / Total CPU / Mem Pressure / Dot Only), toggle "High-Load Alerts" (off by default), toggle Battery and Storage dashboards, toggle Launch at Login (`SMAppService`), switch UI language (English / 简体中文; **defaults to English**). Persisted in `NSUserDefaults`.
-- **High-load alerts (off by default)**: when enabled, a system notification is posted after whole-machine CPU stays ≥ 90% for 3 consecutive samples (80% hysteresis exit), or memory pressure stays ≥ Warning for 3 consecutive samples (`UNUserNotificationCenter` via `src/notify_shim.c`); 30-minute cooldown per alert kind; bundled `.app` only, and the first enable triggers the system authorization prompt.
-- **Quick actions**: Open Activity Monitor, Quit X-Monitor (also `Command+Q`, including while the panel is open).
-- **Fast startup**: a baseline sample runs immediately at launch (the menu is ready at once) and the first real CPU reading arrives about 1 s later.
-- **Quiet usability tweaks**: status bar rotation pauses while the menu is open and alternates evenly across candidates; opening the menu refreshes a stale sample (>2 s) and freezes row order so an expanded app submenu never drifts to another row on refresh; "Copy Details" includes the main process path and every top process's PID and memory; high-load alerts name the top app and accept configurable thresholds; an optional memory-leak watch (off by default) reports sustained ≥512 MiB growth over 10 minutes from an in-memory window only.
-
-## Requirements & Build
-
-Requires macOS (Intel or Apple Silicon), Xcode Command Line Tools, Rust stable (edition 2021). Launch at Login uses `SMAppService` (macOS 13+); everything else has no version requirement.
-
-```bash
-# Run directly (dev)
-cargo run --release
-
-# Build the .app bundle (outputs ./X-Monitor.app, ad-hoc signed)
-./build.sh
-open X-Monitor.app
-
-# Install to Applications
-cp -R X-Monitor.app /Applications/
-```
-
-> `build.sh` ad-hoc signs the bundle because `SMAppService` requires a valid signature to register a login item. For public distribution, replace it with a Developer ID signature and notarization.
-
-## Usage
-
-- Click the menu bar item to open the menu. Refresh cadence stays the same as when closed (5s / 10s adaptive). While open, menu items update in place on each sample; while closed, only the status bar title is updated.
-- Click the CPU / Mem / Proc / Net / Disk column headers to sort; clicking the App column does nothing.
-- Click `›` on an app row to open its submenu: top 3 processes, Copy Details, Quit (`SIGTERM`) or Force Quit (`SIGKILL`) the app (only works for processes owned by the current user).
-- Settings submenu: the status bar display mode (4 choices) and the "High-Load Alerts" toggle take effect immediately; toggling "Show Battery" / "Show Storage" adds or removes rows immediately; "Launch at Login" uses the system login items API (macOS 13+, signed `.app` required); language switches instantly, no restart.
-- On desktop Macs without a battery, the Battery dashboard shows placeholder rows (menu row count stays stable; disable it in Settings to hide the whole section).
-- Alert rules (CPU threshold, consecutive samples, cooldown, memory-leak watch) can be set graphically in **Settings › Alert Rules**, with inline explanations and immediate effect. Preferences can also be edited from the terminal (restart the app to apply):
-
-```bash
-defaults write com.echo.x-monitor XMonLang -string zh              # UI language: en / zh (default en)
-defaults write com.echo.x-monitor XMonShowBattery -string 0        # hide Battery dashboard
-defaults write com.echo.x-monitor XMonShowStorage -string 0        # hide Storage dashboard
-defaults write com.echo.x-monitor XMonSortKey -string mem          # sort column: cpu/mem/count/net/disk
-defaults write com.echo.x-monitor XMonSortDir -string asc          # sort direction: asc / desc
-defaults write com.echo.x-monitor XMonStatusMode -string cpu      # status bar mode: rotate / cpu / mem / dot (default rotate)
-defaults write com.echo.x-monitor XMonAlert -string 1             # high-load alerts: 1 on / 0 off (default 0)
-defaults write com.echo.x-monitor XMonAlertCpu -string 70         # alert CPU threshold: 50-99 (default 90; exit = threshold - 10)
-defaults write com.echo.x-monitor XMonAlertStreak -string 5       # consecutive over-limit samples: 1-60 (default 3)
-defaults write com.echo.x-monitor XMonAlertCooldownMin -string 10 # per-kind alert cooldown in minutes: 1-1440 (default 30)
-defaults write com.echo.x-monitor XMonLeakAlert -string 1         # memory-leak watch: 1 on / 0 off (default 0)
-```
+![Expanded monitor menu (English UI)](docs/screenshot-menu-en.png)
 
 <details>
-<summary>中文界面预览</summary>
+<summary>Chinese UI preview</summary>
 
-![Chinese menu](docs/screenshot-menu.png)
+![Expanded monitor menu (Chinese UI)](docs/screenshot-menu.png)
 
 </details>
 
-### Metric Definitions
+## Contents
+
+- [Features](#features)
+- [Quick Start](#quick-start)
+- [Installation & Build](#installation--build)
+- [Usage](#usage)
+- [Configuration Reference](#configuration-reference)
+- [Metric Definitions](#metric-definitions)
+- [How It Works](#how-it-works)
+- [FAQ](#faq)
+- [Known Limitations](#known-limitations)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Features
+
+- **Per-app aggregation**: merges a main process with its helpers for CPU, memory, process count, network and disk rates. Supports localized app names (Chinese first on Chinese systems) and color / monochrome app icons, while identity, sorting and quit checks stay based on stable internal names.
+- **Fixed-width status bar rotation**: the status item is pinned at 128pt so the menu bar never jumps. An identity-based queue holds at most 3 candidates (per-core CPU ≥ 5% and ≥ 1/4 of the top app, 2.5 pp hysteresis, 2-sample minimum hold), switching every 5 seconds by default. Each displayed app gets its own 11–13 pt font size; only names still too wide at 11 pt are truncated by measured width with "…".
+- **Load-driven breathing dot**: the leading `●` fades smoothly between opacity 1.0 and 0.15 at a pace driven by whole-machine CPU (≈ 2.8 s per cycle at 0%, ≈ 0.53 s at 100%), composited by Core Animation with no main-thread animation cost. `●` reflects system-wide load, not a specific app.
+- **Four status bar modes & tooltip**: App Rotation / Total CPU / Mem Pressure / Dot Only (28 pt). Hovering shows whole-machine CPU, memory used/total and pressure band, the current top app, the 1-minute peak app and the rotation candidate list (current item marked with `[ ]`).
+- **Lag Analysis**: a three-state machine over 10/60/300s CPU EMAs plus page-ins, disk I/O, thread surge, wait/stall and throttling attributes up to 2 suspects (empty slots hidden), highlighted in deep red in the ranking rows. Nothing is persisted and sampling cadence is unchanged.
+- **App ranking & summaries**: 14 fixed app slots, clickable CPU / Mem / Proc / Net / Disk headers for sorting and direction (persisted), followed by "User Apps Total", "System/Background" (expands to the top 20 processes without an `.app` bundle) and "Overall Load".
+- **App submenu**: top 3 CPU-burning processes (name + PID + CPU% + memory), Copy Details (plain text including the main process path), Quit (`SIGTERM`) and Force Quit (`SIGKILL`).
+- **System dashboards**: Memory (pressure band, physical/used/cached/swap, App/Wired/Compressed), Battery (charge, power source, max capacity, cycle count, temperature), Storage (capacity, free space, plus S.M.A.R.T. health, wear percentage and power-on hours), aligned with Activity Monitor definitions.
+- **Alerts & leak watch**: High-Load Alerts (off by default) notify on sustained whole-machine CPU or memory pressure and name the top app; the optional memory-leak watch (off by default) flags apps growing ≥512 MiB over 10 minutes using an in-memory window only.
+- **Settings & i18n**: graphical toggles for dashboards, status bar mode, rotation interval, icon style, alert rules, Launch at Login and UI language (English / 简体中文, **defaults to English**), persisted in `NSUserDefaults`. Idle sampling backs off from 5s to 10s; opening the menu never raises the cadence.
+
+## Quick Start
+
+```bash
+git clone https://github.com/coolxtc/X-Monitor.git
+cd X-Monitor
+./build.sh
+open X-Monitor.app
+```
+
+Click the `●` in the menu bar to see live per-app data. For development, run `cargo run --release` directly (notifications and Launch at Login are auto-disabled outside a bundled `.app`).
+
+## Installation & Build
+
+### Requirements
+
+| Dependency | Requirement |
+|---|---|
+| OS | macOS (Intel or Apple Silicon) |
+| Build tools | Xcode Command Line Tools |
+| Rust | stable, edition 2021 |
+| Launch at Login (optional) | macOS 13+ and a signed `.app` bundle |
+
+### Installation options
+
+**1. Release DMG (recommended)**
+
+Download `X-Monitor-<version>.dmg` (universal: x86_64 + arm64) from [Releases](https://github.com/coolxtc/X-Monitor/releases), open it and drag the app into `/Applications`. Release DMGs are produced by GitHub Actions via `./build.sh --universal --dmg`.
+
+**2. Build `.app` from source**
+
+```bash
+./build.sh                     # host architecture, outputs ./X-Monitor.app (ad-hoc signed)
+./build.sh --universal         # x86_64 + arm64 universal bundle
+./build.sh --universal --dmg   # package a DMG into dist/
+cp -R X-Monitor.app /Applications/
+```
+
+`build.sh` ad-hoc signs the bundle because `SMAppService` requires a valid signature to register a login item, and replaces the bundle atomically so a running binary's inode is never overwritten. For public distribution, replace it with a Developer ID signature and notarization. If Gatekeeper blocks first launch of an ad-hoc build, allow it in System Settings → Privacy & Security.
+
+**3. Run directly (development)**
+
+```bash
+cargo run --release
+```
+
+## Usage
+
+- Click the menu bar item to open the menu. Items update in place on each sample while open; while closed, only the status bar title updates. Refresh cadence stays at the 5s / 10s adaptive interval — opening the menu does not increase it.
+- Click the CPU / Mem / Proc / Net / Disk column headers to sort; click the same column again to toggle direction (arrow marks direction). The App column is not sortable.
+- Click `›` on an app row for its top 3 processes, Copy Details, or Quit (`SIGTERM`) / Force Quit (`SIGKILL`) — only for processes the current user can signal.
+- Click the "System/Background" row to expand a read-only panel with the top 20 processes without an `.app` bundle, in CPU-descending order.
+- Settings submenu:
+
+```text
+Settings
+├ Show Battery / Show Storage / Show Totals / Show Lag Analysis / Show App Icons
+├ Icon Style › Color / Monochrome (disabled when app icons are off)
+├ Status Bar Display › App Rotation / Total CPU / Mem Pressure / Dot Only
+├ Rotation Interval › 5s / 8s / 12s
+├ High-Load Alerts
+├ Alert Rules ›
+│  ├ CPU Threshold (exits at threshold − 10) › 70% / 80% / 90% / 95%
+│  ├ Consecutive Samples (5s/10s cadence) › 2 / 3 / 5 / 10
+│  ├ Alert Cooldown (per alert kind) › 10 / 30 / 60 minutes
+│  └ Memory-Leak Watch (alerts on ≥512 MiB growth in 10 min)
+├ Launch at Login (disabled outside a .app bundle or on macOS < 13)
+└ Language › 简体中文 / English
+```
+
+Settings take effect immediately (the menu is rebuilt outside AppKit menu tracking). First enabling High-Load Alerts triggers the system authorization prompt. On desktop Macs without a battery, the Battery dashboard shows placeholder rows; disable it in Settings to hide the section.
+
+### Self-tests
+
+```bash
+cargo test                     # 146 unit tests
+cargo clippy --all-targets -- -D warnings
+cargo run -- --dump            # print one menu snapshot as text lines to stdout
+cargo run -- --selftest        # headless check: ObjC target, menu build and update
+./X-Monitor.app/Contents/MacOS/x-monitor --notify-test   # notification test (.app only)
+```
+
+## Configuration Reference
+
+All preferences are stored as strings in `NSUserDefaults` (domain `com.echo.x-monitor`). Changes made in the menu apply immediately; terminal changes require a **restart**, and `defaults write` must use `-string`:
+
+| Key | Meaning | Valid values | Default |
+|---|---|---|---|
+| `XMonLang` | UI language | `en` / `zh` | `en` |
+| `XMonStatusMode` | Status bar mode | `rotate` / `cpu` / `mem` / `dot` | `rotate` |
+| `XMonRotateInterval` | Rotation dwell in seconds | `5`–`30` | `5` |
+| `XMonShowAppIcons` | Show app icons | `1` / `0` | `1` |
+| `XMonIconStyle` | Icon style | `color` / `mono` | `color` |
+| `XMonShowBattery` | Show Battery dashboard | `1` / `0` | `1` |
+| `XMonShowStorage` | Show Storage dashboard | `1` / `0` | `1` |
+| `XMonShowTotals` | Show summary rows | `1` / `0` | `1` |
+| `XMonShowLagAnalysis` | Show Lag Analysis | `1` / `0` | `1` |
+| `XMonSortKey` | Sort column | `cpu` / `mem` / `count` / `net` / `disk` | `cpu` |
+| `XMonSortDir` | Sort direction | `asc` / `desc` | `desc` |
+| `XMonAlert` | High-Load Alerts | `1` / `0` | `0` |
+| `XMonAlertCpu` | CPU alert threshold (exit = threshold − 10) | `50`–`99` | `90` |
+| `XMonAlertStreak` | Consecutive over-limit samples | `1`–`60` | `3` |
+| `XMonAlertCooldownMin` | Per-kind alert cooldown in minutes | `1`–`1440` | `30` |
+| `XMonLeakAlert` | Memory-leak watch | `1` / `0` | `0` |
+
+```bash
+defaults write com.echo.x-monitor XMonLang -string zh          # switch to Chinese UI
+defaults write com.echo.x-monitor XMonIconStyle -string mono   # monochrome icons
+defaults write com.echo.x-monitor XMonAlertCpu -string 80      # 80% CPU threshold
+```
+
+Launch at Login is managed by `SMAppService` and is not stored in `NSUserDefaults`.
+
+## Metric Definitions
 
 | Metric | Source | Notes |
 |---|---|---|
-| CPU | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_user_time + ri_system_time` | Delta from previous sample, summed per process group; one fully loaded core ≈ 100% (one syscall per process per tick) |
-| Memory | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_phys_footprint` | Same basis as Activity Monitor's Memory column (physical footprint, including compressed/swapped memory); summed per app across the main process and all helpers; falls back to `ri_resident_size` (RSS) when unavailable |
-| Network | private `NetworkStatistics.framework` via `src/netstat_shim.c` (per-source TCP/UDP byte counters, 1 s refresh) | Per-pid real-time rate (B/s) from deltas over the actual interval, summed per app; `-` when idle |
-| Disk | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_diskio_bytesread/written` | Real-time rate (B/s) from each sample's delta over the actual elapsed time; `-` when idle |
-| Memory dashboard | `host_statistics64` + `sysctlbyname` | App = anonymous − purgeable; Used = anonymous + wired + compressed; swap from `vm.swapusage`; pressure band (Normal/Warning/Critical) comes from the kernel's `kern.memorystatus_vm_pressure_level` (same basis as Activity Monitor) and no percentage is shown — although `memory_pressure` calls `kern.memorystatus_level` a free percentage, the kernel formula counts active/inactive pages and file cache, so it is not truly free RAM |
-| Battery | `ioreg -r -c AppleSmartBattery` (background refresh every 30s) | Max capacity = `AppleRawMaxCapacity / DesignCapacity` on Apple Silicon (where `MaxCapacity` is reported as 0–100%), otherwise `MaxCapacity / DesignCapacity`; temperature unit is 1/100 °C |
-| Storage | legacy `statfs("/System/Volumes/Data")` (falls back to `statfs("/")`) | Decimal GB (matching Activity Monitor), 16-cell progress bar |
-| Whole-machine CPU | `host_statistics(HOST_CPU_LOAD_INFO)` | RunCat basis, 0–100% across all cores; drives the breathing dot and the Overall Load row |
-| Whole-machine memory | `host_statistics64` (same `MemInfo` as the Memory dashboard) | Whole-machine "Memory Used" = anonymous + wired + compressed, matching the Memory dashboard; not the sum of per-app footprints (those include shared/compressed/swapped pages and can exceed physical RAM when summed) |
-| 1-minute peak | In-memory rolling window (per-app CPU from the last 60s of samples) | Records per-app CPU on each sample into a 60s window and reports the highest value; sample-time data only, so spikes shorter than the 5s/10s interval can be missed; the row shows `-` when the best is below 1% |
+| CPU | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_user_time + ri_system_time` | Delta from the previous sample, normalized by each pid's real elapsed interval, summed per app; one fully loaded core ≈ 100% |
+| Memory | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_phys_footprint` | Same basis as Activity Monitor's Memory column (includes compressed/swapped pages); summed over the main process and all helpers; falls back to `ri_resident_size` (RSS) when unavailable |
+| Network | private `NetworkStatistics.framework` via `src/netstat_shim.c` (per-source TCP/UDP byte counters) | 1 s snapshots while the menu is open; per-pid real-time rate (B/s) from deltas over the real interval, summed per app; `-` when idle |
+| Disk | `proc_pid_rusage(RUSAGE_INFO_V3)` → `ri_diskio_bytesread/written` | Real-time rate (B/s) from each sample's delta over the real elapsed time; `-` when idle |
+| Memory dashboard | `host_statistics64` + `sysctlbyname` | App = anonymous − purgeable; Used = anonymous + wired + compressed; Cached = external + purgeable; swap from `vm.swapusage`; pressure band from `kern.memorystatus_vm_pressure_level` (same basis as Activity Monitor, no misleading percentage) |
+| Battery | `ioreg -r -c AppleSmartBattery` | First read synchronously when the menu opens, then background refresh every 30 s; max capacity = `AppleRawMaxCapacity / DesignCapacity` when `MaxCapacity <= 100` (Apple Silicon), otherwise `MaxCapacity / DesignCapacity`; temperature in 1/100 °C |
+| Storage | `statfs("/System/Volumes/Data")` (falls back to `statfs("/")`) + `diskutil -plist` | Decimal GB (matching Activity Monitor); S.M.A.R.T. health, wear and power-on hours from a `diskutil` cache refreshed on menu open with a 5-minute TTL |
+| Whole-machine CPU | `host_statistics(HOST_CPU_LOAD_INFO)` | RunCat basis, averaged across cores and clamped to 0–99.9%; drives the breathing dot and "Overall Load" |
+| Whole-machine memory | `host_statistics64` (same `MemInfo` as the Memory dashboard) | Whole-machine "Memory Used" = anonymous + wired + compressed; only falls back to summing per-app footprints if unavailable (those include shared/compressed/swapped pages and can exceed physical RAM) |
+| 1-minute peak | In-memory rolling window (per-app CPU from the last 60 s of samples) | Highest value in the window (`-` below 1%); feeds the tooltip and Lag Analysis, no dedicated menu row |
+| Lag Analysis | 10/60/300s CPU EMAs + `PROC_PIDTASKINFO` / `getloadavg` | CPU sustained/spike, page-ins, disk I/O, thread surge, wait/stall and throttling (non-CPU reasons gated by system pressure); 2-sample confirmation, 3-sample hysteresis clear; 60 s cooldown only suppresses repeated reason refreshes; excludes X-Monitor and System/Background |
+| Memory-leak watch | In-memory 600 s growth window | Alerts on ≥480 s span, ≥512 MiB growth and ≤10% negative growth with ≥6 samples; 2 h per-app cooldown, nothing persisted |
 
-> Network and disk both show real-time rates (B/s), and sorting uses the same basis; the Network/Disk cells of the "User Apps Total", "System/Background" and "Overall Load" rows are sums of the corresponding group rates. Opening the menu does not increase the sampling cadence; it keeps updating on the 5s/10s idle back-off.
+> Network and disk both show real-time rates (B/s) and sort on that basis; the Network/Disk cells of the three summary rows are sums of their group rates. Network and battery collection runs only while the menu is open and stops when it closes.
 
-## Development & Self-test
+## How It Works
 
-```bash
-cargo test                     # 78 unit tests (parsing, sorting/prefs, config, i18n, load/breath pacing, rendering, peak window, alert state machine, FFI struct layouts)
-cargo clippy --all-targets     # should report 0 warnings
-
-# Print one menu snapshot as text lines for alignment/metric checks
-cargo run -- --dump
-
-# Headless self-test: registers the ObjC target class, builds and updates a full menu
-cargo run -- --selftest
-
-# Notification self-test (bundled .app only; raw binaries degrade to available=false without any prompt)
-./X-Monitor.app/Contents/MacOS/x-monitor --notify-test
-```
-
-## Architecture
-
-```
+```text
 CFRunLoopTimer (main thread: 5s / 10s idle back-off; no speed-up while menu is open)
   └─ Aggregator::sample()
-       ├─ libproc: proc_listallpids + proc_pid_rusage (+ proc_pidinfo/proc_pidpath for process metadata)
-       ├─ netinfo::read()    ← background thread, 1s snapshot from NetworkStatistics shim (delta rates)
-       ├─ battery::read()    ← background thread, 30s refresh (ioreg text parsing)
+       ├─ libproc: proc_listallpids + proc_pid_rusage (incl. PROC_PIDTASKINFO)
+       ├─ appmeta / procinfo: localized names, icons and process attribution
+       ├─ netinfo::read()    ← while menu is open, 1 s snapshots from NetworkStatistics shim
+       ├─ battery::read()    ← while menu is open, 30 s refresh (ioreg text parsing)
        ├─ meminfo::read()    ← host_statistics64 + sysctlbyname
-       └─ storage::read()    ← statfs("/System/Volumes/Data")
+       ├─ storage::read()    ← statfs("/System/Volumes/Data") + diskutil -plist cache
+       └─ alert / leak::tick ← notification and leak-watch state machines
   ├─ Snapshot::render_rows() → Vec<Row> (UI-decoupled row model)
   └─ MenuBuilder::update()   → updates existing NSMenuItems in place while open
 ```
 
 | File | Responsibility |
 |---|---|
-| `src/main.rs` | CFRunLoop timer, adaptive interval, `AppState` (`thread_local` on main thread), `--dump` / `--selftest` / `--notify-test`, alert driving |
-| `src/sampler.rs` | Process sampling & per-app aggregation, sorting, 1-minute peak window, `Row` model and text rendering, status title/width/tooltip text |
-| `src/alert.rs` | High-load alert state machine (3 consecutive samples, 80% CPU hysteresis exit, 30-minute per-kind cooldown), pure logic with unit tests |
-| `src/notify.rs` | System notification wrapper (`UNUserNotificationCenter` via `notify_shim.c`; auto-disabled outside a bundled `.app`) |
-| `src/notify_shim.c` | Compile-time C shim: dlopens `UserNotifications.framework`, requests authorization and posts local notifications via blocks |
-| `src/sysload.rs` | Whole-machine CPU usage via `host_statistics(HOST_CPU_LOAD_INFO)` (RunCat basis) and breath period from load |
-| `src/netinfo.rs` | Background per-second snapshot of per-pid cumulative network bytes; rate deltas over real intervals |
-| `src/netstat_shim.c` | Compile-time C shim: dlopens private NetworkStatistics.framework and subscribes to TCP/UDP source counters via blocks (same source as nettop/Activity Monitor; avoids the `nettop -L 0` spin bug) |
-| `src/battery.rs` | `ioreg` output parsing, background cache |
-| `src/meminfo.rs` | Memory statistics and swap collection via pure FFI |
-| `src/storage.rs` | Data volume capacity collection (legacy `statfs` ABI) |
-| `src/menu.rs` | Stateful `MenuBuilder`, dynamically registered ObjC target class, header sorting, app submenu cache, settings submenu |
-| `src/config.rs` | User settings (dashboard toggles, language, status bar mode, alert toggle) and sort preference, persisted in `NSUserDefaults` |
-| `src/i18n.rs` | English / Simplified Chinese message tables (compile-time static tables, no runtime allocation) |
+| `src/main.rs` | CFRunLoop timer, adaptive interval, `AppState` (`thread_local` on main thread), alert/leak driving, `--dump` / `--selftest` / `--notify-test` |
+| `src/sampler.rs` | Process sampling & per-app aggregation, sorting, rotation queue, Lag Analysis, 1-minute peak window, `Row` model and text rendering, tooltip |
+| `src/alert.rs` | High-load alert pure state machine (consecutive samples, hysteresis exit, per-kind cooldown) |
+| `src/leak.rs` | Memory-leak watch (600 s in-memory window, growth criteria and cooldown) |
+| `src/appmeta.rs` | Localized app names and icon paths, caching and background warm-up |
+| `src/procinfo.rs` | Task info, throttling state and system load helpers |
+| `src/notify.rs` / `src/notify_shim.c` | Notification wrapper / compile-time C shim that `dlopen`s `UserNotifications.framework` and posts via blocks |
+| `src/netinfo.rs` / `src/netstat_shim.c` | Per-pid cumulative network bytes & rate deltas / compile-time C shim subscribing to private `NetworkStatistics.framework` TCP/UDP source counters |
+| `src/gray_shim.m` | Compile-time Objective-C shim for monochrome icon desaturation |
+| `src/battery.rs` | `ioreg` output parsing and background cache |
+| `src/meminfo.rs` | Memory statistics, pressure band and swap collection via pure FFI |
+| `src/storage.rs` | Data volume capacity (legacy `statfs` ABI) and S.M.A.R.T. cache |
+| `src/sysload.rs` | Whole-machine CPU usage and load-driven breath period |
+| `src/menu.rs` | Stateful `MenuBuilder`, dynamically registered ObjC target class, header sorting, app submenus, settings and alert rules submenus |
+| `src/config.rs` | User settings and sort preference via `NSUserDefaults` |
+| `src/i18n.rs` | English / Simplified Chinese message tables (compile-time static, no runtime allocation) |
+| `src/layout.rs` | Column definitions, sort keys/direction, header coordinates/size, fixed status bar width, 4 tab-stop groups (single source of layout truth) |
 | `src/autostart.rs` | Launch at Login (`SMAppService.mainAppService`, lazy `dlopen`, auto-disabled outside a bundle) |
-| `src/objc.rs` | Minimal Objective-C runtime / AppKit FFI wrapper, monospaced tab-stop rich titles, `NSUserDefaults`, tooltip / clipboard / status item length helpers |
-| `src/layout.rs` | Column definitions, sort keys/direction, header coordinates/size, fixed status bar width, tab stops (single source of layout truth) |
-| `build.sh` | Assembles and ad-hoc signs `X-Monitor.app` (replaces the bundle atomically to avoid overwriting a running binary's inode) |
+| `src/objc.rs` | Minimal Objective-C runtime / AppKit FFI wrapper, rich titles, breathing dot and app icons, `NSUserDefaults`, tooltip / clipboard helpers |
+| `build.rs` / `build.sh` | Compiles and archives the 3 shims / assembles, ad-hoc signs and packages `X-Monitor.app` (`--universal`, `--dmg`) |
 
 ### Design Notes
 
-- **Zero Objective-C source**: messages are sent directly via `objc_msgSend`; only two classes are registered dynamically (`XMonTarget` for menu actions + `NSMenuDelegate`, and `XMonHeaderCellView` for header clicks), idempotently.
-- **Memory management**: each refresh and each rich-text title runs inside an `AutoreleasePool`, and `alloc`/`new` (+1) objects are released when done; the monospaced font and both `NSParagraphStyle` attribute dictionaries are cached globally per font size and owned for the process lifetime.
-- **Settings changes are deferred**: toggling a setting schedules a one-shot main-run-loop timer that rebuilds the menu outside AppKit menu tracking, instead of replacing the tracked `NSMenu` synchronously from inside a menu action.
-- **On-demand refresh**: `NSMenuDelegate` tracks whether the menu is open. While open, items update in place on each sample without raising the sampling cadence (idle back-off 5s/10s is kept); while closed, rebuilding the menu is skipped (only the status bar title updates).
-- **Fixed status bar width with adaptive font size**: `layout::STATUS_WIDTH` (128pt) pins the `NSStatusItem` length so menu bar icons never shift during rotation. The font size adapts between 9 and 13 pt to the measured text width (`objc::fit_status_name` / `fit_font_size`): short text grows to 13 pt to use the fixed width, long text shrinks to 9 pt to show more characters, and only text still too wide at 9 pt is truncated by measured glyph width with "…". Only a tiny guaranteed side padding (`layout::STATUS_SIDE_PAD` = 0.5 pt) and a 4 pt dot gap are kept.
-- **Breathing load dot**: the `●` is a standalone `CALayer` (8 pt circle) added as a sublayer of the status item's button, animated with a `CABasicAnimation` on `opacity` (`1.0 ↔ 0.15`, `autoreverses`, `easeInEaseOut`, infinite repeat) composed by Core Animation — zero main-thread animation cost (measured `top` CPU ≈ 0.0%, versus ~9% when the text alpha was rewritten at 25 Hz; every `setAttributedTitle` triggers a ~3.4 ms status bar relayout). `sysload::breath_period` follows RunCat's idea of "faster with heavier load", using a single logistic curve `0.335 + 2.465 / (1 + (usage/100 / 0.4748)^3.30)`: 2.8 s per cycle at 0%, 2.36 s at 30% (light load ≤ 30% stays in the 2.x-second range), 0.87 s at 70%, 0.71 s at 80%, 0.60 s at 90%, and 0.53 s at 100%, smooth with no piecewise kink; the animation duration is updated on each sample, and changes smaller than 0.12 s are ignored so small sampling jitter doesn't reset the breath phase. The dot is positioned to the left of the centered title using the measured text width.
-- **Row index mapping**: the menu has a fixed row shape (1 header + 14 app slots + fixed dashboard rows + actions); `build` and `update` consume the same `Row` sequence, never matching on strings.
-- **Config & i18n**: settings (dashboard toggles, language, sort preference) live in `NSUserDefaults`; UI defaults to English and can switch to Simplified Chinese in Settings or via `XMonLang`.
-- **Child apps follow their parent**: a process is attributed to the outermost user application in its parent chain, so helper processes and sub-apps launched by an app (e.g. WorkBuddy and its Computer Use helper app) aggregate into the parent app.
-- **Background collection does not block the main thread**: network bytes are sampled on a background thread from the `NetworkStatistics` shim, and `ioreg` battery data is refreshed on a timer and served from cache. Note the first battery read happens synchronously on the first sample (startup only).
+- **Zero third-party crates, minimal FFI surface**: messages are sent directly via `objc_msgSend`; only two classes are registered dynamically and idempotently (`XMonTarget` for menu actions + `NSMenuDelegate`, and `XMonHeaderCellView` for header clicks). Three compile-time shims (`netstat_shim.c`, `notify_shim.c`, `gray_shim.m`) are built by `build.rs`.
+- **Memory management**: each refresh and each rich-text title runs inside an `AutoreleasePool`, and `alloc`/`new` (+1) objects are released when done; fonts and 4 groups of `NSParagraphStyle` attribute dictionaries are cached globally per font size for the process lifetime.
+- **Settings changes are deferred**: toggling a setting schedules a one-shot main-run-loop timer that rebuilds the menu outside AppKit menu tracking, instead of replacing a tracked `NSMenu` synchronously from a menu action.
+- **On-demand refresh & row mapping**: `NSMenuDelegate` tracks whether the menu is open. The header, 14 app slots, summary and lag slots keep a fixed shape; `build` and `update` consume the same `Row` sequence and update by row index rather than string matching, while Battery/Storage sections are pushed conditionally and the menu is rebuilt on language or dashboard changes.
+- **Fixed status bar width with adaptive font size**: `layout::STATUS_WIDTH` (128pt) pins the `NSStatusItem` length. Font size is chosen from the measured width of the worst-case " 100%" suffix in the 11–13 pt range and stays constant per app; only text still too wide at 11 pt is truncated by measured glyph width with "…".
+- **Breathing load dot**: `●` is a standalone 8 pt `CALayer` on the status item's button, animated with `CABasicAnimation` on `opacity` (`1.0 ↔ 0.15`, `autoreverses`, `easeInEaseOut`, infinite repeat) and composited by Core Animation — near-zero main-thread cost (versus ~9% CPU when rewriting text alpha at 25 Hz, since each `setAttributedTitle` triggers a ~3.4 ms status bar relayout). `sysload::breath_period` uses a single logistic curve `0.335 + 2.465 / (1 + (usage/100 / 0.4748)^3.30)`: 2.8 s at 0%, 2.36 s at 30%, 0.87 s at 70%, 0.71 s at 80%, 0.60 s at 90%, 0.53 s at 100%, smooth with no kink; duration changes under 0.12 s are ignored so jitter does not reset the phase.
+- **Child apps follow their parent**: a process is attributed to the outermost user application in its ppid chain, so helpers and sub-apps launched by an app aggregate into the parent; helper bundles are not used for names or icons.
+- **Background collection does not block the main thread**: network and battery collection run only while the menu is open and are served from background caches; the first battery read runs synchronously on menu open, all later reads are asynchronous.
 - **Single-threaded UI**: timer callbacks, menu actions and header clicks all run on the AppKit main thread; shared state uses `thread_local` with no locks.
-- **Peak window & high-load alerts**: the 1-minute peak is a 60-second in-memory rolling window of per-app CPU samples (nothing persisted) shown as one fixed row under Overall Load. Alerts are a pure state machine (3 consecutive samples, 80% CPU hysteresis exit, 30-minute per-kind cooldown); notifications go through `src/notify_shim.c`, which dlopens `UserNotifications.framework` at runtime and silently disables itself outside a bundled `.app` (`cargo run` / `cargo test`), never triggering a prompt or an ObjC exception.
-- **CI**: GitHub Actions runs `cargo fmt --check`, `cargo test`, `clippy -D warnings`, `--selftest`, `--dump` and a release build on `macos-latest`.
+- **CI**: GitHub Actions runs `cargo fmt --check`, `cargo test`, `clippy -D warnings`, `--selftest`, `--dump` and a release build on `macos-latest`; the release workflow builds a universal DMG on `v*` tags and uploads it to GitHub Releases.
+
+## FAQ
+
+**Q1: Why do the app memory numbers sum to more than physical RAM?**
+A: App rows report each process's `ri_phys_footprint`, which includes shared libraries, compressed and swapped pages — summing per app double-counts them. "Overall Load" therefore uses the whole-machine figure (anonymous + wired + compressed) instead of summing the rows.
+
+**Q2: Why do network and battery stop updating when the menu is closed?**
+A: By design, to reduce background overhead. Network snapshots and `ioreg` battery refreshes run only while the menu is open. CPU/memory sampling and the alert state machines keep running at 5s/10s, and the status bar title keeps updating.
+
+**Q3: Why are notifications and Launch at Login unavailable under `cargo run`?**
+A: `UNUserNotificationCenter` and `SMAppService` require a bundled `.app`. In a raw binary the notification shim degrades to `available=false` without an authorization prompt or ObjC exception. Use `./build.sh` and `open X-Monitor.app`.
+
+**Q4: macOS says the app "cannot be verified" on first launch.**
+A: Local builds are ad-hoc signed and not notarized. Click "Open Anyway" in System Settings → Privacy & Security, or sign with Developer ID and notarize for distribution.
+
+**Q5: Why can a single app show more than 100% CPU?**
+A: 100% means one fully loaded core, so multi-core apps can exceed it. "Whole-machine CPU" is averaged across cores (0–99.9%).
 
 ## Known Limitations
 
-- macOS only.
-- `storage.rs` links the legacy `statfs` ABI (non-INODE64 layout) and allocates the full 2168-byte buffer; if macOS ever removes that ABI, switch to `statfs$INODE64` and its struct.
-- Network monitoring relies on the private `NetworkStatistics.framework` (same source as nettop/Activity Monitor); if a future macOS removes or renames its symbols, the Network column silently shows `-` (the shim logs one diagnostic line on failure).
-- Battery max-capacity parsing assumes the Apple Silicon `MaxCapacity` (percent) vs `DesignCapacity` (mAh) layout when `MaxCapacity <= 100`; verify on new hardware generations if the ioreg schema changes.
-- High-load alerts require running as a bundled `.app` (auto-disabled under `cargo run`) and the system notification permission; once the user denies it, no further prompt appears.
-- The 1-minute peak only covers sample time (5s/10s cadence); spikes shorter than the sampling interval can be missed.
-- "Quit App" is unavailable for apps where the main process cannot be identified or the current user cannot signal it (row shows no submenu).
-- Launch at Login requires macOS 13+ and a signed `.app` bundle (`build.sh` ad-hoc signs by default; it is automatically disabled when run via `cargo run`).
-- Ad-hoc signed local builds may be blocked by Gatekeeper on first launch; allow them in System Settings → Privacy & Security, or build with Developer ID signing + notarization.
+- macOS only; Launch at Login requires macOS 13+ and a signed `.app`.
+- `storage.rs` links the legacy `statfs` ABI (non-INODE64 layout) and allocates the full 2168-byte buffer; if macOS removes that ABI, switch to `statfs$INODE64` and its struct.
+- Network monitoring relies on the private `NetworkStatistics.framework` (same source as `nettop`/Activity Monitor); if a future macOS removes or renames its symbols, the Network column silently shows `-` (the shim logs one diagnostic line on failure).
+- Battery max-capacity parsing assumes the Apple Silicon `MaxCapacity` (percent) layout when `MaxCapacity <= 100`; verify on new hardware generations if the ioreg schema changes.
+- High-load alerts require system notification permission; once denied, no further prompt appears.
+- The 1-minute peak and Lag Analysis only cover sample time (5s/10s cadence); spikes shorter than the sampling interval can be missed.
+- "Quit App" is unavailable when the main process cannot be identified or the current user cannot signal it (no submenu is shown).
+- Ad-hoc signed local builds may be blocked by Gatekeeper; see [FAQ](#faq).
+
+## Contributing
+
+Open an [Issue](https://github.com/coolxtc/X-Monitor/issues) or a Pull Request ([PRs](https://github.com/coolxtc/X-Monitor/pulls)). Before submitting, run:
+
+```bash
+cargo fmt --check
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo run -- --selftest
+cargo run -- --dump
+```
+
+For design trade-offs or feature ideas, start a discussion in [Issues](https://github.com/coolxtc/X-Monitor/issues).
 
 ## License
 
-MIT © coolxtc. Anyone may use, copy, modify, merge, publish, distribute, sublicense and use it commercially under the terms of the [MIT License](LICENSE).
+[MIT License](LICENSE) © 2026 coolxtc. Permissive: use, copy, modify, merge, publish, distribute, sublicense and sell, provided the copyright notice and license text are retained.

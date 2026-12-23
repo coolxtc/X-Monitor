@@ -205,6 +205,13 @@ pub struct AppStat {
     pub io_write: f64, // B/s
     pub net_in: f64,   // B/s
     pub net_out: f64,  // B/s
+    // 卡顿归因用的进程级增量指标（proc_pidinfo PROC_PIDTASKINFO）
+    pub pageins_delta: u64,     // 采样间隔内换入页数
+    pub csw_delta: u64,         // 上下文切换增量
+    pub threadnum_delta: i64,   // 线程数变化
+    pub numrunning: u64,        // 运行中线程数
+    pub cpu_time_delta_ns: u64, // 累积 CPU 时间增量
+    pub throttled_procs: usize, // 被系统节流/挂起的进程数
 }
 
 // 近 1 分钟峰值：某应用在窗口内出现过的最高 CPU 占用
@@ -279,6 +286,453 @@ impl PeakWindow {
     }
 }
 
+// 卡顿归因：按持续/累积指标 + 系统压力佐证，给出可解释的主因
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SuspectReason {
+    SustainedCpu,
+    PeakCpu,
+    PageThrash,
+    DiskIo,
+    ThreadStorm,
+    Blocked,
+    Throttled,
+}
+
+#[derive(Clone, Debug)]
+pub struct SuspectApp {
+    pub name: String,
+    pub display: String,
+    pub reasons: Vec<(SuspectReason, String)>, // 主因 + 实测值
+}
+
+impl SuspectApp {
+    fn reason_text(&self, lang: Lang) -> String {
+        use crate::i18n::Msg;
+        self.reasons
+            .iter()
+            .map(|(r, v)| match r {
+                SuspectReason::SustainedCpu => tr(lang, Msg::SuspectSustained).replace("{v}", v),
+                SuspectReason::PeakCpu => tr(lang, Msg::SuspectPeak).replace("{v}", v),
+                SuspectReason::PageThrash => tr(lang, Msg::SuspectPageThrash).replace("{v}", v),
+                SuspectReason::DiskIo => tr(lang, Msg::SuspectDisk).replace("{v}", v),
+                SuspectReason::ThreadStorm => tr(lang, Msg::SuspectThreadStorm).replace("{v}", v),
+                SuspectReason::Blocked => tr(lang, Msg::SuspectBlocked).replace("{v}", v),
+                SuspectReason::Throttled => tr(lang, Msg::SuspectThrottled).to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
+    // 悬停说明：逐条解释触发的卡顿场景、判据与含义
+    fn tooltip_text(&self, lang: Lang) -> String {
+        use crate::i18n::Msg;
+        self.reasons
+            .iter()
+            .map(|(r, v)| match r {
+                SuspectReason::SustainedCpu => tr(lang, Msg::ExplainSustainedCpu).replace("{v}", v),
+                SuspectReason::PeakCpu => tr(lang, Msg::ExplainPeakCpu).replace("{v}", v),
+                SuspectReason::PageThrash => tr(lang, Msg::ExplainPageThrash).replace("{v}", v),
+                SuspectReason::DiskIo => tr(lang, Msg::ExplainDiskIo).replace("{v}", v),
+                SuspectReason::ThreadStorm => tr(lang, Msg::ExplainThreadStorm).replace("{v}", v),
+                SuspectReason::Blocked => tr(lang, Msg::ExplainBlocked).replace("{v}", v),
+                SuspectReason::Throttled => tr(lang, Msg::ExplainThrottled).to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+// 三态状态机：inactive → pending（1 帧命中）→ firing（连续 2 帧），连续 3 帧不满足才清除
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SuspectState {
+    Inactive,
+    Pending,
+    Firing,
+}
+
+// 每个应用的归因状态：10/60/300s 多窗口 EMA + 状态机 + 重复提醒抑制
+#[derive(Clone, Debug)]
+struct SuspectTrack {
+    state: SuspectState,
+    pending_ticks: u32,
+    clear_ticks: u32,
+    ema10: f64,
+    ema60: f64,
+    ema300: f64,
+    reasons: Vec<(SuspectReason, String)>,
+    last_alert: Option<Instant>,
+}
+
+impl Default for SuspectTrack {
+    fn default() -> Self {
+        Self {
+            state: SuspectState::Inactive,
+            pending_ticks: 0,
+            clear_ticks: 0,
+            ema10: 0.0,
+            ema60: 0.0,
+            ema300: 0.0,
+            reasons: Vec::new(),
+            last_alert: None,
+        }
+    }
+}
+
+const SUSPECT_CPU_FLOOR: f64 = 60.0; // 10s EMA 尖峰阈值（单核%）
+const SUSPECT_CPU_SUSTAIN: f64 = 50.0; // 60s EMA 持续阈值
+const SUSPECT_PEAK_FLOOR: f64 = 80.0;
+const SUSPECT_DISK_FLOOR: f64 = 50.0 * 1024.0 * 1024.0; // 50 MB/s（NVMe 上 20MB/s 太常见）
+const SUSPECT_DISK_SYS_FLOOR: f64 = 100.0 * 1024.0 * 1024.0; // 整机 I/O 佐证
+const SUSPECT_PAGE_FLOOR: u64 = 400; // 每 5s 换入页数（内存压力时降到 100）
+const SUSPECT_CSW_FLOOR: u64 = 5000; // 每 5s 上下文切换
+const SUSPECT_THREAD_FLOOR: i64 = 100; // 线程增量
+const SUSPECT_FIRE_TICKS: u32 = 2; // pending → firing
+const SUSPECT_CLEAR_TICKS: u32 = 3; // firing → inactive 迟滞
+const SUSPECT_ALERT_INTERVAL: Duration = Duration::from_secs(60); // 仅抑制理由文本刷新
+const SUSPECT_MAX: usize = 2;
+
+// 纯归因：三态 + 迟滞 + 多窗口 EMA + 系统压力门控；冷却不再隐藏持续中的嫌疑应用
+fn evaluate_suspects(
+    apps: &[AppStat],
+    peak: Option<&PeakInfo>,
+    mem: &MemInfo,
+    load5: Option<f64>,
+    dt: f64,
+    now: Instant,
+    tracks: &mut HashMap<String, SuspectTrack>,
+) -> Vec<SuspectApp> {
+    let ncpu = std::thread::available_parallelism()
+        .map(|n| n.get() as f64)
+        .unwrap_or(8.0);
+    let sys_pressure = mem.pressure_state >= 2 || load5.is_some_and(|l| l >= ncpu * 0.8);
+    let total_disk = apps.iter().map(|a| a.disk_rate()).sum::<f64>();
+    let max_disk = apps.iter().map(|a| a.disk_rate()).fold(0.0, f64::max);
+    let dt = dt.clamp(0.5, 30.0);
+    let alpha10 = 1.0 - (-dt / 10.0).exp();
+    let alpha60 = 1.0 - (-dt / 60.0).exp();
+    let alpha300 = 1.0 - (-dt / 300.0).exp();
+    let mut out: Vec<(f64, SuspectApp)> = Vec::new();
+
+    for a in apps {
+        if a.name == SYSTEM_APP || a.name == "X-Monitor" {
+            continue;
+        }
+        let name = a.name.clone();
+        let tr = tracks.entry(name.clone()).or_default();
+        tr.ema10 += (a.cpu - tr.ema10) * alpha10;
+        tr.ema60 += (a.cpu - tr.ema60) * alpha60;
+        tr.ema300 += (a.cpu - tr.ema300) * alpha300;
+
+        let peak_cpu = peak.filter(|p| p.name == name).map_or(0.0, |p| p.cpu);
+        // 主因：占有 CPU / 内存 / 磁盘的直接证据，可独立触发嫌疑
+        let mut primary: Vec<(f64, SuspectReason, String)> = Vec::new();
+        // 辅助线索：正常事件驱动也可能出现，只用于补充主因，不能独立上屏
+        let mut secondary: Vec<(f64, SuspectReason, String)> = Vec::new();
+        if tr.ema60 >= SUSPECT_CPU_SUSTAIN || (tr.ema10 >= SUSPECT_CPU_FLOOR && sys_pressure) {
+            primary.push((
+                3.0,
+                SuspectReason::SustainedCpu,
+                format!("{:.0}", tr.ema60.max(tr.ema10)),
+            ));
+        }
+        // 峰值由三态状态机统一做连续 2 帧确认，避免编译/启动单帧误报
+        if peak_cpu >= SUSPECT_PEAK_FLOOR {
+            primary.push((2.0, SuspectReason::PeakCpu, format!("{:.0}", peak_cpu)));
+        }
+        // 非 CPU 理由统一受系统压力门控，减少跨机型误报
+        if sys_pressure {
+            let page_floor = if mem.pressure_state >= 2 {
+                100
+            } else {
+                SUSPECT_PAGE_FLOOR
+            };
+            if a.pageins_delta >= page_floor {
+                primary.push((2.0, SuspectReason::PageThrash, a.pageins_delta.to_string()));
+            }
+            if a.threadnum_delta >= SUSPECT_THREAD_FLOOR && a.numrunning <= 2 {
+                secondary.push((
+                    1.0,
+                    SuspectReason::ThreadStorm,
+                    format!("+{}", a.threadnum_delta),
+                ));
+            }
+            if a.csw_delta >= SUSPECT_CSW_FLOOR && a.cpu < 10.0 {
+                secondary.push((1.0, SuspectReason::Blocked, a.csw_delta.to_string()));
+            }
+        }
+        let disk = a.disk_rate();
+        if disk >= SUSPECT_DISK_FLOOR
+            && disk >= max_disk * 0.5
+            && (sys_pressure || total_disk >= SUSPECT_DISK_SYS_FLOOR)
+        {
+            primary.push((2.0, SuspectReason::DiskIo, human_rate(disk)));
+        }
+        if a.throttled_procs > 0 {
+            secondary.push((1.0, SuspectReason::Throttled, String::new()));
+        }
+        let mut cands = primary;
+        if !cands.is_empty() {
+            cands.extend(secondary);
+        }
+        cands.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal));
+        cands.truncate(2); // 主因优先，最多附带 1 条辅助线索
+        let score: f64 =
+            cands.iter().map(|c| c.0).sum::<f64>() + tr.ema10 / 100.0 + tr.ema300 / 200.0;
+        let reasons: Vec<_> = cands.into_iter().map(|(_, r, v)| (r, v)).collect();
+
+        // 三态迁移 + 迟滞
+        match tr.state {
+            SuspectState::Inactive | SuspectState::Pending => {
+                if !reasons.is_empty() {
+                    tr.state = SuspectState::Pending;
+                    tr.pending_ticks += 1;
+                    if tr.pending_ticks >= SUSPECT_FIRE_TICKS {
+                        tr.state = SuspectState::Firing;
+                        tr.clear_ticks = 0;
+                    }
+                } else {
+                    tr.state = SuspectState::Inactive;
+                    tr.pending_ticks = 0;
+                }
+            }
+            SuspectState::Firing => {
+                if reasons.is_empty() {
+                    tr.clear_ticks += 1;
+                    if tr.clear_ticks >= SUSPECT_CLEAR_TICKS {
+                        tr.state = SuspectState::Inactive;
+                        tr.clear_ticks = 0;
+                        tr.pending_ticks = 0;
+                    }
+                } else {
+                    tr.clear_ticks = 0;
+                }
+            }
+        }
+        if tr.state == SuspectState::Firing {
+            // 冷却只抑制理由文本重复刷新，不隐藏持续中的嫌疑应用
+            let kinds: Vec<SuspectReason> = reasons.iter().map(|(r, _)| *r).collect();
+            let prev_kinds: Vec<SuspectReason> = tr.reasons.iter().map(|(r, _)| *r).collect();
+            let fresh = tr
+                .last_alert
+                .is_none_or(|t| now.duration_since(t) >= SUSPECT_ALERT_INTERVAL);
+            // 迟滞清除期间本轮可能无理由，保留上一轮理由，不输出「App — 」空串
+            if !reasons.is_empty() && (fresh || kinds != prev_kinds || tr.reasons.is_empty()) {
+                tr.reasons = reasons;
+                tr.last_alert = Some(now);
+            }
+            out.push((
+                score,
+                SuspectApp {
+                    name: name.clone(),
+                    display: a.display_or_name().to_string(),
+                    reasons: tr.reasons.clone(),
+                },
+            ));
+        }
+    }
+    tracks.retain(|k, _| apps.iter().any(|a| &a.name == k));
+    out.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    out.truncate(SUSPECT_MAX);
+    out.into_iter().map(|(_, s)| s).collect()
+}
+
+// 系统/后台明细行：按 CPU 降序展示 Top N 个无 .app 归属的进程
+#[derive(Clone, Debug)]
+pub struct ProcRow {
+    pub comm: String,
+    pub pid: i32,
+    pub cpu: f64,
+    pub mem_kb: u64,
+}
+
+// 轮播候选：身份用内部名（不随语言变化），显示名走本地化
+#[derive(Clone, Debug)]
+pub struct RotateCandidate {
+    pub key: String,
+    pub display: String,
+    pub cpu: f64,
+}
+
+// 状态栏轮播视图：由 Rotator 计算，Snapshot / title_size / tooltip 直接消费
+#[derive(Clone, Debug)]
+pub struct RotationView {
+    pub current: Option<RotateCandidate>,
+    pub candidates: Vec<RotateCandidate>,
+    pub font_size: f64,
+}
+
+// 轮播候选门槛（单核百分比口径）：绝对下限 + 相对最高应用 1/4 + 2.5pp 滞回
+const ROTATE_MIN_CPU: f64 = 5.0;
+const ROTATE_REL_RATIO: f64 = 0.25;
+const ROTATE_HYSTERESIS: f64 = 2.5;
+const ROTATE_MIN_HOLD: u32 = 2; // 新成员最短停留采样拍数
+const ROTATE_MAX_CANDIDATES: usize = 3;
+
+// SYSTEM_APP 是中文内部聚合名；把它的显示名设为当前语言，
+// 与菜单汇总区（Msg::SystemBackground）同源，避免轮播 / tooltip 在英文界面露出中文
+fn localize_system(system: &mut Option<AppStat>, lang: Lang) {
+    if let Some(s) = system.as_mut() {
+        s.display_name = tr(lang, Msg::SystemBackground).to_string();
+    }
+}
+
+// 纯筛选：现有成员优先（滞回 + 最短停留），空位由达标新候选按 CPU 降序填补。
+// 系统/后台与其余应用同台竞争，不设特例；全部不达标时退化为最高 1 个。
+pub(crate) fn select_rotate_candidates(
+    apps: &[AppStat],
+    system: Option<&AppStat>,
+    ages: &mut HashMap<String, u32>,
+) -> Vec<RotateCandidate> {
+    let mut pool: Vec<&AppStat> = apps.iter().collect();
+    if let Some(s) = system {
+        pool.push(s);
+    }
+    pool.sort_by(|a, b| {
+        b.cpu
+            .partial_cmp(&a.cpu)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let max_cpu = pool.first().map_or(0.0, |a| a.cpu);
+    let gate = ROTATE_MIN_CPU.max(max_cpu * ROTATE_REL_RATIO);
+    let stay_gate = (gate - ROTATE_HYSTERESIS).max(0.0);
+
+    let mut selected: Vec<&AppStat> = Vec::with_capacity(ROTATE_MAX_CANDIDATES);
+    let mut next_ages: HashMap<String, u32> = HashMap::new();
+
+    // 阶段 1：现有成员优先，避免被新进候选挤掉
+    for a in &pool {
+        if selected.len() >= ROTATE_MAX_CANDIDATES {
+            break;
+        }
+        if let Some(&age) = ages.get(&a.name) {
+            if a.cpu >= stay_gate || age < ROTATE_MIN_HOLD {
+                next_ages.insert(a.name.clone(), age.saturating_add(1));
+                selected.push(a);
+            }
+        }
+    }
+    // 阶段 2：新候选按进入门槛竞争空位
+    for a in &pool {
+        if selected.len() >= ROTATE_MAX_CANDIDATES {
+            break;
+        }
+        if !ages.contains_key(&a.name) && a.cpu >= gate {
+            next_ages.insert(a.name.clone(), 1);
+            selected.push(a);
+        }
+    }
+    if selected.is_empty() {
+        // 启动首帧全为 0% 时不上屏，交给 title_size 显示「采集中…」
+        if let Some(top) = pool.first().filter(|a| a.cpu > 0.0) {
+            let age = ages.get(&top.name).copied().unwrap_or(0);
+            next_ages.insert(top.name.clone(), age.saturating_add(1));
+            selected.push(top);
+        }
+    }
+    *ages = next_ages;
+    selected
+        .into_iter()
+        .map(|a| RotateCandidate {
+            key: a.name.clone(),
+            display: a.display_or_name().to_string(),
+            cpu: a.cpu,
+        })
+        .collect()
+}
+
+// 身份轮播状态机：候选集合按应用名维护有序队列，新成员入队尾、退出出队；
+// 只有当前项退出或停留满 interval 才切换，与采样周期解耦。
+// 字号按当前展示项单独测定，不受同批其他候选牵连。
+pub struct Rotator {
+    order: Vec<String>,
+    current: Option<String>,
+    member_age: HashMap<String, u32>,
+    last_advance: Option<Instant>,
+}
+
+impl Rotator {
+    pub fn new() -> Self {
+        Self {
+            order: Vec::new(),
+            current: None,
+            member_age: HashMap::new(),
+            last_advance: None,
+        }
+    }
+
+    // 每轮采样：更新候选身份队列与当前项
+    pub fn update(
+        &mut self,
+        now: Instant,
+        apps: &[AppStat],
+        system: Option<&AppStat>,
+    ) -> Vec<RotateCandidate> {
+        let candidates = select_rotate_candidates(apps, system, &mut self.member_age);
+        let keys: HashSet<&str> = candidates.iter().map(|c| c.key.as_str()).collect();
+        self.order.retain(|k| keys.contains(k.as_str()));
+        for c in &candidates {
+            if !self.order.contains(&c.key) {
+                self.order.push(c.key.clone());
+            }
+        }
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|cur| !keys.contains(cur.as_str()))
+        {
+            self.current = self.order.first().cloned();
+            self.last_advance = Some(now);
+        }
+        candidates
+    }
+
+    // 按轮播间隔推进身份游标；间隔未到不切换
+    pub fn advance(&mut self, now: Instant, interval: Duration) {
+        if self.order.len() < 2 {
+            self.last_advance = Some(now);
+            return;
+        }
+        let due = self
+            .last_advance
+            .is_none_or(|t| now.duration_since(t) >= interval);
+        if !due {
+            return;
+        }
+        let next = match self
+            .current
+            .as_ref()
+            .and_then(|cur| self.order.iter().position(|k| k == cur))
+        {
+            Some(i) => self.order[(i + 1) % self.order.len()].clone(),
+            None => self.order[0].clone(),
+        };
+        self.current = Some(next);
+        self.last_advance = Some(now);
+    }
+
+    pub fn view(&self, candidates: &[RotateCandidate]) -> RotationView {
+        let mut ordered = Vec::with_capacity(candidates.len());
+        for key in &self.order {
+            if let Some(c) = candidates.iter().find(|c| c.key == *key) {
+                ordered.push(c.clone());
+            }
+        }
+        let current = self
+            .current
+            .as_ref()
+            .and_then(|key| ordered.iter().find(|c| &c.key == key).cloned());
+        // 字号只取决于当前展示项：同一应用的字号恒定，不会被同批长名字候选拖小
+        let font_size = current.as_ref().map_or(layout::STATUS_FONT_SIZE_MAX, |c| {
+            objc::fit_rotation_font_size(&[c.display.as_str()])
+        });
+        RotationView {
+            current,
+            candidates: ordered,
+            font_size,
+        }
+    }
+}
+
 pub struct Snapshot {
     pub apps: Vec<AppStat>,
     pub system: Option<AppStat>,
@@ -289,7 +743,10 @@ pub struct Snapshot {
     pub batt: crate::battery::BatteryInfo,
     pub storage: crate::storage::StorageInfo,
     pub sys_cpu: f64,               // 整机 CPU 使用率（0..100，RunCat 口径）
-    pub title_idx: usize,           // 状态栏轮播索引（前3）
+    pub rotation: RotationView,     // 状态栏轮播视图（身份队列 + 统一字号）
+    pub system_procs: Vec<ProcRow>, // 「系统/后台」明细进程（Top N，按 CPU 降序）
+    pub system_proc_count: usize,   // 「系统/后台」进程总数（截断前）
+    pub suspects: Vec<SuspectApp>,  // 卡顿嫌疑应用（Top N 归因）
     pub settings: config::Settings, // 采样时的界面配置（看板开关、语言）
 }
 
@@ -303,17 +760,38 @@ pub enum RowAction {
 pub enum Row {
     Header(String), // 表头（菜单用自定义 view；文本仅供 --dump）
     Sep,
-    App { idx: usize, text: String }, // idx → Snapshot.apps
-    Mem(String),                      // 三栏看板行（内存/电池/存储）
-    Text(String),                     // 普通等宽行
-    Settings(&'static str),           // 设置子菜单入口（内容由 menu.rs 构建）
-    Action { text: String, action: RowAction },
+    App {
+        idx: usize,
+        text: String,
+    }, // idx → Snapshot.apps
+    Mem(String),           // 三栏看板行（内存/电池/存储）
+    SystemSummary(String), // 「系统/后台」汇总行（带可展开的进程详情子菜单）
+    Totals(String),        // 合计行（用户应用合计 / 整机负载，可按设置隐藏）
+    LagHeading(String),    // 卡顿分析标题（可按设置隐藏）
+    SuspectSlot {
+        hidden: bool,
+        text: String,
+        tooltip: String,
+    }, // 卡顿分析槽位行（ⓘ + 悬停说明）
+    Text(String),          // 普通等宽行
+    Settings(&'static str), // 设置子菜单入口（内容由 menu.rs 构建）
+    Action {
+        text: String,
+        action: RowAction,
+    },
 }
 
 impl Row {
     pub fn text(&self) -> &str {
         match self {
-            Row::Header(t) | Row::App { text: t, .. } | Row::Mem(t) | Row::Text(t) => t,
+            Row::Header(t)
+            | Row::App { text: t, .. }
+            | Row::Mem(t)
+            | Row::SystemSummary(t)
+            | Row::Totals(t)
+            | Row::LagHeading(t)
+            | Row::SuspectSlot { text: t, .. }
+            | Row::Text(t) => t,
             Row::Settings(t) => t,
             Row::Action { text, .. } => text.as_str(),
             Row::Sep => "",
@@ -326,15 +804,21 @@ struct Prev {
     mem_kb: u64,
     io_read: u64,
     io_write: u64,
+    task_cpu_ns: u64,
+    pageins: u64,
+    csw: u64,
+    threadnum: u64,
     at: Instant,
 }
 
-// 单次 rusage 取回的进程样本
+// 单次 rusage + taskinfo 取回的进程样本
 struct ProcSample {
     cpu_ns: u64,
     mem_kb: u64,
     io_read: u64,
     io_write: u64,
+    task: Option<crate::procinfo::TaskInfo>,
+    throttled: bool,
 }
 
 // rusage 失败时的兜底样本：沿用上一轮 CPU/内存/IO 基线（差分为 0）。
@@ -345,6 +829,8 @@ fn carry_over(prev: &Prev) -> ProcSample {
         mem_kb: prev.mem_kb,
         io_read: prev.io_read,
         io_write: prev.io_write,
+        task: None,
+        throttled: false,
     }
 }
 
@@ -353,8 +839,9 @@ pub struct Aggregator {
     prev: HashMap<i32, Prev>,
     last_sample: Option<Instant>,
     host_cpu: sysload::HostCpu,
-    title_idx: usize, // 状态栏轮播索引（前3名 CPU 占用者）
-    peak: PeakWindow, // 近 1 分钟峰值滚动窗口
+    rot: Rotator,                                  // 状态栏身份轮播状态机
+    peak: PeakWindow,                              // 近 1 分钟峰值滚动窗口
+    suspect_tracks: HashMap<String, SuspectTrack>, // 卡顿三态状态机 + 多窗口 EMA
 }
 
 impl Aggregator {
@@ -364,14 +851,15 @@ impl Aggregator {
             prev: HashMap::new(),
             last_sample: None,
             host_cpu: sysload::HostCpu::new(),
-            title_idx: 0,
+            rot: Rotator::new(),
             peak: PeakWindow::new(),
+            suspect_tracks: HashMap::new(),
         }
     }
 
-    // 状态栏轮播推进：仅在菜单未展开时由 tick() 调用，避免读菜单时余光被翻动
-    pub fn bump_title(&mut self) {
-        self.title_idx = (self.title_idx + 1) % 3;
+    // 状态栏轮播推进：仅在菜单未展开时由 tick() 调用，按可配间隔推进身份游标
+    pub fn advance_rotation(&mut self, now: Instant, interval: Duration) {
+        self.rot.advance(now, interval);
     }
 
     fn list_pids() -> Vec<i32> {
@@ -430,7 +918,7 @@ impl Aggregator {
     // 单次 rusage 取齐 CPU 时间(ns)、内存(KB)与磁盘累计字节；
     // 内存口径对齐活动监视器「内存」列：ri_phys_footprint（含已压缩/换出的内存），
     // 拿不到 footprint 时回退常驻集 ri_resident_size
-    fn get_rusage(pid: i32) -> Option<ProcSample> {
+    fn get_rusage(pid: i32, collect_task: bool) -> Option<ProcSample> {
         let mut info = RusageInfoV3::default();
         let ret =
             unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V3, &mut info as *mut _ as *mut c_void) };
@@ -442,6 +930,16 @@ impl Aggregator {
             mem_kb: memory_kb(info.ri_phys_footprint, info.ri_resident_size / 1024),
             io_read: info.ri_diskio_bytesread,
             io_write: info.ri_diskio_byteswritten,
+            task: if collect_task {
+                crate::procinfo::read_task_info(pid)
+            } else {
+                None
+            },
+            throttled: if collect_task {
+                crate::procinfo::is_throttled(pid)
+            } else {
+                false
+            },
         })
     }
 
@@ -487,16 +985,18 @@ impl Aggregator {
     }
 
     pub fn sample(&mut self) -> Snapshot {
+        let cfg = config::settings();
+        let collect_task = cfg.show_lag_analysis;
+        let collect_system_procs = cfg.show_totals;
         let pids = Self::list_pids();
         let now = Instant::now();
         let net = netinfo::read();
-        // (cpu_ns, mem_kb, io_read, io_write)
-        let mut samples: HashMap<i32, (u64, u64, u64, u64)> = HashMap::with_capacity(pids.len());
+        let mut samples: HashMap<i32, ProcSample> = HashMap::with_capacity(pids.len());
         // 本轮 rusage 失败、沿用旧基线的 pid：不刷新 Prev，下轮按真实间隔求平均
         let mut carried: HashSet<i32> = HashSet::new();
 
         for &pid in &pids {
-            let sample = match Self::get_rusage(pid) {
+            let sample = match Self::get_rusage(pid, collect_task) {
                 Some(s) => s,
                 // 首次就失败（无权读取的 root 进程、进程刚退出等）则跳过本轮，不把 0 计入合计
                 None => match self.prev.get(&pid) {
@@ -513,15 +1013,7 @@ impl Aggregator {
                 let path = Self::get_path(pid);
                 self.meta.insert(pid, parse_proc_meta(ppid, &path));
             }
-            samples.insert(
-                pid,
-                (
-                    sample.cpu_ns,
-                    sample.mem_kb,
-                    sample.io_read,
-                    sample.io_write,
-                ),
-            );
+            samples.insert(pid, sample);
         }
 
         self.meta.retain(|pid, _| samples.contains_key(pid));
@@ -559,8 +1051,18 @@ impl Aggregator {
         }
         let mut scratch: HashSet<i32> = HashSet::new();
         let mut groups: HashMap<String, GroupAcc> = HashMap::new();
-        for (&pid, &(cpu_ns, mem_kb, io_read, io_write)) in &samples {
+        let mut system_procs: Vec<ProcRow> = Vec::new();
+        for (&pid, sample) in &samples {
+            let ProcSample {
+                cpu_ns,
+                mem_kb,
+                io_read,
+                io_write,
+                task,
+                throttled,
+            } = *sample;
             let app = self.resolve_app_with(pid, &mut scratch);
+            let is_system = app == SYSTEM_APP;
             let g = groups.entry(app.clone()).or_insert_with(|| {
                 let (main_pid, bundle) = main_pids.get(app.as_str()).copied().unwrap_or((0, ""));
                 GroupAcc {
@@ -577,6 +1079,12 @@ impl Aggregator {
                         io_write: 0.0,
                         net_in: 0.0,
                         net_out: 0.0,
+                        pageins_delta: 0,
+                        csw_delta: 0,
+                        threadnum_delta: 0,
+                        numrunning: 0,
+                        cpu_time_delta_ns: 0,
+                        throttled_procs: 0,
                     },
                     tops: Vec::new(),
                 }
@@ -614,16 +1122,56 @@ impl Aggregator {
                     }
                 }
             }
+            // taskinfo 累积计数差分（首次无基线或本轮读取失败时差分为 0，不误报）
+            let mut pageins_delta = 0u64;
+            let mut csw_delta = 0u64;
+            let mut threadnum_delta = 0i64;
+            let mut numrunning = 0u64;
+            let mut cpu_time_delta_ns = 0u64;
+            if let (Some(t), Some(prev)) = (task, self.prev.get(&pid)) {
+                numrunning = t.numrunning;
+                pageins_delta = t.pageins.saturating_sub(prev.pageins);
+                csw_delta = t.csw.saturating_sub(prev.csw);
+                cpu_time_delta_ns = t.total_cpu_ns.saturating_sub(prev.task_cpu_ns);
+                threadnum_delta = t.threadnum as i64 - prev.threadnum as i64;
+            }
             // 网络速率为 netinfo 每秒差分好的 B/s，直接取用
             let (net_in_rate, net_out_rate) = net.get(&pid).copied().unwrap_or((0.0, 0.0));
             g.stat.cpu += cpu;
+            g.stat.pageins_delta += pageins_delta;
+            g.stat.csw_delta += csw_delta;
+            g.stat.threadnum_delta += threadnum_delta;
+            g.stat.numrunning += numrunning;
+            g.stat.cpu_time_delta_ns += cpu_time_delta_ns;
+            if throttled {
+                g.stat.throttled_procs += 1;
+            }
             g.stat.io_read += read_rate;
             g.stat.io_write += write_rate;
             g.stat.net_in += net_in_rate;
             g.stat.net_out += net_out_rate;
             g.tops.push((cpu, mem_kb, pid));
+            if is_system && collect_system_procs {
+                let comm = self
+                    .meta
+                    .get(&pid)
+                    .map(|m| m.comm.clone())
+                    .unwrap_or_default();
+                system_procs.push(ProcRow {
+                    comm,
+                    pid,
+                    cpu,
+                    mem_kb,
+                });
+            }
             // 沿用旧基线的 pid 保留原 Prev（含旧 at），正常样本才刷新基线
             if !carried.contains(&pid) {
+                let (task_cpu_ns, pageins, csw, threadnum) = match task {
+                    Some(t) => (t.total_cpu_ns, t.pageins, t.csw, t.threadnum),
+                    None => self.prev.get(&pid).map_or((0, 0, 0, 0), |p| {
+                        (p.task_cpu_ns, p.pageins, p.csw, p.threadnum)
+                    }),
+                };
                 self.prev.insert(
                     pid,
                     Prev {
@@ -631,6 +1179,10 @@ impl Aggregator {
                         mem_kb,
                         io_read,
                         io_write,
+                        task_cpu_ns,
+                        pageins,
+                        csw,
+                        threadnum,
                         at: now,
                     },
                 );
@@ -638,7 +1190,7 @@ impl Aggregator {
         }
 
         // tops 排序截断后再查 meta 取 comm，避免每个 pid 每轮都 clone 一次
-        let lang = config::settings().lang;
+        let lang = cfg.lang;
         let mut ranked: Vec<AppStat> = Vec::with_capacity(groups.len());
         for (_, mut g) in groups {
             g.tops
@@ -661,19 +1213,42 @@ impl Aggregator {
             ranked.push(g.stat);
         }
         sort_apps(&mut ranked);
-        let system = ranked
+        let mut system = ranked
             .iter()
             .position(|a| a.name == SYSTEM_APP)
             .map(|i| ranked.remove(i));
+        localize_system(&mut system, lang);
         // 峰值窗口在 system 移出之后记录，避免「系统/后台」挤占应用峰值
         let peak = if has_cpu {
             self.peak.record(now, &ranked, lang)
         } else {
             None
         };
+        system_procs.sort_by(|a, b| {
+            b.cpu
+                .partial_cmp(&a.cpu)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let system_proc_count = system_procs.len();
+        system_procs.truncate(layout::SYSTEM_PROC_ROWS);
         let mem = meminfo::read();
         // 整机 CPU 使用率（决定状态栏指示点闪烁频率）
         let sys_cpu = self.host_cpu.usage();
+        let suspects = if cfg.show_lag_analysis {
+            evaluate_suspects(
+                &ranked,
+                peak.as_ref(),
+                &mem,
+                crate::procinfo::load_avg().map(|(_, l5, _)| l5),
+                dt,
+                now,
+                &mut self.suspect_tracks,
+            )
+        } else {
+            Vec::new()
+        };
+        let candidates = self.rot.update(now, &ranked, system.as_ref());
+        let rotation = self.rot.view(&candidates);
         Snapshot {
             apps: ranked,
             system,
@@ -681,10 +1256,21 @@ impl Aggregator {
             total_procs: pids.len(),
             has_cpu,
             mem,
-            batt: crate::battery::read(),
-            storage: crate::storage::read(),
+            batt: if cfg.show_battery {
+                crate::battery::read()
+            } else {
+                Default::default()
+            },
+            storage: if cfg.show_storage {
+                crate::storage::read()
+            } else {
+                Default::default()
+            },
             sys_cpu,
-            title_idx: self.title_idx,
+            rotation,
+            system_procs,
+            system_proc_count,
+            suspects,
             settings: config::settings(),
         }
     }
@@ -712,34 +1298,20 @@ impl Snapshot {
             return (sampling.to_string(), objc::fit_font_size(sampling));
         }
         match self.settings.status_mode {
-            // 轮播模式：只轮播 CPU≥10% 的 app（低占用不值得显示）；
-            // 若全部低于 10%，固定显示最高的一个
-            config::StatusMode::Rotate => {
-                let mut top: Vec<&AppStat> = self.apps.iter().filter(|a| a.cpu >= 10.0).collect();
-                top.sort_by(|a, b| {
-                    b.cpu
-                        .partial_cmp(&a.cpu)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                if top.is_empty() {
-                    top = self.apps.iter().collect();
-                    top.sort_by(|a, b| {
-                        b.cpu
-                            .partial_cmp(&a.cpu)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    top.truncate(1);
-                } else {
-                    top.truncate(3);
+            // 轮播模式：身份队列 + 候选集统一字号，切人时字号恒定
+            config::StatusMode::Rotate => match self.rotation.current.as_ref() {
+                Some(a) => {
+                    let suffix = format!(" {:.0}%", a.cpu);
+                    (
+                        objc::truncate_status_name_at(&a.display, &suffix, self.rotation.font_size),
+                        self.rotation.font_size,
+                    )
                 }
-                let idx = self.title_idx % top.len().max(1);
-                match top.get(idx) {
-                    Some(a) => {
-                        objc::fit_status_name(a.display_or_name(), &format!(" {:.0}%", a.cpu))
-                    }
-                    None => ("0%".to_string(), objc::fit_font_size("0%")),
+                None => {
+                    let sampling = tr(lang, Msg::Sampling);
+                    (sampling.to_string(), objc::fit_font_size(sampling))
                 }
-            }
+            },
             // 整机 CPU 模式：固定显示整机占用百分比
             config::StatusMode::Cpu => {
                 let text = format!("CPU {:.0}%", self.sys_cpu);
@@ -797,14 +1369,39 @@ impl Snapshot {
             Some(p) => format!("{} {:.1}%", p.name, p.cpu),
             None => "-".to_string(),
         };
+        let rotate_line = if self.rotation.candidates.is_empty() {
+            String::new()
+        } else {
+            let list = self
+                .rotation
+                .candidates
+                .iter()
+                .map(|c| {
+                    let item = format!("{} {:.0}%", c.display, c.cpu);
+                    if self
+                        .rotation
+                        .current
+                        .as_ref()
+                        .is_some_and(|cur| cur.key == c.key)
+                    {
+                        format!("[{item}]")
+                    } else {
+                        item
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" · ");
+            format!("\n{}: {}", tr(lang, Msg::StatusRotate), list)
+        };
         format!(
-            "X-Monitor\n{}\n{}\n{}: {}\n{}: {}",
+            "X-Monitor\n{}\n{}\n{}: {}\n{}: {}{}",
             line_cpu,
             line_mem,
             tr(lang, Msg::TopApp),
             top_str,
             tr(lang, Msg::PeakLabel),
-            peak_str
+            peak_str,
+            rotate_line
         )
     }
 
@@ -851,7 +1448,7 @@ impl Snapshot {
         let unet: f64 = self.apps.iter().map(|a| a.net_rate()).sum();
         let udisk: f64 = self.apps.iter().map(|a| a.disk_rate()).sum();
         rows.push(Row::Sep);
-        rows.push(Row::Text(format!(
+        rows.push(Row::Totals(format!(
             "\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
             tr(lang, Msg::UserAppsTotal),
             ucpu,
@@ -864,7 +1461,7 @@ impl Snapshot {
             Some(s) => (s.cpu, s.mem_kb, s.count, s.net_rate(), s.disk_rate()),
             None => (0.0, 0, 0, 0.0, 0.0),
         };
-        rows.push(Row::Text(format!(
+        rows.push(Row::SystemSummary(format!(
             "\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
             tr(lang, Msg::SystemBackground),
             scpu,
@@ -881,22 +1478,12 @@ impl Snapshot {
         let disk_sum = udisk + sdisk;
         let net_cell = rate_cell(net_sum);
         let disk_cell = rate_cell(disk_sum);
-        // 整机负载行下方固定插入一条 1 分钟峰值行（无峰值时显示 "-"）
-        let peak_row = match &self.peak {
-            Some(p) => format!(
-                "\t{} {}\t{:.1}%",
-                tr(lang, Msg::PeakLabel),
-                truncate(&p.name, PEAK_NAME_W),
-                p.cpu
-            ),
-            None => format!("\t{}\t-", tr(lang, Msg::PeakLabel)),
-        };
         let overall_mem = if self.mem.used_gb > 0.0 {
             format!("{:.2}G", self.mem.used_gb)
         } else {
             human_mem(umem + smem)
         };
-        rows.push(Row::Text(format!(
+        rows.push(Row::Totals(format!(
             "\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
             tr(lang, Msg::TotalLoad),
             self.sys_cpu,
@@ -905,7 +1492,25 @@ impl Snapshot {
             net_cell,
             disk_cell
         )));
-        rows.push(Row::Text(peak_row));
+        // 卡顿分析小节：标题 + 2 个固定槽位，多余槽位用 setHidden 隐藏（行数与下标不变）
+        rows.push(Row::Sep);
+        rows.push(Row::LagHeading(tr(lang, Msg::SuspectHeading).to_string()));
+        for slot in 0..2 {
+            let (hidden, text, tooltip) = match self.suspects.get(slot) {
+                Some(s) => (
+                    false,
+                    format!("{} — {}  ⓘ", truncate(&s.display, 40), s.reason_text(lang)),
+                    s.tooltip_text(lang),
+                ),
+                None if slot == 0 => (false, tr(lang, Msg::SuspectNone).to_string(), String::new()),
+                None => (true, String::new(), String::new()),
+            };
+            rows.push(Row::SuspectSlot {
+                hidden: hidden || !self.settings.show_lag_analysis,
+                text,
+                tooltip,
+            });
+        }
         rows.push(Row::Sep);
         // 内存详情看板（对应活动监视器内存面板）
         rows.push(Row::Text(tr(lang, Msg::MemorySection).to_string()));
@@ -946,7 +1551,6 @@ impl Snapshot {
 }
 
 const NAME_W: usize = 21; // 名称列（193pt）扣除图标与间距（24pt）后的显示宽度
-const PEAK_NAME_W: usize = 13; // 峰值行应用名显示格数：中文标签 10 格 + 空格 + 13 格 = 24 格
 
 fn char_width(c: char) -> usize {
     let u = c as u32;
@@ -1167,6 +1771,10 @@ mod tests {
             mem_kb: 512,
             io_read: 4096,
             io_write: 8192,
+            task_cpu_ns: 1000,
+            pageins: 10,
+            csw: 100,
+            threadnum: 20,
             at: Instant::now(),
         };
         let s = carry_over(&prev);
@@ -1226,6 +1834,12 @@ mod tests {
             io_write: 0.0,
             net_in: net_rate,
             net_out: 0.0,
+            pageins_delta: 0,
+            csw_delta: 0,
+            threadnum_delta: 0,
+            numrunning: 0,
+            cpu_time_delta_ns: 0,
+            throttled_procs: 0,
         }
     }
 
@@ -1235,6 +1849,13 @@ mod tests {
 
     fn sample_snap(apps: Vec<AppStat>) -> Snapshot {
         let total_procs = apps.len();
+        let mut ages = HashMap::new();
+        let candidates = select_rotate_candidates(&apps, None, &mut ages);
+        let rotation = RotationView {
+            current: candidates.first().cloned(),
+            candidates,
+            font_size: layout::STATUS_FONT_SIZE_MAX,
+        };
         Snapshot {
             apps,
             system: None,
@@ -1255,14 +1876,20 @@ mod tests {
             batt: crate::battery::BatteryInfo::default(),
             storage: crate::storage::StorageInfo::default(),
             sys_cpu: 20.0,
-            title_idx: 0,
+            rotation,
+            system_procs: Vec::new(),
+            system_proc_count: 0,
+            suspects: Vec::new(),
             settings: config::Settings {
                 show_battery: true,
                 show_storage: true,
+                show_totals: true,
+                show_lag_analysis: true,
                 show_app_icons: true,
                 icon_style: config::IconStyle::Color,
                 lang: Lang::Zh,
                 status_mode: config::StatusMode::Rotate,
+                rotate_secs: 5,
                 alert_enabled: false,
                 alert_cpu: 90,
                 alert_streak: 3,
@@ -1330,7 +1957,9 @@ mod tests {
         let find = |label: &str| {
             rows.iter()
                 .find_map(|r| match r {
-                    Row::Text(t) if t.contains(label) => Some(t.clone()),
+                    Row::Text(t) | Row::Totals(t) | Row::SystemSummary(t) if t.contains(label) => {
+                        Some(t.clone())
+                    }
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("缺少 {} 行", label))
@@ -1344,7 +1973,7 @@ mod tests {
     fn render_rows_keeps_fixed_shape() {
         let snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         let rows = snap.render_rows();
-        assert_eq!(rows.iter().filter(|r| !matches!(r, Row::Sep)).count(), 32);
+        assert_eq!(rows.iter().filter(|r| !matches!(r, Row::Sep)).count(), 35);
         assert_eq!(
             rows.iter().filter(|r| matches!(r, Row::Header(_))).count(),
             1
@@ -1366,11 +1995,33 @@ mod tests {
         assert_eq!(app_idxs, vec![0]);
         assert_eq!(
             rows.iter().filter(|r| matches!(r, Row::Text(_))).count(),
-            (layout::APP_ROWS - 1) + 3 + 3 + 1 // 占位应用行 + 用户/系统/整机合计 + 三个看板标题 + 峰值行
+            (layout::APP_ROWS - 1) + 3 // 占位应用行 + 三个看板标题
+        );
+        assert_eq!(
+            rows.iter().filter(|r| matches!(r, Row::Totals(_))).count(),
+            2
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| matches!(r, Row::LagHeading(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| matches!(r, Row::SuspectSlot { .. }))
+                .count(),
+            2
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| matches!(r, Row::SystemSummary(_)))
+                .count(),
+            1
         );
         assert_eq!(
             rows.iter().filter(|r| matches!(r, Row::Mem(_))).count(),
-            4 + 2 + 1 // 内存 4 行 + 电池固定 2 行 + 存储固定 1 行
+            4 + 2 + 2 // 内存 4 行 + 电池固定 2 行 + 存储固定 2 行（容量 + 健康）
         );
         assert_eq!(
             rows.iter()
@@ -1388,7 +2039,7 @@ mod tests {
         let row = rows
             .iter()
             .find_map(|r| match r {
-                Row::Text(t) if t.contains("整机负载") => Some(t.clone()),
+                Row::Totals(t) if t.contains("整机负载") => Some(t.clone()),
                 _ => None,
             })
             .expect("缺少整机负载行");
@@ -1399,7 +2050,7 @@ mod tests {
         snap.settings.lang = Lang::En;
         let rows = snap.render_rows();
         assert!(rows.iter().any(
-            |r| matches!(r, Row::Text(t) if t.contains("Overall Load") && t.contains("43.7%"))
+            |r| matches!(r, Row::Totals(t) if t.contains("Overall Load") && t.contains("43.7%"))
         ));
     }
 
@@ -1423,7 +2074,7 @@ mod tests {
         let no_storage = snap.render_rows();
         assert_eq!(
             no_storage.iter().filter(|r| !matches!(r, Row::Sep)).count(),
-            no_batt_count - 2 // 标题 + 1 行数据
+            no_batt_count - 3 // 标题 + 2 行数据（容量 + 健康）
         );
         assert!(!no_storage
             .iter()
@@ -1464,6 +2115,10 @@ mod tests {
         assert!(header.unwrap().starts_with("App\tCPU"));
     }
 
+    fn rotate_keys(candidates: &[RotateCandidate]) -> Vec<&str> {
+        candidates.iter().map(|c| c.key.as_str()).collect()
+    }
+
     #[test]
     fn title_rotates_and_always_shows_dot() {
         let mut snap = sample_snap(vec![
@@ -1471,12 +2126,10 @@ mod tests {
             sample_app("B", 20.0, 0, 1, 0.0, 0.0),
             sample_app("C", 80.0, 0, 1, 0.0, 0.0),
         ]);
-        snap.title_idx = 0;
-        assert_eq!(snap.title(), "C 80%");
-        snap.title_idx = 1;
-        assert_eq!(snap.title(), "A 50%");
-        snap.title_idx = 2;
-        assert_eq!(snap.title(), "B 20%");
+        for (idx, expected) in ["C 80%", "A 50%", "B 20%"].iter().enumerate() {
+            snap.rotation.current = snap.rotation.candidates.get(idx).cloned();
+            assert_eq!(snap.title(), *expected);
+        }
         snap.has_cpu = false;
         assert_eq!(snap.title(), "采集中…");
         snap.settings.lang = Lang::En;
@@ -1485,12 +2138,10 @@ mod tests {
 
     #[test]
     fn title_shortens_long_app_names_with_ellipsis() {
-        // 11pt 下普通长度名字完整显示
-        let mut snap = sample_snap(vec![sample_app("WorkBuddy", 40.0, 0, 1, 0.0, 0.0)]);
-        snap.title_idx = 0;
+        let snap = sample_snap(vec![sample_app("WorkBuddy", 40.0, 0, 1, 0.0, 0.0)]);
         assert_eq!(snap.title(), "WorkBuddy 40%");
         // 超长名按实测宽度截断并保留百分比
-        let mut long = sample_snap(vec![sample_app(
+        let long = sample_snap(vec![sample_app(
             "AnExtremelyLongApplicationNameForTesting",
             40.0,
             0,
@@ -1498,33 +2149,447 @@ mod tests {
             0.0,
             0.0,
         )]);
-        long.title_idx = 0;
         let t = long.title();
         assert!(t.starts_with("An"));
         assert!(t.ends_with("… 40%"));
     }
 
     #[test]
-    fn title_falls_back_to_top_when_all_below_ten() {
-        let mut snap = sample_snap(vec![
+    fn rotate_falls_back_to_top_when_all_below_floor() {
+        let mut ages = HashMap::new();
+        let apps = vec![
             sample_app("A", 3.0, 0, 1, 0.0, 0.0),
             sample_app("B", 7.0, 0, 1, 0.0, 0.0),
-        ]);
-        snap.title_idx = 2;
-        assert_eq!(snap.title(), "B 7%"); // 仅 1 项时取模归零
+        ];
+        let c = select_rotate_candidates(&apps, None, &mut ages);
+        assert_eq!(rotate_keys(&c), vec!["B"]);
     }
 
     #[test]
-    fn title_rotates_evenly_with_two_candidates() {
-        // 2 个候选时严格 A,B,A,B，不再出现 A,B,B 的 1:2 偏斜
-        let mut snap = sample_snap(vec![
+    fn rotate_shows_sampling_when_no_cpu_baseline_yet() {
+        let mut ages = HashMap::new();
+        let apps = vec![
+            sample_app(
+                "88L2Q4487U.com.tencent.WeWorkMac.IPCHelper",
+                0.0,
+                0,
+                1,
+                0.0,
+                0.0,
+            ),
+            sample_app("Other", 0.0, 0, 1, 0.0, 0.0),
+        ];
+        let c = select_rotate_candidates(&apps, None, &mut ages);
+        assert!(c.is_empty());
+        let snap = sample_snap(apps);
+        assert_eq!(snap.title(), "采集中…");
+    }
+
+    #[test]
+    fn rotator_rotates_evenly_with_two_identities() {
+        // 2 个候选时严格 A,B,A,B，不因排名变化产生偏斜
+        let t0 = Instant::now();
+        let mut rot = Rotator::new();
+        let apps = vec![
             sample_app("A", 50.0, 0, 1, 0.0, 0.0),
             sample_app("B", 20.0, 0, 1, 0.0, 0.0),
-        ]);
-        for (idx, expected) in ["A 50%", "B 20%", "A 50%", "B 20%"].iter().enumerate() {
-            snap.title_idx = idx;
-            assert_eq!(snap.title(), *expected);
+        ];
+        let c = rot.update(t0, &apps, None);
+        for (i, expected) in ["A", "B", "A", "B"].iter().enumerate() {
+            assert_eq!(rot.view(&c).current.as_ref().unwrap().key, *expected);
+            rot.advance(
+                t0 + Duration::from_secs(5 * (i as u64 + 1)),
+                Duration::from_secs(5),
+            );
         }
+    }
+
+    #[test]
+    fn rotation_font_size_binds_to_current_item_not_candidate_set() {
+        let t0 = Instant::now();
+        let mut rot = Rotator::new();
+        let apps = vec![
+            sample_app("WorkBuddy", 125.0, 0, 1, 0.0, 0.0),
+            sample_app("NotificationCenter", 40.0, 0, 1, 0.0, 0.0),
+        ];
+        let c = rot.update(t0, &apps, None);
+        let size_wb = rot.view(&c).font_size;
+        // 长名字候选进出，不影响 WorkBuddy 的字号
+        let apps2 = vec![sample_app("WorkBuddy", 125.0, 0, 1, 0.0, 0.0)];
+        let c2 = rot.update(t0 + Duration::from_secs(5), &apps2, None);
+        assert_eq!(rot.view(&c2).font_size, size_wb);
+        // 只有切到长名字应用本身时才用更小字号
+        let mut rot2 = Rotator::new();
+        let c3 = rot2.update(t0, &apps, None);
+        rot2.advance(t0 + Duration::from_secs(5), Duration::from_secs(5));
+        assert_eq!(
+            rot2.view(&c3).current.as_ref().unwrap().key,
+            "NotificationCenter"
+        );
+        assert!(rot2.view(&c3).font_size < size_wb);
+    }
+
+    #[test]
+    fn suspects_state_machine_requires_confirmation_and_keeps_firing() {
+        let mut tracks = HashMap::new();
+        let t0 = Instant::now();
+        let mem = MemInfo {
+            pressure_free: 68,
+            pressure_state: 1,
+            physical_gb: 16.0,
+            used_gb: 12.0,
+            cached_gb: 4.0,
+            swap_used_gb: 0.0,
+            app_gb: 6.0,
+            wired_gb: 3.0,
+            compressed_gb: 1.0,
+        };
+        let apps = vec![
+            sample_app("A", 90.0, 0, 1, 0.0, 0.0),
+            sample_app("B", 20.0, 0, 1, 10.0 * 1024.0 * 1024.0, 0.0),
+        ];
+        let peak = Some(PeakInfo {
+            name: "A".to_string(),
+            cpu: 95.0,
+        });
+        let eval = |apps: &[AppStat],
+                    peak: Option<&PeakInfo>,
+                    tracks: &mut HashMap<String, SuspectTrack>,
+                    at: Instant| {
+            evaluate_suspects(apps, peak, &mem, None, 5.0, at, tracks)
+        };
+        // 第 1 帧仅 pending，不报
+        assert!(eval(&apps, peak.as_ref(), &mut tracks, t0).is_empty());
+        // 第 2 帧确认 → firing；B 无系统压力且整机 I/O 不足，不误报
+        let t1 = t0 + Duration::from_secs(5);
+        let s1 = eval(&apps, peak.as_ref(), &mut tracks, t1);
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].name, "A");
+        assert_eq!(
+            s1[0].reasons.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+            vec![SuspectReason::PeakCpu]
+        );
+        // 冷却期内仍显示持续中的嫌疑，不再「报一次后沉默」
+        let t2 = t1 + Duration::from_secs(10);
+        let s2 = eval(&apps, peak.as_ref(), &mut tracks, t2);
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].name, "A");
+        // 连续 3 帧回落后才清除（迟滞）
+        let idle = vec![sample_app("A", 0.0, 0, 1, 0.0, 0.0)];
+        let hold1 = eval(&idle, None, &mut tracks, t2 + Duration::from_secs(5));
+        assert_eq!(hold1.len(), 1);
+        assert!(!hold1[0].reasons.is_empty(), "迟滞期间应保留上一轮理由");
+        assert_eq!(
+            eval(&idle, None, &mut tracks, t2 + Duration::from_secs(10)).len(),
+            1
+        );
+        assert!(eval(&idle, None, &mut tracks, t2 + Duration::from_secs(15)).is_empty());
+        // 系统压力门控下，换页加剧需连续 2 帧确认
+        let mut pressured = mem;
+        pressured.pressure_state = 2;
+        let mut paged = vec![sample_app("C", 5.0, 0, 1, 0.0, 0.0)];
+        paged[0].pageins_delta = 100;
+        let t3 = t2 + Duration::from_secs(20);
+        assert!(evaluate_suspects(&paged, None, &pressured, None, 5.0, t3, &mut tracks).is_empty());
+        let s3 = evaluate_suspects(
+            &paged,
+            None,
+            &pressured,
+            None,
+            5.0,
+            t3 + Duration::from_secs(5),
+            &mut tracks,
+        );
+        assert_eq!(s3[0].reasons[0].0, SuspectReason::PageThrash);
+    }
+
+    #[test]
+    fn secondary_reasons_never_fire_alone() {
+        let mut tracks = HashMap::new();
+        let t0 = Instant::now();
+        let mem = MemInfo {
+            pressure_free: 68,
+            pressure_state: 1,
+            physical_gb: 16.0,
+            used_gb: 12.0,
+            cached_gb: 4.0,
+            swap_used_gb: 0.0,
+            app_gb: 6.0,
+            wired_gb: 3.0,
+            compressed_gb: 1.0,
+        };
+        let load5 = Some(16.0); // 触发系统压力门控
+        let mk = |cpu: f64| {
+            let mut a = sample_app("Contexts", cpu, 0, 1, 0.0, 0.0);
+            a.csw_delta = 6000;
+            a.threadnum_delta = 120;
+            a.throttled_procs = 1;
+            a
+        };
+        let apps = vec![mk(2.0)];
+        // 只有辅助线索时，连续多帧都不进 pending/firing
+        for i in 0..5 {
+            assert!(evaluate_suspects(
+                &apps,
+                None,
+                &mem,
+                load5,
+                5.0,
+                t0 + Duration::from_secs(5 * i),
+                &mut tracks,
+            )
+            .is_empty());
+        }
+        // 叠加主因（CPU 持续高）后，辅助线索才作为补充出现
+        let busy_apps = vec![mk(90.0)];
+        let mut s = Vec::new();
+        for i in 5..10 {
+            s = evaluate_suspects(
+                &busy_apps,
+                None,
+                &mem,
+                load5,
+                5.0,
+                t0 + Duration::from_secs(5 * i),
+                &mut tracks,
+            );
+        }
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].reasons[0].0, SuspectReason::SustainedCpu);
+        // 主因之外最多附带 1 条辅助线索
+        assert_eq!(s[0].reasons.len(), 2);
+        assert!(matches!(
+            s[0].reasons[1].0,
+            SuspectReason::Blocked | SuspectReason::ThreadStorm | SuspectReason::Throttled
+        ));
+    }
+
+    #[test]
+    fn suspect_section_renders_reasons_without_marker() {
+        let mut snap = sample_snap(vec![
+            sample_app("WorkBuddy", 140.0, 0, 1, 0.0, 0.0),
+            sample_app("Finder", 5.0, 0, 1, 0.0, 0.0),
+        ]);
+        snap.suspects = vec![SuspectApp {
+            name: "WorkBuddy".to_string(),
+            display: "WorkBuddy".to_string(),
+            reasons: vec![
+                (SuspectReason::SustainedCpu, "140".to_string()),
+                (SuspectReason::PeakCpu, "227".to_string()),
+            ],
+        }];
+        let rows = snap.render_rows();
+        assert!(rows
+            .iter()
+            .any(|r| matches!(r, Row::LagHeading(t) if t == "卡顿分析")));
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            Row::SuspectSlot { text: t, tooltip, .. }
+                if t.starts_with("WorkBuddy — CPU 持续 140% · 1 分钟峰值 227%")
+                    && tooltip.contains("CPU 持续高")
+                    && tooltip.contains("1 分钟峰值")
+        )));
+        assert!(rows.iter().all(|r| match r {
+            Row::App { text, .. } => !text.contains("▲"),
+            _ => true,
+        }));
+    }
+
+    #[test]
+    fn suspect_slots_hide_empty_and_show_up_to_two() {
+        let mut snap = sample_snap(vec![sample_app("A", 10.0, 0, 1, 0.0, 0.0)]);
+        let slots = |s: &Snapshot| {
+            s.render_rows()
+                .into_iter()
+                .filter_map(|r| match r {
+                    Row::SuspectSlot { hidden, text, .. } => Some((hidden, text)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // 0 条：slot0 显示「无」，slot1 隐藏
+        assert_eq!(
+            slots(&snap),
+            vec![
+                (false, "当前无明显卡顿嫌疑".to_string()),
+                (true, String::new())
+            ]
+        );
+        let mk = |name: &str| SuspectApp {
+            name: name.to_string(),
+            display: name.to_string(),
+            reasons: vec![(SuspectReason::Blocked, "2744".to_string())],
+        };
+        // 1 条：slot0 显示应用，slot1 隐藏
+        snap.suspects = vec![mk("A")];
+        let s = slots(&snap);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0], (false, "A — 等待阻塞 2744  ⓘ".to_string()));
+        assert!(s[1].0);
+        // 2 条：两个槽位均显示
+        snap.suspects = vec![mk("A"), mk("B")];
+        let s = slots(&snap);
+        assert!(!s[0].0);
+        assert_eq!(s[1], (false, "B — 等待阻塞 2744  ⓘ".to_string()));
+    }
+
+    #[test]
+    fn suspect_tooltip_explains_every_reason() {
+        let app = SuspectApp {
+            name: "X".to_string(),
+            display: "X".to_string(),
+            reasons: vec![
+                (SuspectReason::SustainedCpu, "105".to_string()),
+                (SuspectReason::PeakCpu, "227".to_string()),
+                (SuspectReason::PageThrash, "300".to_string()),
+                (SuspectReason::DiskIo, "25M".to_string()),
+                (SuspectReason::ThreadStorm, "+60".to_string()),
+                (SuspectReason::Blocked, "2744".to_string()),
+                (SuspectReason::Throttled, String::new()),
+            ],
+        };
+        let tip = app.tooltip_text(Lang::Zh);
+        for phrase in [
+            "CPU 持续高",
+            "1 分钟峰值",
+            "换页加剧",
+            "磁盘 I/O 高",
+            "线程激增",
+            "等待阻塞",
+            "系统节流",
+        ] {
+            assert!(tip.contains(phrase), "缺少 {} 说明: {}", phrase, tip);
+        }
+        assert_eq!(tip.lines().count(), 7);
+        assert!(app.tooltip_text(Lang::En).contains("Sustained CPU"));
+    }
+
+    #[test]
+    fn rotate_candidates_use_relative_gate_and_hysteresis() {
+        let mut ages = HashMap::new();
+        // 门槛 = max(5, 80*0.25) = 20：C 12% 不进
+        let f1 = vec![
+            sample_app("A", 80.0, 0, 1, 0.0, 0.0),
+            sample_app("B", 25.0, 0, 1, 0.0, 0.0),
+            sample_app("C", 12.0, 0, 1, 0.0, 0.0),
+        ];
+        assert_eq!(
+            rotate_keys(&select_rotate_candidates(&f1, None, &mut ages)),
+            vec!["A", "B"]
+        );
+        // C 达到进入门槛
+        let f2 = vec![
+            sample_app("A", 80.0, 0, 1, 0.0, 0.0),
+            sample_app("B", 25.0, 0, 1, 0.0, 0.0),
+            sample_app("C", 21.0, 0, 1, 0.0, 0.0),
+        ];
+        assert_eq!(
+            rotate_keys(&select_rotate_candidates(&f2, None, &mut ages)),
+            vec!["A", "B", "C"]
+        );
+        // 跌到 18%（低于进入门槛 20、高于退出门槛 17.5）仍保留
+        let f3 = vec![
+            sample_app("A", 80.0, 0, 1, 0.0, 0.0),
+            sample_app("B", 25.0, 0, 1, 0.0, 0.0),
+            sample_app("C", 18.0, 0, 1, 0.0, 0.0),
+        ];
+        assert_eq!(
+            rotate_keys(&select_rotate_candidates(&f3, None, &mut ages)),
+            vec!["A", "B", "C"]
+        );
+        // 跌破退出门槛且已过最短停留，退出
+        let f4 = vec![
+            sample_app("A", 80.0, 0, 1, 0.0, 0.0),
+            sample_app("B", 25.0, 0, 1, 0.0, 0.0),
+            sample_app("C", 10.0, 0, 1, 0.0, 0.0),
+        ];
+        assert_eq!(
+            rotate_keys(&select_rotate_candidates(&f4, None, &mut ages)),
+            vec!["A", "B"]
+        );
+    }
+
+    #[test]
+    fn rotate_candidates_hold_new_member_for_two_samples() {
+        let mut ages = HashMap::new();
+        let f1 = vec![
+            sample_app("A", 80.0, 0, 1, 0.0, 0.0),
+            sample_app("C", 21.0, 0, 1, 0.0, 0.0),
+        ];
+        assert_eq!(
+            rotate_keys(&select_rotate_candidates(&f1, None, &mut ages)),
+            vec!["A", "C"]
+        );
+        let f2 = vec![
+            sample_app("A", 80.0, 0, 1, 0.0, 0.0),
+            sample_app("C", 10.0, 0, 1, 0.0, 0.0),
+        ];
+        // 第 2 帧仍受最短停留保护
+        assert_eq!(
+            rotate_keys(&select_rotate_candidates(&f2, None, &mut ages)),
+            vec!["A", "C"]
+        );
+        // 第 3 帧退出
+        assert_eq!(
+            rotate_keys(&select_rotate_candidates(&f2, None, &mut ages)),
+            vec!["A"]
+        );
+    }
+
+    #[test]
+    fn system_display_name_follows_ui_language() {
+        let mut system = Some(sample_app(SYSTEM_APP, 76.0, 0, 1, 0.0, 0.0));
+        localize_system(&mut system, Lang::En);
+        assert_eq!(
+            system.as_ref().unwrap().display_or_name(),
+            "System/Background"
+        );
+        localize_system(&mut system, Lang::Zh);
+        assert_eq!(system.as_ref().unwrap().display_or_name(), "系统/后台");
+    }
+
+    #[test]
+    fn rotate_candidates_include_dominant_system_without_special_case() {
+        let mut ages = HashMap::new();
+        let apps = vec![sample_app("A", 8.0, 0, 1, 0.0, 0.0)];
+        let mut system = sample_app(SYSTEM_APP, 60.0, 0, 1, 0.0, 0.0);
+        system.display_name = "System/Background".to_string();
+        let c = select_rotate_candidates(&apps, Some(&system), &mut ages);
+        assert_eq!(rotate_keys(&c), vec![SYSTEM_APP]);
+        assert_eq!(c[0].display, "System/Background");
+    }
+
+    #[test]
+    fn rotator_keeps_identity_on_rank_swap_and_advances_by_interval() {
+        let t0 = Instant::now();
+        let mut rot = Rotator::new();
+        let f1 = vec![
+            sample_app("Chrome", 40.0, 0, 1, 0.0, 0.0),
+            sample_app("Safari", 35.0, 0, 1, 0.0, 0.0),
+            sample_app("Code", 30.0, 0, 1, 0.0, 0.0),
+        ];
+        let c1 = rot.update(t0, &f1, None);
+        assert_eq!(rot.view(&c1).current.as_ref().unwrap().key, "Chrome");
+        // 间隔未到不切换
+        rot.advance(t0 + Duration::from_secs(4), Duration::from_secs(5));
+        assert_eq!(rot.view(&c1).current.as_ref().unwrap().key, "Chrome");
+        // 一二名互换：到点后切到队列下一位 Safari，不跳回 Chrome
+        let f2 = vec![
+            sample_app("Safari", 42.0, 0, 1, 0.0, 0.0),
+            sample_app("Chrome", 38.0, 0, 1, 0.0, 0.0),
+            sample_app("Code", 28.0, 0, 1, 0.0, 0.0),
+        ];
+        let c2 = rot.update(t0 + Duration::from_secs(5), &f2, None);
+        rot.advance(t0 + Duration::from_secs(5), Duration::from_secs(5));
+        assert_eq!(rot.view(&c2).current.as_ref().unwrap().key, "Safari");
+        // 第三名退出候选，当前项仍为 Safari，不跳回第一名
+        let f3 = vec![
+            sample_app("Safari", 41.0, 0, 1, 0.0, 0.0),
+            sample_app("Chrome", 39.0, 0, 1, 0.0, 0.0),
+            sample_app("Code", 5.0, 0, 1, 0.0, 0.0),
+        ];
+        let c3 = rot.update(t0 + Duration::from_secs(10), &f3, None);
+        assert_eq!(rot.view(&c3).current.as_ref().unwrap().key, "Safari");
     }
 
     #[test]
@@ -1641,58 +2706,20 @@ mod tests {
     }
 
     #[test]
-    fn render_rows_show_peak_line_in_both_languages() {
+    fn render_rows_omit_peak_line_but_keep_tooltip() {
         let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
-        // 无峰值时显示占位 "-"
-        let rows = snap.render_rows();
-        assert!(rows
-            .iter()
-            .any(|r| matches!(r, Row::Text(t) if t == "\t1 分钟峰值\t-")));
-
         snap.peak = Some(PeakInfo {
             name: "Chrome".to_string(),
             cpu: 92.4,
         });
         let rows = snap.render_rows();
-        let line = rows
-            .iter()
-            .find_map(|r| match r {
-                Row::Text(t) if t.contains("1 分钟峰值") => Some(t.clone()),
-                _ => None,
-            })
-            .expect("缺少中文峰值行");
-        assert!(line.contains("1 分钟峰值 Chrome"));
-        assert!(line.contains("92.4%"));
-        assert_eq!(line.matches('\t').count(), 2);
-        // 峰值行位于整机负载行之后
-        let idx_total = rows
-            .iter()
-            .position(|r| matches!(r, Row::Text(t) if t.contains("整机负载")))
-            .expect("缺少整机负载行");
-        let idx_peak = rows
-            .iter()
-            .position(|r| matches!(r, Row::Text(t) if t.contains("1 分钟峰值")))
-            .expect("缺少峰值行");
-        assert!(idx_peak > idx_total);
-
+        assert!(rows.iter().all(|r| {
+            !matches!(r, Row::Text(t) if t.contains("1 分钟峰值") || t.contains("1m Peak"))
+        }));
+        // 60s 峰值仍用于 tooltip 与卡顿归因
+        assert!(snap.tooltip_text().contains("1 分钟峰值: Chrome 92.4%"));
         snap.settings.lang = Lang::En;
-        let rows = snap.render_rows();
-        let line = rows
-            .iter()
-            .find_map(|r| match r {
-                Row::Text(t) if t.contains("1m Peak") => Some(t.clone()),
-                _ => None,
-            })
-            .expect("缺少英文峰值行");
-        assert!(line.contains("1m Peak Chrome"));
-        assert!(line.contains("92.4%"));
-
-        // 英文无峰值占位
-        snap.peak = None;
-        let rows = snap.render_rows();
-        assert!(rows
-            .iter()
-            .any(|r| matches!(r, Row::Text(t) if t == "\t1m Peak\t-")));
+        assert!(snap.tooltip_text().contains("1m Peak: Chrome 92.4%"));
     }
 
     #[test]
@@ -1764,14 +2791,14 @@ mod tests {
         let zh = snap.tooltip_text();
         assert_eq!(
             zh,
-            "X-Monitor\nCPU 43.7%\n内存 12.0/16.0G (正常)\n最高: Chrome 42.5%\n1 分钟峰值: Safari 88.8%"
+            "X-Monitor\nCPU 43.7%\n内存 12.0/16.0G (正常)\n最高: Chrome 42.5%\n1 分钟峰值: Safari 88.8%\n应用轮播: [Chrome 42%]"
         );
 
         snap.settings.lang = Lang::En;
         let en = snap.tooltip_text();
         assert_eq!(
             en,
-            "X-Monitor\nCPU 43.7%\nMem 12.0/16.0G (Normal)\nTop: Chrome 42.5%\n1m Peak: Safari 88.8%"
+            "X-Monitor\nCPU 43.7%\nMem 12.0/16.0G (Normal)\nTop: Chrome 42.5%\n1m Peak: Safari 88.8%\nApp Rotation: [Chrome 42%]"
         );
 
         // 无峰值时显示 "-"
@@ -1782,6 +2809,16 @@ mod tests {
         assert_eq!(snap.tooltip_text(), "X-Monitor · Sampling…");
         snap.settings.lang = Lang::Zh;
         assert_eq!(snap.tooltip_text(), "X-Monitor · 采集中…");
+    }
+
+    #[test]
+    fn tooltip_marks_current_rotation_candidate() {
+        let mut snap = sample_snap(vec![
+            sample_app("A", 50.0, 0, 1, 0.0, 0.0),
+            sample_app("B", 20.0, 0, 1, 0.0, 0.0),
+        ]);
+        snap.rotation.current = snap.rotation.candidates.get(1).cloned();
+        assert!(snap.tooltip_text().contains("应用轮播: A 50% · [B 20%]"));
     }
 
     #[test]

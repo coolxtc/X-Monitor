@@ -15,6 +15,7 @@ mod menu;
 mod netinfo;
 mod notify;
 mod objc;
+mod procinfo;
 mod sampler;
 mod storage;
 mod sysload;
@@ -66,6 +67,7 @@ struct AppState {
     last_tooltip: String, // 当前悬停提示（未变时跳过 setToolTip:）
     last_width: f64,      // 当前状态栏项宽度（「仅圆点」模式会收窄）
     idle_ticks: u32,      // 自适应降频：空闲连续计数（5s→10s）
+    startup_frames: u8,   // 启动补采计数：首帧后 1s 再采一帧，尽快建立 CPU 基线
     menu_open: bool,      // 菜单是否展开：展开时随每次采样原地更新菜单项，关闭时跳过重建
     submenu_open: u32,    // 展开中的详情/设置子菜单数量：>0 时冻结行序与禁用排序
     frozen_order: Option<Vec<String>>, // 仅在 submenu_open>0 时冻结的应用行序
@@ -160,7 +162,7 @@ unsafe extern "C" fn apply_menu_events_callback(timer: CFRunLoopTimerRef, _info:
                 battery::set_active(false);
             } else {
                 netinfo::set_active(true);
-                battery::set_active(true);
+                battery::set_active(config::settings().show_battery);
                 refresh_on_menu_open(state);
                 // 网络速率在展开约 1.2s 后出首帧，提前一次 tick 补齐菜单显示
                 schedule_next_fire(state, 1.2);
@@ -178,6 +180,10 @@ fn warm_snap(snap: &sampler::Snapshot) {
 
 // 展开主菜单后立即刷新：距上次采样超过 2s 时补采一帧，否则先用最近快照原地更新
 fn refresh_on_menu_open(state: &mut AppState) {
+    // 磁盘健康数据低频刷新（5 分钟 TTL），存储面板隐藏时不 fork diskutil
+    if config::settings().show_storage {
+        crate::storage::refresh_health(false);
+    }
     if state.last_sample_at.elapsed() >= Duration::from_secs(2) {
         tick(state);
     } else {
@@ -203,12 +209,16 @@ fn refresh_on_menu_open(state: &mut AppState) {
 // 执行一轮采样，刷新状态栏标题与菜单（仅展开时），返回本轮总 CPU 用于降频判断
 fn tick(state: &mut AppState) -> f64 {
     appmeta::begin_frame();
-    // 仅菜单未展开时推进轮播：读菜单时文字不再在余光里翻动
-    if !state.menu_open {
-        state.agg.bump_title();
-    }
     let now = Instant::now();
     state.last_sample_at = now;
+    // 仅菜单未展开时推进轮播：读菜单时文字不再在余光里翻动；
+    // 按可配间隔推进，与 5s/10s 采样周期解耦
+    if !state.menu_open {
+        let rotate_secs = config::settings().rotate_secs;
+        state
+            .agg
+            .advance_rotation(now, Duration::from_secs(rotate_secs as u64));
+    }
     let item = state.status_item as *mut c_void;
     let mut snap = state.agg.sample();
     // 仅在详情子菜单展开时冻结行序；无子菜单时按当前排序实时同步
@@ -548,7 +558,14 @@ unsafe extern "C" fn timer_callback(_timer: CFRunLoopTimerRef, _info: *mut c_voi
         } else {
             state.idle_ticks = 0;
         }
-        // 采样节奏固定走空闲降频（5s/10s），菜单展开不额外提频
+        // 启动首帧后 1s 补采一帧，2s 内建立真实 CPU 基线，之后回到 5s/10s 节奏
+        if state.startup_frames < 2 {
+            state.startup_frames += 1;
+            if state.startup_frames == 1 {
+                schedule_next_fire(state, 1.0);
+                return;
+            }
+        }
         schedule_next_fire(state, idle_interval(state));
     });
 }
@@ -675,6 +692,7 @@ fn main() {
                 last_tooltip: String::new(),
                 last_width: 0.0,
                 idle_ticks: 0,
+                startup_frames: 0,
                 menu_open: false,
                 submenu_open: 0,
                 frozen_order: None,
@@ -740,6 +758,12 @@ mod tests {
             io_write: 0.0,
             net_in: 2048.0,
             net_out: 0.0,
+            pageins_delta: 0,
+            csw_delta: 0,
+            threadnum_delta: 0,
+            numrunning: 0,
+            cpu_time_delta_ns: 0,
+            throttled_procs: 0,
         };
         let text = app_details_with_path(
             &app,

@@ -9,9 +9,9 @@ pub const APP_ROWS: usize = 14;
 pub const STATUS_WIDTH: f64 = 128.0;
 // 状态栏文本字号范围（pt）：按文本实测宽度动态选择——短文本放大填满固定宽度
 // （上限 13pt 与系统菜单栏默认字号一致，避免突兀），长文本缩小以多显示几个字
-// （下限 9pt），连 9pt 都放不下才按 9pt 截断加「…」。
+// （下限 11pt），连 11pt 都放不下才按 11pt 截断加「…」。
 pub const STATUS_FONT_SIZE_MAX: f64 = 13.0;
-pub const STATUS_FONT_SIZE_MIN: f64 = 9.0;
+pub const STATUS_FONT_SIZE_MIN: f64 = 11.0;
 // 「仅圆点」模式下的状态栏项宽度（pt）：8pt 圆点 + 两侧各 10pt 点击余量
 pub const STATUS_WIDTH_DOT: f64 = 28.0;
 // 状态栏文本左右保底边距（pt）：截断预算 = STATUS_WIDTH - 2*边距 - 圆点 - 间距
@@ -110,6 +110,12 @@ pub const TABLE_TABS: [f64; 7] = [0.0, 64.0, 268.0, 348.0, 418.0, 484.0, 550.0];
 pub const BOARD_TABS: [f64; 3] = [0.0, 230.0, 465.0];
 // 底部动作行 tabStops：左侧动作名 / 版本号（左对齐 tab 定位到 610pt，贴近菜单右缘）
 pub const ACTION_TABS: [f64; 2] = [0.0, 610.0];
+// 详情子菜单（Top 子进程 / 系统后台进程）tabStops：进程名 / PID / CPU / 内存
+pub const SUB_TABS: [f64; 4] = [0.0, 240.0, 305.0, 375.0];
+// 进程名列截断预算：必须明显小于第一列 tabStop，避免 tab 跳到下一列造成整行错位
+pub const SUB_NAME_MAX_W: f64 = SUB_TABS[1] - SUB_TABS[0] - 20.0;
+// 系统/后台详情子菜单最多展示的进程数（按 CPU 降序）
+pub const SYSTEM_PROC_ROWS: usize = 20;
 
 // 列顺序即表头顺序；表头相对数据行整体右移（setView 后 AppKit 重置 origin，偏移加在 cell 相对 x 上）。
 // 列起点由数据列 tabStop + HEADER_TEXT_OFFSET 推导，改 TABLE_TABS 时表头自动跟随。
