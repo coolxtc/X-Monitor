@@ -4,6 +4,7 @@ use crate::config::{self, IconStyle};
 use crate::i18n::Lang;
 use crate::objc::{self, call0, call1, class, sel, AutoreleasePool, Id};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 // 按中文/英文优先级查找 InfoPlist.strings 所在的 lproj 目录
@@ -26,6 +27,29 @@ fn has_cjk(s: &str) -> bool {
 
 static NAME_CACHE: OnceLock<Mutex<HashMap<(String, &'static str), String>>> = OnceLock::new();
 static ICON_CACHE: OnceLock<Mutex<HashMap<(String, &'static str), usize>>> = OnceLock::new();
+
+// 主线程每轮最多同步解析的冷名称/冷图标数，避免冷启动或切换语言/色调时在主线程连续读盘
+const MAX_SYNC_COLD: usize = 6;
+static COLD_NAME_BUDGET: AtomicUsize = AtomicUsize::new(usize::MAX);
+static COLD_ICON_BUDGET: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+// 后台预热队列：冷项由单线程逐个补齐，主线程预算不足时先返回占位
+type WarmKey = (String, Lang, IconStyle, bool);
+static WARM_QUEUE: OnceLock<Mutex<Vec<WarmKey>>> = OnceLock::new();
+static WARMING: AtomicBool = AtomicBool::new(false);
+
+pub fn begin_frame() {
+    COLD_NAME_BUDGET.store(MAX_SYNC_COLD, Ordering::Relaxed);
+    COLD_ICON_BUDGET.store(MAX_SYNC_COLD, Ordering::Relaxed);
+}
+
+fn take_budget(budget: &AtomicUsize) -> bool {
+    budget
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_sub(1))
+        })
+        .is_ok_and(|n| n > 0)
+}
 
 // 从 .app bundle 路径提取默认应用名；非 bundle 返回空
 pub fn bundle_stem(bundle_path: &str) -> String {
@@ -101,8 +125,45 @@ fn localized_name(bundle_path: &str, lang: Lang) -> Option<String> {
     first
 }
 
+fn cached_display_name(bundle_path: &str, lang: Lang) -> Option<String> {
+    if bundle_path.is_empty() {
+        return None;
+    }
+    let key = (bundle_path.to_string(), lang.as_name());
+    NAME_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+}
+
+fn cached_icon(bundle_path: &str, style: IconStyle) -> Option<usize> {
+    if bundle_path.is_empty() {
+        return None;
+    }
+    let key = (bundle_path.to_string(), style.as_name());
+    ICON_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied()
+}
+
 // 中文模式优先返回 InfoPlist.strings 的本地化名；无本地化时回退英文名/bundle 名
+// 命中缓存直接返回；未命中且本轮同步预算已耗尽时先回退，由后台预热补齐
 pub fn display_name(bundle_path: &str, lang: Lang, fallback: &str) -> String {
+    if let Some(name) = cached_display_name(bundle_path, lang) {
+        return name;
+    }
+    if !take_budget(&COLD_NAME_BUDGET) {
+        return fallback.to_string();
+    }
+    display_name_uncapped(bundle_path, lang, fallback)
+}
+
+fn display_name_uncapped(bundle_path: &str, lang: Lang, fallback: &str) -> String {
     if bundle_path.is_empty() {
         return fallback.to_string();
     }
@@ -125,7 +186,18 @@ pub fn display_name(bundle_path: &str, lang: Lang, fallback: &str) -> String {
 }
 
 // 返回缓存的 16x16 NSImage（彩色或黑白，由缓存长期持有，调用方不要 release）
+// 冷项同样受同步预算约束，避免一次展开菜单触发十几次图标读取与位图处理
 pub fn icon_for_bundle(bundle_path: &str, style: IconStyle) -> Option<Id> {
+    if let Some(p) = cached_icon(bundle_path, style) {
+        return Some(p as Id);
+    }
+    if !take_budget(&COLD_ICON_BUDGET) {
+        return None;
+    }
+    icon_for_bundle_uncapped(bundle_path, style)
+}
+
+fn icon_for_bundle_uncapped(bundle_path: &str, style: IconStyle) -> Option<Id> {
     if bundle_path.is_empty() {
         return None;
     }
@@ -156,6 +228,57 @@ pub fn icon_for_bundle(bundle_path: &str, style: IconStyle) -> Option<Id> {
     Some(image)
 }
 
+// 后台逐项预热名称与图标缓存；重复调用合入同一队列，单线程避免并发 AppKit 访问
+pub fn schedule_warm(bundles: &[String], lang: Lang, style: IconStyle, with_icons: bool) {
+    if bundles.is_empty() {
+        return;
+    }
+    let queue = WARM_QUEUE.get_or_init(|| Mutex::new(Vec::new()));
+    {
+        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+        for b in bundles {
+            if b.is_empty() {
+                continue;
+            }
+            let need_name = cached_display_name(b, lang).is_none();
+            let need_icon = with_icons && cached_icon(b, style).is_none();
+            if need_name || need_icon {
+                q.push((b.clone(), lang, style, with_icons));
+            }
+        }
+    }
+    if !WARMING.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(warm_worker);
+    }
+}
+
+fn warm_worker() {
+    let queue = WARM_QUEUE.get_or_init(|| Mutex::new(Vec::new()));
+    loop {
+        let batch: Vec<WarmKey> = {
+            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.drain(..).collect()
+        };
+        if batch.is_empty() {
+            break;
+        }
+        for (bundle, lang, style, with_icons) in batch {
+            let _pool = AutoreleasePool::new();
+            let _ = display_name_uncapped(&bundle, lang, &bundle_stem(&bundle));
+            if with_icons {
+                let _ = icon_for_bundle_uncapped(&bundle, style);
+            }
+        }
+    }
+    WARMING.store(false, Ordering::Release);
+    // 兜底覆盖「清空队列」与「释放 WARMING」之间的新入队
+    if !queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        && !WARMING.swap(true, Ordering::AcqRel)
+    {
+        std::thread::spawn(warm_worker);
+    }
+}
+
 // 有效的图标缓存键：关闭图标或空路径时为空字符串，驱动菜单在开关切换时重绘
 pub fn icon_key(bundle_path: &str, cfg: &config::Settings) -> String {
     if !cfg.show_app_icons || bundle_path.is_empty() {
@@ -168,6 +291,15 @@ pub fn icon_key(bundle_path: &str, cfg: &config::Settings) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_budget_limits_sync_work() {
+        let budget = AtomicUsize::new(2);
+        assert!(take_budget(&budget));
+        assert!(take_budget(&budget));
+        assert!(!take_budget(&budget));
+        assert_eq!(budget.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn bundle_stem_strips_app_and_helper() {

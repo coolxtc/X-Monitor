@@ -1,10 +1,10 @@
 // per-process 网络实时速率：通过 netstat_shim.c 订阅私有 NetworkStatistics.framework
-// 的 TCP/UDP source 计数（与 nettop / 活动监视器同源），后台线程每秒取一次
-// 按 pid 汇总的累计字节并差分出 B/s。避开 `nettop -L 0` 连续模式的自旋 bug，
-// 常驻开销接近 0，速率为 1 秒级刷新。
+// 的 TCP/UDP source 计数（与 nettop / 活动监视器同源），按 pid 汇总的累计字节差分出 B/s。
+// 仅菜单展开时激活刷新线程与 C shim 的 source 查询，关闭面板即停，避免常驻唤醒。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub type NetRates = HashMap<i32, (f64, f64)>; // pid → (in B/s, out B/s)
@@ -22,46 +22,85 @@ struct NetEntry {
 
 extern "C" {
     fn xm_netstat_start();
+    fn xm_netstat_set_active(active: bool);
     fn xm_netstat_snapshot(out: *mut NetEntry, max: i32) -> i32;
 }
 
 static CACHE: OnceLock<Mutex<Arc<NetRates>>> = OnceLock::new();
+static ACTIVE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+static REFRESHER_STARTED: OnceLock<()> = OnceLock::new();
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn active_signal() -> &'static (Mutex<bool>, Condvar) {
+    ACTIVE.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+fn is_active() -> bool {
+    *active_signal().0.lock().unwrap()
+}
 
 pub fn read() -> Arc<NetRates> {
-    // CACHE 的 get_or_init 保证刷新线程只启动一次
-    let cache = CACHE.get_or_init(|| {
-        start_refresher();
-        Mutex::new(Arc::new(NetRates::new()))
-    });
+    // 未激活时返回空表，不启动刷新线程
+    let cache = CACHE.get_or_init(|| Mutex::new(Arc::new(NetRates::new())));
     cache.lock().unwrap().clone()
 }
 
-fn start_refresher() {
-    std::thread::spawn(|| {
-        unsafe { xm_netstat_start() };
-        // 等 source 回调完成初始建表后取基线
-        std::thread::sleep(Duration::from_millis(200));
-        let mut prev = snapshot();
-        let mut prev_at = Instant::now();
-        loop {
-            std::thread::sleep(Duration::from_secs(1));
-            let cur = snapshot();
-            let now = Instant::now();
-            publish(compute_rates(&prev, prev_at, &cur, now));
-            prev = cur;
-            prev_at = now;
-        }
-    });
+// 菜单展开/收起时启停采集；epoch 递增使旧基线失效，避免跨关闭期算错速率
+pub fn set_active(active: bool) {
+    let (lock, cv) = active_signal();
+    *lock.lock().unwrap() = active;
+    cv.notify_all();
+    if active {
+        EPOCH.fetch_add(1, Ordering::Relaxed);
+    } else {
+        publish(NetRates::new());
+    }
+    unsafe { xm_netstat_set_active(active) };
+    if active {
+        REFRESHER_STARTED.get_or_init(|| {
+            std::thread::spawn(refresher_loop);
+        });
+    }
 }
 
-fn snapshot() -> NetBytes {
+fn refresher_loop() {
+    unsafe { xm_netstat_start() };
+    let (lock, cv) = active_signal();
+    // 栈缓冲只分配一次，复用于每轮快照
     let mut buf = [NetEntry {
         pid: 0,
         rx: 0,
         tx: 0,
     }; MAX_ENTRIES];
-    let n = unsafe { xm_netstat_snapshot(buf.as_mut_ptr(), MAX_ENTRIES as i32) };
-    let n = n.clamp(0, MAX_ENTRIES as i32) as usize;
+    loop {
+        {
+            let mut active = lock.lock().unwrap();
+            while !*active {
+                active = cv.wait(active).unwrap();
+            }
+        }
+        let epoch = EPOCH.load(Ordering::Relaxed);
+        // 等 subscription 的初始 source 回调完成再取基线
+        std::thread::sleep(Duration::from_millis(200));
+        let mut prev = snapshot(&mut buf);
+        let mut prev_at = Instant::now();
+        while is_active() && EPOCH.load(Ordering::Relaxed) == epoch {
+            std::thread::sleep(Duration::from_secs(1));
+            if !is_active() || EPOCH.load(Ordering::Relaxed) != epoch {
+                break;
+            }
+            let cur = snapshot(&mut buf);
+            let now = Instant::now();
+            publish(compute_rates(&prev, prev_at, &cur, now));
+            prev = cur;
+            prev_at = now;
+        }
+    }
+}
+
+fn snapshot(buf: &mut [NetEntry]) -> NetBytes {
+    let n = unsafe { xm_netstat_snapshot(buf.as_mut_ptr(), buf.len() as i32) };
+    let n = n.clamp(0, buf.len() as i32) as usize;
     buf[..n].iter().map(|e| (e.pid, (e.rx, e.tx))).collect()
 }
 

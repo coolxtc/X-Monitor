@@ -48,6 +48,7 @@ extern "C" {
     ) -> CFRunLoopTimerRef;
     fn CFRunLoopAddTimer(rl: CFRunLoopRef, timer: CFRunLoopTimerRef, mode: CFStringRef);
     fn CFRunLoopTimerSetNextFireDate(timer: CFRunLoopTimerRef, date: CFAbsoluteTime);
+    fn CFRunLoopTimerSetTolerance(timer: CFRunLoopTimerRef, tolerance: CFTimeInterval);
     fn CFAbsoluteTimeGetCurrent() -> CFAbsoluteTime;
     fn CFRelease(cf: *const c_void);
     static kCFRunLoopCommonModes: CFStringRef;
@@ -155,36 +156,53 @@ unsafe extern "C" fn apply_menu_events_callback(timer: CFRunLoopTimerRef, _info:
             if !state.menu_open {
                 state.submenu_open = 0;
                 state.frozen_order = None;
+                netinfo::set_active(false);
+                battery::set_active(false);
             } else {
+                netinfo::set_active(true);
+                battery::set_active(true);
                 refresh_on_menu_open(state);
+                // 网络速率在展开约 1.2s 后出首帧，提前一次 tick 补齐菜单显示
+                schedule_next_fire(state, 1.2);
             }
         }
     });
     CFRelease(timer as *const c_void);
 }
 
+fn warm_snap(snap: &sampler::Snapshot) {
+    let bundles: Vec<String> = snap.apps.iter().map(|a| a.icon_path.clone()).collect();
+    let cfg = snap.settings;
+    appmeta::schedule_warm(&bundles, cfg.lang, cfg.icon_style, cfg.show_app_icons);
+}
+
 // 展开主菜单后立即刷新：距上次采样超过 2s 时补采一帧，否则先用最近快照原地更新
 fn refresh_on_menu_open(state: &mut AppState) {
     if state.last_sample_at.elapsed() >= Duration::from_secs(2) {
         tick(state);
-        return;
+    } else {
+        let AppState {
+            menu_builder,
+            last_snap,
+            menu_has_data,
+            submenu_open,
+            ..
+        } = state;
+        if let Some(snap) = last_snap.as_ref() {
+            menu_builder.update(snap, *submenu_open == 0);
+            *menu_has_data = snap.has_cpu;
+        }
     }
-    let AppState {
-        menu_builder,
-        last_snap,
-        menu_has_data,
-        submenu_open,
-        ..
-    } = state;
-    if let Some(snap) = last_snap.as_ref() {
-        menu_builder.update(snap, *submenu_open == 0);
-        menu_builder.sync_settings(&snap.settings);
-        *menu_has_data = snap.has_cpu;
+    // 只在菜单刚打开时同步一次外部登录项状态与冷缓存预热
+    if let Some(snap) = state.last_snap.as_ref() {
+        state.menu_builder.sync_settings(&snap.settings);
+        warm_snap(snap);
     }
 }
 
 // 执行一轮采样，刷新状态栏标题与菜单（仅展开时），返回本轮总 CPU 用于降频判断
 fn tick(state: &mut AppState) -> f64 {
+    appmeta::begin_frame();
     // 仅菜单未展开时推进轮播：读菜单时文字不再在余光里翻动
     if !state.menu_open {
         state.agg.bump_title();
@@ -215,7 +233,6 @@ fn tick(state: &mut AppState) -> f64 {
         // 无子菜单展开时允许重建 submenu；已展开详情时只改文本，不触发跟踪中断
         let allow_rebuild = state.submenu_open == 0;
         state.menu_builder.update(&snap, allow_rebuild);
-        state.menu_builder.sync_settings(&snap.settings);
         state.menu_has_data = snap.has_cpu;
     }
     let sys_cpu = snap.sys_cpu;
@@ -316,6 +333,7 @@ unsafe extern "C" fn apply_settings_callback(timer: CFRunLoopTimerRef, _info: *m
 
 // 用当前快照按新配置重建菜单并刷新标题（确认在菜单 tracking 之外执行）
 fn apply_settings() {
+    appmeta::begin_frame();
     STATE.with(|cell| {
         let mut guard = cell.borrow_mut();
         let state = match guard.as_mut() {
@@ -337,6 +355,7 @@ fn apply_settings() {
         let width = snap.status_width();
         let tooltip = snap.tooltip_text();
         let has_cpu = snap.has_cpu;
+        let bundles: Vec<String> = snap.apps.iter().map(|a| a.icon_path.clone()).collect();
         let menu = state.menu_builder.build(snap);
         let item = state.status_item as *mut c_void;
         call1(item, sel("setMenu:"), menu);
@@ -346,6 +365,12 @@ fn apply_settings() {
         state.menu_has_data = has_cpu;
         schedule_next_fire(state, idle_interval(state));
         objc::setup_main_menu(settings.lang);
+        appmeta::schedule_warm(
+            &bundles,
+            settings.lang,
+            settings.icon_style,
+            settings.show_app_icons,
+        );
     });
 }
 
@@ -676,6 +701,8 @@ fn main() {
             }
         });
         CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+        // 0.5s 容差允许系统合并唤醒；CPU 差分使用真实 dt，读数不受影响
+        CFRunLoopTimerSetTolerance(timer, 0.5);
 
         // 启动即做一次基线采样并建好菜单（避免启动后数秒只显示「采集中…」），
         // 定时器在 +1s 做第二次差分得到真实 CPU 后回到 5s 节奏。
@@ -683,6 +710,9 @@ fn main() {
             if let Some(s) = cell.borrow_mut().as_mut() {
                 if s.status_item != 0 {
                     tick(s);
+                    if let Some(snap) = s.last_snap.as_ref() {
+                        warm_snap(snap);
+                    }
                 }
             }
         });

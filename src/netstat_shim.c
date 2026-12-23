@@ -51,6 +51,9 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static XmSource *g_sources;
 static dispatch_queue_t g_queue;
 static bool g_started; // 启动中或已启动；失败时回滚为 false 允许重试
+static bool g_active; // 仅菜单展开时驱动 source 更新，避免常驻唤醒
+static bool g_timer_resumed;
+static dispatch_source_t g_timer;
 
 static void *load_fn(void *handle, const char *name) {
     return dlsym(handle, name);
@@ -217,7 +220,7 @@ void xm_netstat_start(void) {
     p_manager_add_all_udp(manager);
 
     // 每秒触发一次全量 source 更新（counts 回调随数据变化到达）；
-    // 局部变量即可：resume 后系统持有该 timer source
+    // 菜单关闭时 suspend 该 timer，避免常驻唤醒
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_queue);
     if (!timer) {
         start_failed("dispatch_source_create failed");
@@ -226,10 +229,38 @@ void xm_netstat_start(void) {
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0),
                               1ull * NSEC_PER_SEC, 100ull * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(timer, ^{
-        p_manager_query_all_updates(manager, ^{
-        });
+        bool active;
+        pthread_mutex_lock(&g_lock);
+        active = g_active;
+        pthread_mutex_unlock(&g_lock);
+        if (active) {
+            p_manager_query_all_updates(manager, ^{
+            });
+        }
     });
-    dispatch_resume(timer);
+    pthread_mutex_lock(&g_lock);
+    g_timer = timer;
+    if (g_active) {
+        dispatch_resume(timer);
+        g_timer_resumed = true;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+// 菜单展开/收起时启停 source 更新；manager 与 timer 只创建一次，避免反复初始化私有框架
+void xm_netstat_set_active(bool active) {
+    pthread_mutex_lock(&g_lock);
+    g_active = active;
+    if (g_started && g_timer) {
+        if (active && !g_timer_resumed) {
+            dispatch_resume(g_timer);
+            g_timer_resumed = true;
+        } else if (!active && g_timer_resumed) {
+            dispatch_suspend(g_timer);
+            g_timer_resumed = false;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
 }
 
 // 当前所有活跃 source 按 pid 汇总后的累计字节；返回条目数

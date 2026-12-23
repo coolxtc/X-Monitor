@@ -1,6 +1,6 @@
 // 电池状态：ioreg AppleSmartBattery。
-// 首次同步读取，此后后台线程每 30 秒刷新缓存，避免阻塞主线程定时器。
-use std::sync::{Mutex, OnceLock};
+// 仅菜单展开时读取并每 30 秒刷新，收起面板后后台线程阻塞等待，不 fork ioreg。
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Default, Clone, Copy)]
@@ -14,22 +14,61 @@ pub struct BatteryInfo {
 }
 
 static CACHE: OnceLock<Mutex<BatteryInfo>> = OnceLock::new();
-static STARTED: OnceLock<()> = OnceLock::new();
+static ACTIVE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+static REFRESHER_STARTED: OnceLock<()> = OnceLock::new();
+
+fn active_signal() -> &'static (Mutex<bool>, Condvar) {
+    ACTIVE.get_or_init(|| (Mutex::new(false), Condvar::new()))
+}
+
+fn is_active() -> bool {
+    *active_signal().0.lock().unwrap()
+}
+
+fn cache() -> &'static Mutex<BatteryInfo> {
+    CACHE.get_or_init(|| Mutex::new(BatteryInfo::default()))
+}
 
 pub fn read() -> BatteryInfo {
-    let cache = CACHE.get_or_init(|| Mutex::new(read_fresh()));
-    STARTED.get_or_init(|| {
-        std::thread::spawn(|| loop {
-            std::thread::sleep(Duration::from_secs(30));
-            let info = read_fresh();
-            if let Some(c) = CACHE.get() {
-                if let Ok(mut c) = c.lock() {
-                    *c = info;
-                }
-            }
+    *cache().lock().unwrap()
+}
+
+// 菜单展开时立即同步取一次（单次 ioreg 调用），随后由后台线程每 30 秒更新；
+// 收起时后台线程阻塞在 Condvar，台式机无电池时也不再轮询
+pub fn set_active(active: bool) {
+    let (lock, cv) = active_signal();
+    *lock.lock().unwrap() = active;
+    cv.notify_all();
+    if active {
+        let info = read_fresh();
+        *cache().lock().unwrap() = info;
+        REFRESHER_STARTED.get_or_init(|| {
+            std::thread::spawn(refresher_loop);
         });
-    });
-    *cache.lock().unwrap()
+    }
+}
+
+fn refresher_loop() {
+    let (lock, cv) = active_signal();
+    loop {
+        {
+            let mut active = lock.lock().unwrap();
+            while !*active {
+                active = cv.wait(active).unwrap();
+            }
+        }
+        while is_active() {
+            std::thread::sleep(Duration::from_secs(30));
+            if !is_active() {
+                break;
+            }
+            let info = read_fresh();
+            *cache().lock().unwrap() = info;
+            if !info.valid {
+                break; // 无电池：等下次展开菜单再试，避免台式机空转 fork
+            }
+        }
+    }
 }
 
 fn read_fresh() -> BatteryInfo {
@@ -180,6 +219,11 @@ mod tests {
         let info = parse_ioreg("no battery keys here");
         assert!(!info.valid);
         assert_eq!(info.percent, 0);
+    }
+
+    #[test]
+    fn read_when_inactive_is_default_without_forking_ioreg() {
+        assert!(!read().valid);
     }
 
     #[test]
