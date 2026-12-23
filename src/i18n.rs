@@ -98,6 +98,11 @@ pub enum Msg {
     AlertCooldownHeading,
     LeakAlert,
     LeakDesc,
+    // 应用图标设置
+    ShowAppIcons,
+    IconStyle,
+    IconColor,
+    IconMono,
 }
 
 pub fn tr(lang: Lang, msg: Msg) -> &'static str {
@@ -165,6 +170,10 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             AlertCooldownHeading => "通知冷却（同类通知最短间隔）",
             LeakAlert => "内存泄漏观察哨",
             LeakDesc => "10 分钟增长 ≥512 MiB 时提醒；仅内存窗口、不落盘",
+            ShowAppIcons => "显示应用图标",
+            IconStyle => "图标色调",
+            IconColor => "彩色",
+            IconMono => "黑白",
         },
         Lang::En => match msg {
             ColApp => "App",
@@ -228,6 +237,10 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             AlertCooldownHeading => "Cooldown (min gap per alert type)",
             LeakAlert => "Memory Leak Watch",
             LeakDesc => "Alerts on ≥512 MiB growth in 10 min; in-memory only",
+            ShowAppIcons => "Show App Icons",
+            IconStyle => "Icon Style",
+            IconColor => "Color",
+            IconMono => "Monochrome",
         },
     }
 }

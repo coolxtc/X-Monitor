@@ -38,6 +38,10 @@ const TAG_ALERT_COOLDOWN_10: i64 = 19;
 const TAG_ALERT_COOLDOWN_30: i64 = 20;
 const TAG_ALERT_COOLDOWN_60: i64 = 21;
 const TAG_LEAK_ALERT: i64 = 22;
+// 应用图标开关与色调子菜单项 tag
+const TAG_APP_ICONS: i64 = 23;
+const TAG_ICON_COLOR: i64 = 24;
+const TAG_ICON_MONO: i64 = 25;
 
 extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
@@ -191,6 +195,15 @@ extern "C" fn settings_action(_this: Id, _cmd: *const c_void, sender: Id) {
                 let _ = crate::notify::request_auth();
             }
         }
+        TAG_APP_ICONS => {
+            config::set_show_app_icons(!cur.show_app_icons);
+        }
+        TAG_ICON_COLOR => {
+            config::set_icon_style(config::IconStyle::Color);
+        }
+        TAG_ICON_MONO => {
+            config::set_icon_style(config::IconStyle::Mono);
+        }
         _ => return,
     }
     crate::on_settings_changed();
@@ -315,6 +328,10 @@ struct SubmenuState {
 struct SettingsItems {
     battery: Id,
     storage: Id,
+    app_icons: Id,
+    icon_style: Id,
+    icon_color: Id,
+    icon_mono: Id,
     autostart: Id,
     lang_zh: Id,
     lang_en: Id,
@@ -340,6 +357,7 @@ pub struct MenuBuilder {
     menu: Option<Id>,
     items: Vec<Id>,
     last_texts: Vec<String>, // 与 items 等长：各行上次设置的文本（非 Sep 行），未变则跳过重设
+    last_icon_paths: Vec<String>, // 与 items 等长：应用行上次渲染的 bundle 路径，用于刷新图标
     header_labels: Vec<usize>, // 表头 NSTextField 指针（由 header view 持有）
     submenus: Vec<Option<SubmenuState>>, // 与 items 等长，仅 App 行有值
     settings_items: Option<SettingsItems>,
@@ -349,6 +367,14 @@ pub struct MenuBuilder {
 fn add_item(menu: Id, item: Id) {
     call1(menu, sel("addItem:"), item);
     objc::release(item);
+}
+
+// 当前图标设置下的图标对象；关闭图标时返回 None
+fn app_icon(app: &AppStat, cfg: &Settings) -> Option<Id> {
+    if !cfg.show_app_icons {
+        return None;
+    }
+    crate::appmeta::icon_for_bundle(&app.icon_path, cfg.icon_style)
 }
 
 impl MenuBuilder {
@@ -378,6 +404,7 @@ impl MenuBuilder {
             menu: None,
             items: Vec::new(),
             last_texts: Vec::new(),
+            last_icon_paths: Vec::new(),
             header_labels: Vec::new(),
             submenus: Vec::new(),
             settings_items: None,
@@ -404,17 +431,17 @@ impl MenuBuilder {
         }
     }
 
-    // 返回 +1 NSMenuItem：representedObject 携带 "<pid>\t<app_name>" 供点击时核对身份
-    fn make_quit_item(&self, pid: i32, name: &str) -> Id {
+    // 返回 +1 NSMenuItem：标题用本地化名，representedObject 用稳定内部名核对身份
+    fn make_quit_item(&self, pid: i32, display_name: &str, identity: &str) -> Id {
         let _pool = AutoreleasePool::new();
         let lang = config::settings().lang;
-        let title = format!("{} {}", tr(lang, Msg::QuitVerb), name);
+        let title = format!("{} {}", tr(lang, Msg::QuitVerb), display_name);
         let item = objc::new_menu_item(&title);
         objc::set_monospace_title(item, &title, FONT_SIZE);
         call1(
             item,
             sel("setRepresentedObject:"),
-            objc::str_to_ns(&format!("{pid}\t{name}")),
+            objc::str_to_ns(&format!("{pid}\t{identity}")),
         );
         call1(item, sel("setTarget:"), self.target);
         call1(item, sel("setAction:"), sel("quitApp:") as Id);
@@ -434,17 +461,17 @@ impl MenuBuilder {
         item
     }
 
-    // 返回 +1 NSMenuItem：强制退出应用，representedObject 同样携带 "<pid>\t<app_name>"
-    fn make_force_quit_item(&self, pid: i32, name: &str) -> Id {
+    // 返回 +1 NSMenuItem：强制退出应用，representedObject 同样用稳定内部名
+    fn make_force_quit_item(&self, pid: i32, display_name: &str, identity: &str) -> Id {
         let _pool = AutoreleasePool::new();
         let lang = config::settings().lang;
-        let title = format!("{} {}", tr(lang, Msg::ForceQuitVerb), name);
+        let title = format!("{} {}", tr(lang, Msg::ForceQuitVerb), display_name);
         let item = objc::new_menu_item(&title);
         objc::set_monospace_title(item, &title, FONT_SIZE);
         call1(
             item,
             sel("setRepresentedObject:"),
-            objc::str_to_ns(&format!("{pid}\t{name}")),
+            objc::str_to_ns(&format!("{pid}\t{identity}")),
         );
         call1(item, sel("setTarget:"), self.target);
         call1(item, sel("setAction:"), sel("forceQuitApp:") as Id);
@@ -558,6 +585,18 @@ impl MenuBuilder {
         )
     }
 
+    // 构建「图标色调」子菜单：返回 +1 NSMenu 与彩色/黑白勾选项指针
+    fn build_icon_style_submenu(&self, lang: Lang) -> (Id, [Id; 2]) {
+        let _pool = AutoreleasePool::new();
+        let submenu = call0(class("NSMenu"), sel("new")); // +1
+        call1(submenu, sel("setDelegate:"), self.target);
+        let color = self.make_settings_item(tr(lang, Msg::IconColor), TAG_ICON_COLOR);
+        add_item(submenu, color);
+        let mono = self.make_settings_item(tr(lang, Msg::IconMono), TAG_ICON_MONO);
+        add_item(submenu, mono);
+        (submenu, [color, mono])
+    }
+
     // 构建设置子菜单：返回 +1 NSMenu 与各子项指针
     fn build_settings_submenu(&self, cfg: &Settings) -> (Id, SettingsItems) {
         let _pool = AutoreleasePool::new();
@@ -569,6 +608,15 @@ impl MenuBuilder {
         add_item(submenu, battery);
         let storage = self.make_settings_item(tr(lang, Msg::ShowStorage), TAG_STORAGE);
         add_item(submenu, storage);
+        let app_icons = self.make_settings_item(tr(lang, Msg::ShowAppIcons), TAG_APP_ICONS);
+        add_item(submenu, app_icons);
+        let (style_submenu, [icon_color, icon_mono]) = self.build_icon_style_submenu(lang);
+        let style_title = tr(lang, Msg::IconStyle);
+        let icon_style = objc::new_menu_item(style_title);
+        objc::set_monospace_title(icon_style, style_title, FONT_SIZE);
+        call1(icon_style, sel("setSubmenu:"), style_submenu);
+        objc::release(style_submenu);
+        add_item(submenu, icon_style);
 
         let sep = call0(class("NSMenuItem"), sel("separatorItem"));
         call1(submenu, sel("addItem:"), sep);
@@ -629,6 +677,10 @@ impl MenuBuilder {
             SettingsItems {
                 battery,
                 storage,
+                app_icons,
+                icon_style,
+                icon_color,
+                icon_mono,
                 autostart: autostart_item,
                 lang_zh,
                 lang_en,
@@ -651,6 +703,9 @@ impl MenuBuilder {
         let states = [
             (items.battery, cfg.show_battery),
             (items.storage, cfg.show_storage),
+            (items.app_icons, cfg.show_app_icons),
+            (items.icon_color, cfg.icon_style == config::IconStyle::Color),
+            (items.icon_mono, cfg.icon_style == config::IconStyle::Mono),
             (items.autostart, autostart::is_enabled()),
             (items.lang_zh, cfg.lang == Lang::Zh),
             (items.lang_en, cfg.lang == Lang::En),
@@ -664,6 +719,11 @@ impl MenuBuilder {
             let state: i64 = if on { 1 } else { 0 };
             objc::call1ll(item, sel("setState:"), state);
         }
+        objc::call_bool(
+            items.icon_style,
+            sel("setEnabled:"),
+            if cfg.show_app_icons { 1 } else { 0 },
+        );
         if let Some(rules) = &items.alert_rules {
             let rule_states = [
                 (rules.cpu[0], cfg.alert_cpu == 70),
@@ -705,11 +765,12 @@ impl MenuBuilder {
         }
         let sep = call0(class("NSMenuItem"), sel("separatorItem"));
         call1(submenu, sel("addItem:"), sep);
+        let display = app.display_or_name();
         let copy = self.make_copy_item(&app.name);
         add_item(submenu, copy);
-        let quit = self.make_quit_item(app.main_pid, &app.name);
+        let quit = self.make_quit_item(app.main_pid, display, &app.name);
         add_item(submenu, quit);
-        let force_quit = self.make_force_quit_item(app.main_pid, &app.name);
+        let force_quit = self.make_force_quit_item(app.main_pid, display, &app.name);
         add_item(submenu, force_quit);
         (submenu, top_items, item_texts)
     }
@@ -783,6 +844,7 @@ impl MenuBuilder {
             let rows = snap.render_rows();
             let mut items = Vec::new();
             let mut last_texts = Vec::new();
+            let mut last_icon_paths = Vec::new();
             let mut submenus = Vec::new();
             let mut header_labels = Vec::new();
             let mut settings_state: Option<SettingsItems> = None;
@@ -828,12 +890,18 @@ impl MenuBuilder {
                             },
                         ); // +1
                         set_col(container, 0);
+                        let (app_x, app_w) = layout::app_column(snap.settings.show_app_icons);
                         let mut labels = Vec::with_capacity(layout::COLUMNS.len());
                         for (idx, col) in layout::COLUMNS.iter().enumerate() {
+                            let (x, w) = if idx == 0 {
+                                (app_x, app_w)
+                            } else {
+                                (col.x, col.w)
+                            };
                             let frame = objc::CGRect {
-                                x: col.x,
+                                x,
                                 y: 0.0,
-                                w: col.w,
+                                w,
                                 h: layout::HEADER_HEIGHT,
                             };
                             let cell = objc::init_with_frame(
@@ -848,7 +916,7 @@ impl MenuBuilder {
                                 objc::CGRect {
                                     x: 0.0,
                                     y: 0.0,
-                                    w: col.w,
+                                    w,
                                     h: layout::HEADER_HEIGHT,
                                 },
                                 FONT_SIZE,
@@ -866,7 +934,8 @@ impl MenuBuilder {
                         call1(item, sel("setAction:"), sel("noop:") as Id);
                     }
                     Row::App { idx, text } => {
-                        if let Some(app) = snap.apps.get(*idx) {
+                        let app = snap.apps.get(*idx);
+                        if let Some(app) = app {
                             if app.main_pid > 1 && self.target_responds {
                                 let (submenu, top_items, item_texts) = self.build_submenu(app);
                                 call1(item, sel("setSubmenu:"), submenu);
@@ -884,7 +953,8 @@ impl MenuBuilder {
                                 });
                             }
                         }
-                        objc::set_monospace_title(item, text, FONT_SIZE);
+                        let icon = app.and_then(|a| app_icon(a, &snap.settings));
+                        objc::set_app_title(item, text, FONT_SIZE, icon);
                         call1(item, sel("setTarget:"), self.target);
                         call1(item, sel("setAction:"), sel("noop:") as Id);
                     }
@@ -919,12 +989,21 @@ impl MenuBuilder {
                 add_item(menu, item);
                 items.push(item);
                 last_texts.push(shown);
+                last_icon_paths.push(
+                    match row {
+                        Row::App { idx, .. } => snap.apps.get(*idx),
+                        _ => None,
+                    }
+                    .map(|a| crate::appmeta::icon_key(&a.icon_path, &snap.settings))
+                    .unwrap_or_default(),
+                );
                 submenus.push(sub_state);
             }
             self.menu = Some(menu);
             crate::set_main_menu_ptr(menu as usize);
             self.items = items;
             self.last_texts = last_texts;
+            self.last_icon_paths = last_icon_paths;
             self.header_labels = header_labels;
             self.submenus = submenus;
             self.settings_items = settings_state;
@@ -952,6 +1031,9 @@ impl MenuBuilder {
         }
         if self.last_texts.len() != self.items.len() {
             self.last_texts.resize(self.items.len(), String::new());
+        }
+        if self.last_icon_paths.len() != self.items.len() {
+            self.last_icon_paths.resize(self.items.len(), String::new());
         }
         let rows = snap.render_rows();
         let lang = snap.settings.lang;
@@ -982,16 +1064,33 @@ impl MenuBuilder {
                     let current = snap
                         .apps
                         .get(*app_idx)
-                        .map(|app| (app.name.as_str(), app.main_pid));
+                        .map(|app| (app.name.as_str(), app.main_pid, app.icon_path.as_str()));
                     let cached = self
                         .submenus
                         .get(idx)
                         .and_then(|s| s.as_ref())
                         .map(|s| (s.app.as_str(), s.main_pid));
-                    if allow_submenu_rebuild || cached.is_none() || current == cached {
-                        if self.text_changed(idx, text) {
-                            objc::set_monospace_title(item, text, FONT_SIZE);
+                    if allow_submenu_rebuild
+                        || cached.is_none()
+                        || current.map(|(name, pid, _)| (name, pid)) == cached
+                    {
+                        let icon_key = current
+                            .map(|(_, _, path)| crate::appmeta::icon_key(path, &snap.settings))
+                            .unwrap_or_default();
+                        if self.text_changed(idx, text)
+                            || self.last_icon_paths.get(idx).map(String::as_str)
+                                != Some(icon_key.as_str())
+                        {
+                            let icon = snap
+                                .apps
+                                .get(*app_idx)
+                                .and_then(|a| app_icon(a, &snap.settings));
+                            objc::set_app_title(item, text, FONT_SIZE, icon);
                             self.set_last_text(idx, text);
+                            if let Some(slot) = self.last_icon_paths.get_mut(idx) {
+                                slot.clear();
+                                slot.push_str(&icon_key);
+                            }
                         }
                         match snap.apps.get(*app_idx) {
                             Some(app) => self.sync_submenu(idx, item, app, allow_submenu_rebuild),

@@ -3,6 +3,7 @@
 // 纯 C API + AppKit FFI，零 Objective-C 类注册（target 类除外），零 GCD，零 crate 依赖。
 
 mod alert;
+mod appmeta;
 mod autostart;
 mod battery;
 mod config;
@@ -370,7 +371,7 @@ fn top_app_by(
                 .partial_cmp(&metric(b))
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
-        .map(|a| (a.name.as_str(), metric(a)));
+        .map(|a| (a.display_or_name(), metric(a)));
     let sys = snap.system.as_ref().map(metric).unwrap_or(0.0);
     match top {
         Some((name, v)) if v >= sys && v > 0.0 => name.to_string(),
@@ -390,7 +391,7 @@ fn top_app_by(
 fn app_details_with_path(app: &sampler::AppStat, main_path: &str) -> String {
     let mut out = format!(
         "{}  CPU {:.1}%  Mem {}  Proc {}p  Net {}  Disk {}",
-        app.name,
+        app.display_or_name(),
         app.cpu,
         sampler::human_mem(app.mem_kb),
         app.count,
@@ -698,6 +699,8 @@ mod tests {
     fn app_details_formats_summary_tops_and_pid() {
         let app = sampler::AppStat {
             name: "Chrome".to_string(),
+            display_name: "Chrome".to_string(),
+            icon_path: String::new(),
             cpu: 12.34,
             mem_kb: 1024 * 1024 * 2,
             count: 5,

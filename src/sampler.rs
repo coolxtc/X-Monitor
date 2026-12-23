@@ -148,22 +148,40 @@ pub struct ProcMeta {
     ppid: i32,
     app: String,
     comm: String,
+    bundle: String, // 所属 .app bundle 完整路径；用于本地化名与图标
     resolved: bool, // ppid 与可执行路径均已解析成功；false 时每轮采样重试
 }
 
 // 解析进程元数据：ppid 获取成功且路径非空才算解析成功（否则不参与 main_pids，下轮重试）
 fn parse_proc_meta(ppid: Option<i32>, path: &str) -> ProcMeta {
     let comm = path.rsplit('/').next().unwrap_or("").to_string();
-    let app = Aggregator::app_from_path(path).unwrap_or_else(|| SYSTEM_APP.to_string());
+    let bundle = Aggregator::bundle_from_path(path)
+        .unwrap_or_default()
+        .to_string();
+    let app = crate::appmeta::bundle_stem(&bundle);
     ProcMeta {
         ppid: ppid.unwrap_or(0),
-        app,
+        app: if app.is_empty() {
+            SYSTEM_APP.to_string()
+        } else {
+            app
+        },
         comm,
+        bundle,
         resolved: ppid.is_some() && !path.is_empty(),
     }
 }
 
 impl AppStat {
+    // 界面显示名；无本地化名时回退稳定内部名
+    pub fn display_or_name(&self) -> &str {
+        if self.display_name.is_empty() {
+            &self.name
+        } else {
+            &self.display_name
+        }
+    }
+
     // 网络读写速率（B/s）
     pub fn net_rate(&self) -> f64 {
         self.net_in + self.net_out
@@ -175,7 +193,9 @@ impl AppStat {
 }
 
 pub struct AppStat {
-    pub name: String,
+    pub name: String,         // 内部聚合名（bundle 名，不随语言变化，用作身份标识）
+    pub display_name: String, // 按界面语言解析的显示名（中文优先取本地化名）
+    pub icon_path: String,    // 所属 .app bundle 路径；空表示无图标
     pub cpu: f64,
     pub mem_kb: u64,
     pub count: usize,
@@ -198,9 +218,16 @@ pub struct PeakInfo {
 const PEAK_WINDOW: Duration = Duration::from_secs(60);
 const PEAK_MIN_CPU: f64 = 1.0;
 
-// 采样帧滚动窗口：每帧记录当轮全部 app 的 (name, cpu)
+// 峰值窗口内的单条记录：内部名 + bundle 路径 + CPU%，显示名在输出时按语言解析
+struct PeakSample {
+    name: String,
+    icon_path: String,
+    cpu: f64,
+}
+
+// 采样帧滚动窗口：每帧记录当轮全部 app 的峰值样本
 struct PeakWindow {
-    samples: VecDeque<(Instant, Vec<(String, f64)>)>,
+    samples: VecDeque<(Instant, Vec<PeakSample>)>,
 }
 
 impl PeakWindow {
@@ -211,8 +238,16 @@ impl PeakWindow {
     }
 
     // 记录当前帧并淘汰超出窗口的旧帧，返回窗口内历史最高的 app
-    fn record(&mut self, now: Instant, apps: &[AppStat]) -> Option<PeakInfo> {
-        let frame: Vec<(String, f64)> = apps.iter().map(|a| (a.name.clone(), a.cpu)).collect();
+    // 帧内只存内部名与 bundle 路径，输出时按当前语言解析，避免语言切换后残留旧语言名称
+    fn record(&mut self, now: Instant, apps: &[AppStat], lang: Lang) -> Option<PeakInfo> {
+        let frame: Vec<PeakSample> = apps
+            .iter()
+            .map(|a| PeakSample {
+                name: a.name.clone(),
+                icon_path: a.icon_path.clone(),
+                cpu: a.cpu,
+            })
+            .collect();
         self.samples.push_back((now, frame));
         // 用 saturating_duration_since 避免时钟回拨/异常时 Instant 减法 panic
         while let Some((t, _)) = self.samples.front() {
@@ -223,26 +258,22 @@ impl PeakWindow {
             }
         }
         // 窗口内逐帧逐 app 取历史最大 CPU，再取全局最高者
-        let mut best: Option<PeakInfo> = None;
+        let mut best: Option<&PeakSample> = None;
         for (_, frame) in &self.samples {
-            for (name, cpu) in frame {
-                if !cpu.is_finite() {
+            for sample in frame {
+                if !sample.cpu.is_finite() {
                     continue;
                 }
-                let better = match &best {
-                    Some(b) => *cpu > b.cpu,
-                    None => true,
-                };
-                if better {
-                    best = Some(PeakInfo {
-                        name: name.clone(),
-                        cpu: *cpu,
-                    });
+                if best.is_none_or(|b| sample.cpu > b.cpu) {
+                    best = Some(sample);
                 }
             }
         }
         match best {
-            Some(p) if p.cpu >= PEAK_MIN_CPU => Some(p),
+            Some(p) if p.cpu >= PEAK_MIN_CPU => Some(PeakInfo {
+                name: crate::appmeta::display_name(&p.icon_path, lang, &p.name),
+                cpu: p.cpu,
+            }),
             _ => None,
         }
     }
@@ -414,14 +445,16 @@ impl Aggregator {
         })
     }
 
-    fn app_from_path(path: &str) -> Option<String> {
-        let parts: Vec<&str> = path.split('/').collect();
-        for (i, part) in parts.iter().enumerate() {
-            if part.ends_with(".app") && i + 1 < parts.len() {
-                let name = &part[..part.len() - 4];
-                let base = name.find(" Helper").map(|idx| &name[..idx]).unwrap_or(name);
-                return Some(base.to_string());
+    // 返回可执行文件路径所属的 .app bundle 完整路径；末尾段是 .app 本身不算应用
+    fn bundle_from_path(path: &str) -> Option<&str> {
+        let mut end = path.len();
+        let mut first = true;
+        for part in path.split('/').filter(|p| !p.is_empty()).rev() {
+            if !first && part.ends_with(".app") {
+                return path.get(..end);
             }
+            first = false;
+            end = end.checked_sub(part.len() + 1)?;
         }
         None
     }
@@ -503,17 +536,19 @@ impl Aggregator {
 
         // 一次遍历建 app → 最小主进程 pid 映射（解析成功且 ppid==1 中取最小，不拿 helper 顶替），
         // 避免每个新 app 分组时都全量扫一遍 meta
-        let mut main_pids: HashMap<&str, i32> = HashMap::new();
+        // value 为 (主进程 PID, bundle 路径)，图标取主进程所属 bundle
+        let mut main_pids: HashMap<&str, (i32, &str)> = HashMap::new();
         for (&pid, m) in &self.meta {
             if m.resolved && m.ppid == 1 {
                 main_pids
                     .entry(m.app.as_str())
-                    .and_modify(|p| {
+                    .and_modify(|(p, b)| {
                         if pid < *p {
                             *p = pid;
+                            *b = m.bundle.as_str();
                         }
                     })
-                    .or_insert(pid);
+                    .or_insert((pid, m.bundle.as_str()));
             }
         }
 
@@ -527,10 +562,12 @@ impl Aggregator {
         for (&pid, &(cpu_ns, mem_kb, io_read, io_write)) in &samples {
             let app = self.resolve_app_with(pid, &mut scratch);
             let g = groups.entry(app.clone()).or_insert_with(|| {
-                let main_pid = main_pids.get(app.as_str()).copied().unwrap_or(0);
+                let (main_pid, bundle) = main_pids.get(app.as_str()).copied().unwrap_or((0, ""));
                 GroupAcc {
                     stat: AppStat {
                         name: app,
+                        display_name: String::new(),
+                        icon_path: bundle.to_string(),
                         cpu: 0.0,
                         mem_kb: 0,
                         count: 0,
@@ -544,6 +581,18 @@ impl Aggregator {
                     tops: Vec::new(),
                 }
             });
+            // 主进程未解析时优先采用非 Helper 子 app 的 bundle，避免名称/图标取自 Helper.app
+            if g.stat.icon_path.is_empty() || crate::appmeta::is_helper_bundle(&g.stat.icon_path) {
+                if let Some(m) = self.meta.get(&pid) {
+                    let candidate = &m.bundle;
+                    if !candidate.is_empty()
+                        && (g.stat.icon_path.is_empty()
+                            || !crate::appmeta::is_helper_bundle(candidate))
+                    {
+                        g.stat.icon_path = candidate.clone();
+                    }
+                }
+            }
             g.stat.mem_kb += mem_kb;
             g.stat.count += 1;
             let mut cpu = 0.0;
@@ -589,6 +638,7 @@ impl Aggregator {
         }
 
         // tops 排序截断后再查 meta 取 comm，避免每个 pid 每轮都 clone 一次
+        let lang = config::settings().lang;
         let mut ranked: Vec<AppStat> = Vec::with_capacity(groups.len());
         for (_, mut g) in groups {
             g.tops
@@ -606,6 +656,8 @@ impl Aggregator {
                     (cpu, mem_kb, pid, comm)
                 })
                 .collect();
+            g.stat.display_name =
+                crate::appmeta::display_name(&g.stat.icon_path, lang, &g.stat.name);
             ranked.push(g.stat);
         }
         sort_apps(&mut ranked);
@@ -615,7 +667,7 @@ impl Aggregator {
             .map(|i| ranked.remove(i));
         // 峰值窗口在 system 移出之后记录，避免「系统/后台」挤占应用峰值
         let peak = if has_cpu {
-            self.peak.record(now, &ranked)
+            self.peak.record(now, &ranked, lang)
         } else {
             None
         };
@@ -682,7 +734,9 @@ impl Snapshot {
                 }
                 let idx = self.title_idx % top.len().max(1);
                 match top.get(idx) {
-                    Some(a) => objc::fit_status_name(&a.name, &format!(" {:.0}%", a.cpu)),
+                    Some(a) => {
+                        objc::fit_status_name(a.display_or_name(), &format!(" {:.0}%", a.cpu))
+                    }
                     None => ("0%".to_string(), objc::fit_font_size("0%")),
                 }
             }
@@ -715,16 +769,16 @@ impl Snapshot {
         }
     }
 
-    // 状态栏悬停提示：第一行整机 CPU + 内存摘要，第二行当前最高应用 + 1 分钟峰值应用
+    // 状态栏悬停提示：标题 + 每个指标独占一行（CPU / 内存 / 最高应用 / 1 分钟峰值）
     pub fn tooltip_text(&self) -> String {
         let lang = self.settings.lang;
         if !self.has_cpu {
             return format!("X-Monitor · {}", tr(lang, Msg::Sampling));
         }
         let level = meminfo::level_name(self.mem.pressure_state, self.mem.pressure_free, lang);
-        let line1 = format!(
-            "X-Monitor · CPU {:.1}% · {} {:.1}/{:.1}G ({})",
-            self.sys_cpu,
+        let line_cpu = format!("CPU {:.1}%", self.sys_cpu);
+        let line_mem = format!(
+            "{} {:.1}/{:.1}G ({})",
             tr(lang, Msg::MemShort),
             self.mem.used_gb,
             self.mem.physical_gb,
@@ -736,21 +790,22 @@ impl Snapshot {
                 .partial_cmp(&b.cpu)
                 .unwrap_or(std::cmp::Ordering::Equal)
         }) {
-            Some(a) => format!("{} {:.1}%", a.name, a.cpu),
+            Some(a) => format!("{} {:.1}%", a.display_or_name(), a.cpu),
             None => "-".to_string(),
         };
         let peak_str = match &self.peak {
             Some(p) => format!("{} {:.1}%", p.name, p.cpu),
             None => "-".to_string(),
         };
-        let line2 = format!(
-            "{}: {} · {}: {}",
+        format!(
+            "X-Monitor\n{}\n{}\n{}: {}\n{}: {}",
+            line_cpu,
+            line_mem,
             tr(lang, Msg::TopApp),
             top_str,
             tr(lang, Msg::PeakLabel),
             peak_str
-        );
-        format!("{}\n{}", line1, line2)
+        )
     }
 
     // 仅测试引用：返回状态栏文本（界面走 title_size 同时拿字号）
@@ -777,7 +832,7 @@ impl Snapshot {
                     let text = format!(
                         "{}\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
                         mini_bar(a.cpu / scale),
-                        truncate(&a.name, NAME_W),
+                        truncate(a.display_or_name(), NAME_W),
                         a.cpu,
                         human_mem(a.mem_kb),
                         a.count,
@@ -890,9 +945,8 @@ impl Snapshot {
     }
 }
 
-const NAME_W: usize = 24; // 按显示宽度：面板加宽后可显示更长名字
-                          // 峰值行应用名显示格数：中文标签 10 格 + 空格 + 13 格 = 24 格，不超过名称列约 26 格
-const PEAK_NAME_W: usize = 13;
+const NAME_W: usize = 21; // 名称列（193pt）扣除图标与间距（24pt）后的显示宽度
+const PEAK_NAME_W: usize = 13; // 峰值行应用名显示格数：中文标签 10 格 + 空格 + 13 格 = 24 格
 
 fn char_width(c: char) -> usize {
     let u = c as u32;
@@ -987,20 +1041,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_from_path_handles_bundle_and_helper() {
+    fn bundle_from_path_handles_bundle_and_helper() {
         assert_eq!(
-            Aggregator::app_from_path("/Applications/Safari.app/Contents/MacOS/Safari"),
-            Some("Safari".to_string())
+            Aggregator::bundle_from_path("/Applications/Safari.app/Contents/MacOS/Safari"),
+            Some("/Applications/Safari.app")
         );
         assert_eq!(
-            Aggregator::app_from_path(
+            Aggregator::bundle_from_path(
                 "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)"
             ),
-            Some("Google Chrome".to_string())
+            Some("/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper (Renderer).app")
         );
-        assert_eq!(Aggregator::app_from_path("/usr/sbin/syslogd"), None);
+        assert_eq!(Aggregator::bundle_from_path("/usr/sbin/syslogd"), None);
         // 末尾段是 .app 本身（无下级路径）不算应用
-        assert_eq!(Aggregator::app_from_path("/Applications/Foo.app"), None);
+        assert_eq!(Aggregator::bundle_from_path("/Applications/Foo.app"), None);
     }
 
     #[test]
@@ -1010,6 +1064,7 @@ mod tests {
             ppid,
             app: app.to_string(),
             comm: String::new(),
+            bundle: String::new(),
             resolved: true,
         };
         agg.meta.insert(200, meta(1, "WorkBuddy"));
@@ -1160,6 +1215,8 @@ mod tests {
     ) -> AppStat {
         AppStat {
             name: name.to_string(),
+            display_name: name.to_string(),
+            icon_path: String::new(),
             cpu,
             mem_kb,
             count,
@@ -1202,6 +1259,8 @@ mod tests {
             settings: config::Settings {
                 show_battery: true,
                 show_storage: true,
+                show_app_icons: true,
+                icon_style: config::IconStyle::Color,
                 lang: Lang::Zh,
                 status_mode: config::StatusMode::Rotate,
                 alert_enabled: false,
@@ -1495,7 +1554,11 @@ mod tests {
         let mut w = PeakWindow::new();
         let t0 = Instant::now();
         // 第一帧 Safari 冲到 60%，第二帧回落；窗口内仍应保留 Safari 60%
-        let r1 = w.record(t0, &peak_frame(&[("Safari", 60.0), ("Chrome", 5.0)]));
+        let r1 = w.record(
+            t0,
+            &peak_frame(&[("Safari", 60.0), ("Chrome", 5.0)]),
+            Lang::Zh,
+        );
         assert_eq!(
             r1,
             Some(PeakInfo {
@@ -1506,6 +1569,7 @@ mod tests {
         let r2 = w.record(
             t0 + Duration::from_secs(10),
             &peak_frame(&[("Safari", 10.0), ("Chrome", 30.0)]),
+            Lang::Zh,
         );
         assert_eq!(
             r2,
@@ -1518,6 +1582,7 @@ mod tests {
         let r3 = w.record(
             t0 + Duration::from_secs(20),
             &peak_frame(&[("Safari", 1.0), ("Chrome", 80.0)]),
+            Lang::Zh,
         );
         assert_eq!(
             r3,
@@ -1528,7 +1593,7 @@ mod tests {
         );
         // 推到 81s：t0 / +10s / +20s 三帧距 now 都超过 60s 被淘汰，只剩当前帧
         let t_late = t0 + Duration::from_secs(81);
-        let r4 = w.record(t_late, &peak_frame(&[("Safari", 20.0)]));
+        let r4 = w.record(t_late, &peak_frame(&[("Safari", 20.0)]), Lang::Zh);
         assert_eq!(
             r4,
             Some(PeakInfo {
@@ -1541,6 +1606,7 @@ mod tests {
         let r5 = w.record(
             t_late + Duration::from_secs(61),
             &peak_frame(&[("Safari", 0.5)]),
+            Lang::Zh,
         );
         assert_eq!(r5, None);
         assert_eq!(w.samples.len(), 1);
@@ -1551,12 +1617,19 @@ mod tests {
         let t0 = Instant::now();
         // 全部低于 1% 返回 None
         let mut w = PeakWindow::new();
-        assert_eq!(w.record(t0, &peak_frame(&[("A", 0.9), ("B", 0.5)])), None);
+        assert_eq!(
+            w.record(t0, &peak_frame(&[("A", 0.9), ("B", 0.5)]), Lang::Zh),
+            None
+        );
         // 空 app 列表返回 None，仍记入一帧保证窗口推进
-        assert_eq!(w.record(t0 + Duration::from_secs(1), &[]), None);
+        assert_eq!(w.record(t0 + Duration::from_secs(1), &[], Lang::Zh), None);
         // 恰好等于 1% 视为达到阈值
         assert_eq!(
-            w.record(t0 + Duration::from_secs(2), &peak_frame(&[("A", 1.0)])),
+            w.record(
+                t0 + Duration::from_secs(2),
+                &peak_frame(&[("A", 1.0)]),
+                Lang::Zh
+            ),
             Some(PeakInfo {
                 name: "A".to_string(),
                 cpu: 1.0
@@ -1564,7 +1637,7 @@ mod tests {
         );
         // 全新窗口直接喂空列表也返回 None
         let mut empty = PeakWindow::new();
-        assert_eq!(empty.record(t0, &[]), None);
+        assert_eq!(empty.record(t0, &[], Lang::Zh), None);
     }
 
     #[test]
@@ -1689,18 +1762,17 @@ mod tests {
             cpu: 88.8,
         });
         let zh = snap.tooltip_text();
-        assert!(zh.contains("CPU 43.7%"));
-        assert!(zh.contains("内存 12.0/16.0G (正常)"));
-        assert!(zh.contains("最高: Chrome 42.5%"));
-        assert!(zh.contains("1 分钟峰值: Safari 88.8%"));
-        assert_eq!(zh.lines().count(), 2);
+        assert_eq!(
+            zh,
+            "X-Monitor\nCPU 43.7%\n内存 12.0/16.0G (正常)\n最高: Chrome 42.5%\n1 分钟峰值: Safari 88.8%"
+        );
 
         snap.settings.lang = Lang::En;
         let en = snap.tooltip_text();
-        assert!(en.contains("CPU 43.7%"));
-        assert!(en.contains("Mem 12.0/16.0G (Normal)"));
-        assert!(en.contains("Top: Chrome 42.5%"));
-        assert!(en.contains("1m Peak: Safari 88.8%"));
+        assert_eq!(
+            en,
+            "X-Monitor\nCPU 43.7%\nMem 12.0/16.0G (Normal)\nTop: Chrome 42.5%\n1m Peak: Safari 88.8%"
+        );
 
         // 无峰值时显示 "-"
         snap.peak = None;
@@ -1710,5 +1782,48 @@ mod tests {
         assert_eq!(snap.tooltip_text(), "X-Monitor · Sampling…");
         snap.settings.lang = Lang::Zh;
         assert_eq!(snap.tooltip_text(), "X-Monitor · 采集中…");
+    }
+
+    #[test]
+    fn display_or_name_falls_back_to_internal_name() {
+        let mut app = sample_app("WeType", 1.0, 0, 1, 0.0, 0.0);
+        assert_eq!(app.display_or_name(), "WeType");
+        app.display_name = "微信输入法".to_string();
+        assert_eq!(app.display_or_name(), "微信输入法");
+    }
+
+    #[test]
+    fn peak_window_resolves_display_name_with_current_language() {
+        let root = std::env::temp_dir().join(format!("xmon-peak-lang-{}", std::process::id()));
+        for (lproj, name) in [("zh-Hans", "测试应用"), ("en", "TestApp")] {
+            let dir = root
+                .join("Contents/Resources")
+                .join(format!("{lproj}.lproj"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("InfoPlist.strings"),
+                format!("{{\n  CFBundleDisplayName = \"{name}\";\n}}\n"),
+            )
+            .unwrap();
+        }
+        let mut app = sample_app("TestApp", 42.0, 0, 1, 0.0, 0.0);
+        app.icon_path = root.to_string_lossy().to_string();
+        let mut w = PeakWindow::new();
+        let now = Instant::now();
+        assert_eq!(
+            w.record(now, std::slice::from_ref(&app), Lang::Zh),
+            Some(PeakInfo {
+                name: "测试应用".to_string(),
+                cpu: 42.0
+            })
+        );
+        assert_eq!(
+            w.record(now, std::slice::from_ref(&app), Lang::En),
+            Some(PeakInfo {
+                name: "TestApp".to_string(),
+                cpu: 42.0
+            })
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -703,6 +703,80 @@ fn set_title_with_attrs(item: Id, text: &str, attrs: Id) {
     release(attr_str);
 }
 
+// 图标预处理（裁掉自带阴影 + 统一圆角，mono 时去饱和），返回 +1 NSImage；由 gray_shim.m 处理 ObjC ABI
+extern "C" {
+    fn xm_prepare_icon(image: Id, size: f64, mono: i32) -> Id;
+}
+
+pub fn prepare_icon(image: Id, size: f64, mono: bool) -> Option<Id> {
+    let p = unsafe { xm_prepare_icon(image, size, if mono { 1 } else { 0 }) };
+    if p.is_null() {
+        None
+    } else {
+        Some(p)
+    }
+}
+
+// 应用行：在名称列前插入应用图标（NSTextAttachment），后续列的 tabStops 保持不变
+pub fn set_app_title(item: Id, text: &str, size: f64, icon: Option<Id>) {
+    let _pool = AutoreleasePool::new();
+    let attrs = cached_attrs(&TABLE_ATTRS, &layout::TABLE_TABS, size);
+    let attr_str = call2(
+        call0(class_c(c"NSMutableAttributedString"), sel_c(c"alloc")),
+        sel_c(c"initWithString:attributes:"),
+        str_to_ns(text),
+        attrs,
+    ); // +1
+    if let Some(icon) = icon {
+        // 名称列位于第一个 \t 之后；NSMutableAttributedString 的索引按 UTF-16 计
+        // 前面的进度条含多字节字符（如 ▰），不能直接拿 UTF-8 字节偏移
+        if let Some(pos) = text.find('\t') {
+            let insert_at = text[..pos].encode_utf16().count() as u64 + 1;
+            let attachment = call0(class("NSTextAttachment"), sel("new")); // autoreleased
+            call1(attachment, sel("setImage:"), icon);
+            let icon_str = call1(
+                class("NSAttributedString"),
+                sel("attributedStringWithAttachment:"),
+                attachment,
+            );
+            let gap_str = call2(
+                call0(class_c(c"NSAttributedString"), sel_c(c"alloc")),
+                sel_c(c"initWithString:attributes:"),
+                str_to_ns(" "),
+                attrs,
+            ); // +1
+            let prefix = call0(class_c(c"NSMutableAttributedString"), sel_c(c"new")); // +1
+            call1(prefix, sel("appendAttributedString:"), icon_str);
+            call1(prefix, sel("appendAttributedString:"), gap_str);
+            release(gap_str);
+            // 附件默认以基线为底边，16pt 图标相对 13pt 文字偏高；下移 3pt 与文字视觉居中
+            let baseline: Id = unsafe { NSBaselineOffsetAttributeName };
+            add_attr(
+                prefix,
+                baseline,
+                call1f(class("NSNumber"), sel("numberWithDouble:"), -3.0),
+                NSRange {
+                    location: 0,
+                    length: 1,
+                },
+            );
+            type InsertFn = unsafe extern "C" fn(Id, Sel, Id, u64);
+            let insert: InsertFn = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            unsafe {
+                insert(
+                    attr_str,
+                    sel("insertAttributedString:atIndex:"),
+                    prefix,
+                    insert_at,
+                );
+            }
+            release(prefix);
+        }
+    }
+    call1(item, sel_c(c"setAttributedTitle:"), attr_str);
+    release(attr_str);
+}
+
 // initWithFrame: 传 CGRect 按值（非指针），返回 +1 对象
 pub fn init_with_frame(receiver: Id, selector: Sel, frame: CGRect) -> Id {
     type F = unsafe extern "C" fn(Id, Sel, CGRect) -> Id;
@@ -844,6 +918,57 @@ mod tests {
             Some(" Safari 12%")
         );
         release(btn);
+    }
+
+    #[test]
+    fn set_app_title_embeds_attachment() {
+        let _app = call0(class("NSApplication"), sel("sharedApplication"));
+        let text = "▰▰▰▰▰\tActivity Monitor\t12.3%\t100M\t2p\t-\t-";
+        let item = new_menu_item(text);
+        let icon = crate::appmeta::icon_for_bundle(
+            "/System/Applications/Utilities/Activity Monitor.app",
+            crate::config::IconStyle::Color,
+        );
+        set_app_title(item, text, 13.0, icon);
+        let att = call0(item, sel("attributedTitle"));
+        assert!(!att.is_null());
+        let s = ns_to_string(call0(att, sel("string"))).unwrap_or_default();
+        if icon.is_some() {
+            assert!(
+                s.contains("\t\u{FFFC} Activity Monitor\t12.3%"),
+                "got: {s:?}"
+            );
+        } else {
+            assert_eq!(s, text);
+        }
+        release(item);
+    }
+
+    #[test]
+    fn prepare_icon_returns_scaled_image() {
+        let _app = call0(class("NSApplication"), sel("sharedApplication"));
+        let raw = call1(
+            call0(class("NSWorkspace"), sel("sharedWorkspace")),
+            sel("iconForFile:"),
+            str_to_ns("/System/Applications/Utilities/Activity Monitor.app"),
+        );
+        if raw.is_null() {
+            return;
+        }
+        for mono in [false, true] {
+            let Some(icon) = prepare_icon(raw, 16.0, mono) else {
+                panic!("icon preparation failed (mono={mono})");
+            };
+            #[repr(C)]
+            struct NSSize {
+                w: f64,
+                h: f64,
+            }
+            let size: NSSize =
+                msg_send!(unsafe extern "C" fn(Id, Sel) -> NSSize, icon, sel("size"));
+            assert_eq!((size.w, size.h), (16.0, 16.0));
+            release(icon);
+        }
     }
 
     #[test]

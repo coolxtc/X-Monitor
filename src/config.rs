@@ -44,10 +44,36 @@ impl StatusMode {
     }
 }
 
+// 应用图标色调：彩色 / 黑白（去饱和灰度）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconStyle {
+    Color,
+    Mono,
+}
+
+impl IconStyle {
+    pub fn as_name(self) -> &'static str {
+        match self {
+            IconStyle::Color => "color",
+            IconStyle::Mono => "mono",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "color" => Some(IconStyle::Color),
+            "mono" => Some(IconStyle::Mono),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Settings {
     pub show_battery: bool,
     pub show_storage: bool,
+    pub show_app_icons: bool,
+    pub icon_style: IconStyle,
     pub lang: Lang,
     pub status_mode: StatusMode,
     pub alert_enabled: bool,
@@ -88,6 +114,10 @@ fn parse_settings(get: &dyn Fn(&str) -> Option<String>) -> Settings {
     Settings {
         show_battery: parse_bool(get("XMonShowBattery").as_deref(), true),
         show_storage: parse_bool(get("XMonShowStorage").as_deref(), true),
+        show_app_icons: parse_bool(get("XMonShowAppIcons").as_deref(), true),
+        icon_style: get("XMonIconStyle")
+            .and_then(|s| IconStyle::from_name(&s))
+            .unwrap_or(IconStyle::Color),
         lang: get("XMonLang")
             .and_then(|s| Lang::from_name(&s))
             .unwrap_or(Lang::En),
@@ -124,6 +154,12 @@ fn update(f: impl FnOnce(&mut Settings)) -> Settings {
     if s.show_storage != before.show_storage {
         objc::defaults_set_string("XMonShowStorage", if s.show_storage { "1" } else { "0" });
     }
+    if s.show_app_icons != before.show_app_icons {
+        objc::defaults_set_string("XMonShowAppIcons", if s.show_app_icons { "1" } else { "0" });
+    }
+    if s.icon_style != before.icon_style {
+        objc::defaults_set_string("XMonIconStyle", s.icon_style.as_name());
+    }
     if s.lang != before.lang {
         objc::defaults_set_string("XMonLang", s.lang.as_name());
     }
@@ -154,6 +190,14 @@ pub fn set_show_battery(v: bool) -> Settings {
 
 pub fn set_show_storage(v: bool) -> Settings {
     update(|s| s.show_storage = v)
+}
+
+pub fn set_show_app_icons(v: bool) -> Settings {
+    update(|s| s.show_app_icons = v)
+}
+
+pub fn set_icon_style(style: IconStyle) -> Settings {
+    update(|s| s.icon_style = style)
 }
 
 pub fn set_lang(lang: Lang) -> Settings {
@@ -292,6 +336,8 @@ mod tests {
         let s = parse(&[]);
         assert!(s.show_battery);
         assert!(s.show_storage);
+        assert!(s.show_app_icons);
+        assert_eq!(s.icon_style, IconStyle::Color);
         assert_eq!(s.lang, Lang::En);
         assert_eq!(s.status_mode, StatusMode::Rotate);
         assert!(!s.alert_enabled);
@@ -302,12 +348,16 @@ mod tests {
         let s = parse(&[
             ("XMonShowBattery", "0"),
             ("XMonShowStorage", "0"),
+            ("XMonShowAppIcons", "0"),
+            ("XMonIconStyle", "mono"),
             ("XMonLang", "zh"),
             ("XMonStatusMode", "cpu"),
             ("XMonAlert", "1"),
         ]);
         assert!(!s.show_battery);
         assert!(!s.show_storage);
+        assert!(!s.show_app_icons);
+        assert_eq!(s.icon_style, IconStyle::Mono);
         assert_eq!(s.lang, Lang::Zh);
         assert_eq!(s.status_mode, StatusMode::Cpu);
         assert!(s.alert_enabled);
@@ -324,9 +374,19 @@ mod tests {
         ]);
         assert!(s.show_battery);
         assert!(s.show_storage);
+        assert!(s.show_app_icons);
+        assert_eq!(s.icon_style, IconStyle::Color);
         assert_eq!(s.lang, Lang::En);
         assert_eq!(s.status_mode, StatusMode::Rotate);
         assert!(!s.alert_enabled);
+    }
+
+    #[test]
+    fn icon_style_names_roundtrip_for_persistence() {
+        for style in [IconStyle::Color, IconStyle::Mono] {
+            assert_eq!(IconStyle::from_name(style.as_name()), Some(style));
+        }
+        assert_eq!(IconStyle::from_name("bogus"), None);
     }
 
     #[test]

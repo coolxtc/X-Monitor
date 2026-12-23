@@ -21,6 +21,9 @@ pub const STATUS_SIDE_PAD: f64 = 0.5;
 // 表头容器尺寸（pt）与表头文字相对数据列的右移偏移
 pub const HEADER_WIDTH: f64 = 660.0;
 pub const HEADER_HEIGHT: f64 = 20.0;
+// 应用行名称前的图标尺寸（pt）与图标间距（等宽 13pt 空格约 7.8pt）
+pub const APP_ICON_SIZE: f64 = 16.0;
+pub const APP_ICON_GAP: f64 = 8.0;
 // 表头文字起点比数据列起点右移 11pt（COLUMNS[i].x == TABLE_TABS[i + 1] + HEADER_TEXT_OFFSET）
 pub const HEADER_TEXT_OFFSET: f64 = 11.0;
 
@@ -114,8 +117,8 @@ pub const COLUMNS: [Column; 6] = [
     Column {
         title: Msg::ColApp,
         sort: None,
-        x: TABLE_TABS[1] + HEADER_TEXT_OFFSET,
-        w: 193.0,
+        x: TABLE_TABS[1] + APP_ICON_SIZE + APP_ICON_GAP + HEADER_TEXT_OFFSET,
+        w: 193.0 - APP_ICON_SIZE - APP_ICON_GAP,
     },
     Column {
         title: Msg::ColCpu,
@@ -149,6 +152,16 @@ pub const COLUMNS: [Column; 6] = [
     },
 ];
 
+// 应用列表头位置随图标开关变化：开图标时右移 16+8pt 并等宽收窄，右边界不变
+pub fn app_column(show_app_icons: bool) -> (f64, f64) {
+    if show_app_icons {
+        (COLUMNS[0].x, COLUMNS[0].w)
+    } else {
+        let x = TABLE_TABS[1] + HEADER_TEXT_OFFSET;
+        (x, COLUMNS[0].x + COLUMNS[0].w - x)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +174,10 @@ mod tests {
             assert!(col.x + col.w <= HEADER_WIDTH, "col {} overflow", i);
             prev_end = col.x + col.w;
         }
+        let (x, w) = app_column(false);
+        assert_eq!(x, TABLE_TABS[1] + HEADER_TEXT_OFFSET);
+        assert_eq!(x + w, COLUMNS[0].x + COLUMNS[0].w);
+        assert!(x >= 0.0 && x + w <= HEADER_WIDTH);
     }
 
     #[test]
