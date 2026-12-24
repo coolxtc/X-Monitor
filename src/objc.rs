@@ -284,18 +284,12 @@ fn measure_at_size(text: &str, size: f64) -> f64 {
 // 按文本实测宽度在 [MIN, MAX] 内选字号：取能让整段文本放下的最大字号。
 // 短文本（五六个字符）长到 MAX 有效利用固定宽度；长文本逐步缩到 MIN 尽量多显示字；
 // 连 MIN 都放不下时返回 MIN，由 truncate_status_name_at 在 MIN 字号下截断加省略号。
-// 状态栏测量缓存：单条上次命中，文本/字号未变时跳过重复排版测量
+// 状态栏测量缓存：fit_font_size 单条上次命中；截断与轮播字号用有界多槽缓存，
+// 避免轮播模式下 A/B/C 应用轮流展示时单槽缓存每次切换都失效、反复触发 CoreText 测量
 static FIT_FONT_LAST: OnceLock<Mutex<Option<(String, f64)>>> = OnceLock::new();
-static TRUNC_STATUS_LAST: OnceLock<Mutex<Option<TruncCacheEntry>>> = OnceLock::new();
-
-// 状态栏截断单项缓存：输入 (name, suffix, size_bits) 命中时直接返回上次结果
-struct TruncCacheEntry {
-    name: String,
-    suffix: String,
-    size_bits: u64,
-    out: String,
-}
-static ROTATE_FONT_LAST: OnceLock<Mutex<Option<(String, f64)>>> = OnceLock::new();
+static TRUNC_STATUS_CACHE: OnceLock<Mutex<HashMap<String, (u64, String)>>> = OnceLock::new();
+const STATUS_CACHE_MAX: usize = 256;
+static ROTATE_FONT_CACHE: OnceLock<Mutex<HashMap<String, f64>>> = OnceLock::new();
 
 pub fn fit_font_size(text: &str, m: StatusMetrics) -> f64 {
     let cache = FIT_FONT_LAST.get_or_init(|| Mutex::new(None));
@@ -332,19 +326,25 @@ pub fn fit_font_size(text: &str, m: StatusMetrics) -> f64 {
 // + 「…」+ suffix。比例字体下不按字符格估算，避免窄字符浪费预算、宽字符溢出。
 pub fn truncate_status_name_at(name: &str, suffix: &str, size: f64, m: StatusMetrics) -> String {
     let size_bits = size.to_bits();
-    let cache = TRUNC_STATUS_LAST.get_or_init(|| Mutex::new(None));
-    if let Some(e) = cache.lock().unwrap_or_else(|err| err.into_inner()).as_ref() {
-        if e.name == name && e.suffix == suffix && e.size_bits == size_bits {
-            return e.out.clone();
+    let key = format!("{name}\u{0}{suffix}");
+    let cache = TRUNC_STATUS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((bits, out)) = cache
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(&key)
+    {
+        if *bits == size_bits {
+            return out.clone();
         }
     }
     let out = truncate_status_name_uncached(name, suffix, size, m);
-    *cache.lock().unwrap_or_else(|err| err.into_inner()) = Some(TruncCacheEntry {
-        name: name.to_string(),
-        suffix: suffix.to_string(),
-        size_bits,
-        out: out.clone(),
-    });
+    {
+        let mut guard = cache.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.len() >= STATUS_CACHE_MAX {
+            guard.clear();
+        }
+        guard.insert(key, (size_bits, out.clone()));
+    }
     out
 }
 
@@ -380,16 +380,22 @@ fn truncate_status_name_uncached(name: &str, suffix: &str, size: f64, m: StatusM
 // 按名字选整 pt 档位（11..=13），按最坏后缀「 100%」测宽，
 // 让该应用名顶满固定宽度；同一应用字号恒定，不受其他候选牵连。
 pub fn fit_rotation_font_size(names: &[&str], m: StatusMetrics) -> f64 {
-    // 实际调用只传当前展示项单个名字：命中同一名字缓存后跳过逐档字号测量
+    // 实际调用只传当前展示项单个名字：字号只取决于名字本身，按名字多槽缓存后整个轮播周期只测一次
     if names.len() == 1 {
-        let cache = ROTATE_FONT_LAST.get_or_init(|| Mutex::new(None));
-        if let Some((cached, size)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            if cached == names[0] {
-                return *size;
-            }
+        let cache = ROTATE_FONT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(size) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(names[0])
+        {
+            return *size;
         }
         let size = fit_rotation_font_size_uncached(names, m);
-        *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((names[0].to_string(), size));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= STATUS_CACHE_MAX {
+            guard.clear();
+        }
+        guard.insert(names[0].to_string(), size);
         return size;
     }
     fit_rotation_font_size_uncached(names, m)
@@ -414,7 +420,8 @@ fn fit_rotation_font_size_uncached(names: &[&str], m: StatusMetrics) -> f64 {
 
 // CALayer 对象（+1，进程生命周期内不释放）与当前呼吸周期
 static DOT_LAYER: OnceLock<usize> = OnceLock::new();
-static DOT_PERIOD: Mutex<f64> = Mutex::new(0.0);
+// 正值为当前动画周期；-1 表示尚未设置；0 为静态（关闭呼吸）哨兵，开启态周期恒 >=0.2
+static DOT_PERIOD: Mutex<f64> = Mutex::new(-1.0);
 // 上次设置到圆点的 CGColor（+1 持有，0 表示尚未设置）
 static LAST_DOT_COLOR: Mutex<usize> = Mutex::new(0);
 
@@ -452,7 +459,10 @@ pub fn setup_status_dot(button: Id) {
         return;
     }
     refresh_dot_color();
-    update_breath_period(crate::sysload::BREATH_PERIOD_SLOW);
+    update_breath(
+        crate::sysload::BREATH_PERIOD_SLOW,
+        crate::config::settings().dot_breath,
+    );
 }
 
 // 安装最小主菜单：仅提供「退出」的 Command+Q 键位。菜单栏应用无主菜单时需要它，
@@ -514,22 +524,46 @@ pub fn refresh_dot_color() {
     }
 }
 
-// 设置呼吸周期（秒，一亮一灭为一轮）：duration 半程 + autoreverses 做无限往返，
-// 缓入缓出时序函数让两端自然停顿（呼吸感）。周期变化 <0.12s 不重建动画：
-// 采样值小幅波动时不打断当前呼吸、不重置相位；负载明显变化才换节奏。
-pub fn update_breath_period(period: f64) {
+// 同步呼吸开关与周期（秒，一亮一灭为一轮）：duration 半程 + autoreverses 做无限往返，
+// 缓入缓出时序函数让两端自然停顿（呼吸感）。
+// enabled=false 时移除呼吸动画并固定 opacity=1.0（静态圆点不再驱动 WindowServer 逐帧合成重绘）。
+// 周期变化 <0.3s 不重建动画，只有开关切换或周期明显变化才 remove/add 动画并 flush。
+pub fn update_breath(period: f64, enabled: bool) {
     let Some(dot) = DOT_LAYER.get() else { return };
     let dot = *dot as Id;
     let period = period.max(0.2);
     {
         let mut guard = DOT_PERIOD.lock().unwrap_or_else(|e| e.into_inner());
-        if (*guard - period).abs() < 0.12 {
-            return;
+        if enabled {
+            // guard <= 0.0 表示未初始化或当前处于关闭态，必须重建，不套用周期差阈值
+            if *guard > 0.0 && (*guard - period).abs() < 0.3 {
+                return;
+            }
+            *guard = period;
+        } else {
+            if *guard == 0.0 {
+                return; // 已是静态圆点，跳过重复 remove + flush
+            }
+            *guard = 0.0;
         }
-        *guard = period;
     }
     let _pool = AutoreleasePool::new();
     let key = str_to_ns("breath");
+    if !enabled {
+        call0(class("CATransaction"), sel("begin"));
+        call1ll(class("CATransaction"), sel("setDisableActions:"), 1);
+        call1(dot, sel("removeAnimationForKey:"), key);
+        // setOpacity: 参数是 float，必须按 f32 传（f64 的低 32 位是 0 会把圆点变透明）
+        msg_send!(
+            unsafe extern "C" fn(Id, Sel, f32) -> (),
+            dot,
+            sel("setOpacity:"),
+            1.0f32
+        );
+        call0(class("CATransaction"), sel("commit"));
+        call0(class("CATransaction"), sel("flush"));
+        return;
+    }
     call1(dot, sel("removeAnimationForKey:"), key);
     let anim = call1(
         class("CABasicAnimation"),

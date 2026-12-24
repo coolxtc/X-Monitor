@@ -894,6 +894,7 @@ pub struct Aggregator {
     peak: PeakWindow,                              // 近 1 分钟峰值滚动窗口
     suspect_tracks: HashMap<String, SuspectTrack>, // 卡顿三态状态机 + 多窗口 EMA
     pids: Vec<i32>,                                // 跨轮复用的 pid 缓冲，避免每轮分配
+    samples: HashMap<i32, ProcSample>, // 跨轮复用的进程样本表，避免每轮分配/清零大哈希表与触发冷页缺页
 }
 
 impl Aggregator {
@@ -908,6 +909,7 @@ impl Aggregator {
             peak: PeakWindow::new(),
             suspect_tracks: HashMap::new(),
             pids: Vec::new(),
+            samples: HashMap::new(),
         }
     }
 
@@ -916,28 +918,28 @@ impl Aggregator {
         self.rot.advance(now, interval);
     }
 
-    // 复用传入缓冲填充当前 pid 列表：清空但不释放容量，每轮最多一次 resize
+    // 复用传入缓冲填充当前 pid 列表：稳态只调一次 proc_listallpids（原实现先空查长度再实取，每轮多一次 syscall）；
+    // 仅当返回条数填满整个缓冲（可能被截断）时才翻倍扩容重试
     fn fill_pids(buf: &mut Vec<i32>) {
-        buf.clear();
-        let size = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
-        if size <= 0 {
-            return;
-        }
-        let needed = size as usize + 64;
-        if buf.capacity() < needed {
-            buf.reserve(needed);
-        }
-        buf.resize(needed, 0);
-        let count = unsafe {
-            proc_listallpids(
-                buf.as_mut_ptr() as *mut c_void,
-                (buf.len() * std::mem::size_of::<i32>()) as i32,
-            )
-        };
-        if count <= 0 {
-            buf.clear();
-        } else {
-            buf.truncate(count as usize);
+        let mut target_cap = buf.capacity().max(1024);
+        loop {
+            buf.resize(target_cap, 0);
+            let count = unsafe {
+                proc_listallpids(
+                    buf.as_mut_ptr() as *mut c_void,
+                    (target_cap * std::mem::size_of::<i32>()) as i32,
+                )
+            };
+            if count <= 0 {
+                buf.clear();
+                return;
+            }
+            let n = count as usize;
+            if n < target_cap {
+                buf.truncate(n);
+                return;
+            }
+            target_cap *= 2;
         }
     }
 
@@ -986,21 +988,23 @@ impl Aggregator {
     // 仅测试用包装：采样主循环走复用 scratch 的 resolve_app_with
     #[cfg(test)]
     fn resolve_app(&self, pid: i32) -> String {
-        let mut seen = HashSet::new();
+        let mut seen = Vec::new();
         Self::resolve_app_with(&self.meta, pid, &mut seen).to_string()
     }
 
-    // 复用调用方传入的 scratch 集合，避免每 pid 每次采样都新建 HashSet；
+    // 复用调用方传入的 scratch 数组，避免每 pid 每次采样都新建集合；
+    // 父进程链通常只有 2~4 层，小 Vec 的 contains 线性扫比 HashSet 的哈希插入/查询便宜得多。
     // 只借用 meta 而非整个 Aggregator，使返回 &str 与采样中的 prev 更新互不冲突
     fn resolve_app_with<'a>(
         meta: &'a HashMap<i32, ProcMeta>,
         pid: i32,
-        seen: &mut HashSet<i32>,
+        seen: &mut Vec<i32>,
     ) -> &'a str {
         seen.clear();
         let mut current = pid;
         let mut app: Option<&str> = None;
-        while seen.insert(current) {
+        while !seen.contains(&current) {
+            seen.push(current);
             match meta.get(&current) {
                 Some(m) if m.app != SYSTEM_APP => {
                     app = Some(m.app.as_str());
@@ -1022,7 +1026,8 @@ impl Aggregator {
         let pid_count = pids.len();
         let now = Instant::now();
         let net = netinfo::read();
-        let mut samples: HashMap<i32, ProcSample> = HashMap::with_capacity(pid_count);
+        let mut samples = std::mem::take(&mut self.samples);
+        samples.clear();
         // 本轮 rusage 失败、沿用旧基线的 pid：不刷新 Prev，下轮按真实间隔求平均
         let mut carried: HashSet<i32> = HashSet::new();
 
@@ -1062,8 +1067,8 @@ impl Aggregator {
 
         // 卡顿分析辅助信号只服务非系统应用（evaluate_suspects 跳过系统/后台与 X-Monitor），
         // 因此仅对归因候选 pid 读取 TASKINFO/节流标志，省去约 700 个系统进程的重复 syscall
+        let mut scratch: Vec<i32> = Vec::new();
         if collect_task {
-            let mut scratch: HashSet<i32> = HashSet::new();
             let eligible: Vec<i32> = samples
                 .iter()
                 .filter(|(&pid, s)| {
@@ -1115,7 +1120,6 @@ impl Aggregator {
             stat: AppStat,
             tops: Vec<(f64, u64, i32)>,
         }
-        let mut scratch: HashSet<i32> = HashSet::new();
         let mut groups: HashMap<&str, GroupAcc> = HashMap::new();
         // 同 app 的兜底 bundle：(是否 Helper, 路径)，按元组序选非 Helper 且路径字典序最小者
         let mut fallback_bundles: HashMap<&str, (bool, &str)> = HashMap::new();
@@ -1146,7 +1150,7 @@ impl Aggregator {
                         mem_kb: 0,
                         count: 0,
                         main_pid,
-                        tops: Vec::new(),
+                        tops: Vec::with_capacity(TOPS_PER_APP),
                         io_rate: 0.0,
                         net_rate: 0.0,
                         pageins_delta: 0,
@@ -1199,18 +1203,20 @@ impl Aggregator {
             let mut csw_delta = 0u64;
             let mut threadnum_delta = 0i64;
             let mut numrunning = 0u64;
-            // 异常帧（睡眠唤醒/长停顿）不采信跨睡眠累计差，避免误报卡顿归因
+            // 与 CPU/IO 差分合并为同一次 self.prev 查询；异常帧（睡眠唤醒/长停顿）由外层 has_cpu 跳过
             if has_cpu {
-                if let (Some(t), Some(prev)) = (task, self.prev.get(&pid)) {
-                    numrunning = t.numrunning;
-                    if let Some(p) = prev.pageins {
-                        pageins_delta = t.pageins.saturating_sub(p);
-                    }
-                    if let Some(p) = prev.csw {
-                        csw_delta = t.csw.saturating_sub(p);
-                    }
-                    if let Some(p) = prev.threadnum {
-                        threadnum_delta = t.threadnum as i64 - p as i64;
+                if let Some(prev) = self.prev.get(&pid) {
+                    if let Some(t) = task {
+                        numrunning = t.numrunning;
+                        if let Some(p) = prev.pageins {
+                            pageins_delta = t.pageins.saturating_sub(p);
+                        }
+                        if let Some(p) = prev.csw {
+                            csw_delta = t.csw.saturating_sub(p);
+                        }
+                        if let Some(p) = prev.threadnum {
+                            threadnum_delta = t.threadnum as i64 - p as i64;
+                        }
                     }
                 }
             }
@@ -1226,7 +1232,16 @@ impl Aggregator {
             }
             g.stat.io_rate += read_rate + write_rate;
             g.stat.net_rate += net_in_rate + net_out_rate;
-            g.tops.push((cpu, mem_kb, pid));
+            // 只维护长度 <=TOPS_PER_APP 的有序 Top3：组内几十上百个进程不再全部进 Vec 后全量排序
+            let pos = g
+                .tops
+                .iter()
+                .position(|t| cpu > t.0)
+                .unwrap_or(g.tops.len());
+            if pos < TOPS_PER_APP {
+                g.tops.insert(pos, (cpu, mem_kb, pid));
+                g.tops.truncate(TOPS_PER_APP);
+            }
             if is_system && collect_system_procs {
                 system_procs.push((cpu, mem_kb, pid));
             }
@@ -1264,9 +1279,7 @@ impl Aggregator {
         let lang = cfg.lang;
         let mut ranked: Vec<AppStat> = Vec::with_capacity(groups.len());
         for (_, mut g) in groups {
-            g.tops
-                .sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-            g.tops.truncate(TOPS_PER_APP);
+            // g.tops 在聚合时已按 CPU 降序维护为 Top3，无需再排序截断
             g.stat.tops = g
                 .tops
                 .into_iter()
@@ -1295,14 +1308,19 @@ impl Aggregator {
         } else {
             None
         };
-        system_procs.sort_by(|a, b| {
+        let sys_proc_cmp = |a: &(f64, u64, i32), b: &(f64, u64, i32)| {
             b.0.partial_cmp(&a.0)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.1.cmp(&a.1))
                 .then_with(|| a.2.cmp(&b.2))
-        });
+        };
         let system_proc_count = system_procs.len();
-        system_procs.truncate(layout::SYSTEM_PROC_ROWS);
+        // 系统进程常有数百个但只取 Top 20：先线性分区选出前 N 个，只对前 N 个排序，省掉全量 O(n log n) 排序
+        if system_procs.len() > layout::SYSTEM_PROC_ROWS {
+            system_procs.select_nth_unstable_by(layout::SYSTEM_PROC_ROWS, sys_proc_cmp);
+            system_procs.truncate(layout::SYSTEM_PROC_ROWS);
+        }
+        system_procs.sort_by(sys_proc_cmp);
         let system_procs = system_procs
             .into_iter()
             .map(|(cpu, mem_kb, pid)| ProcRow {
@@ -1348,6 +1366,7 @@ impl Aggregator {
                 .unwrap_or_else(|| self.rot.view(&[]))
         };
         self.pids = pids;
+        self.samples = samples;
         Snapshot {
             apps: ranked,
             system,
@@ -1825,6 +1844,7 @@ mod tests {
                 lang: Lang::Zh,
                 status_mode: config::StatusMode::Rotate,
                 rotate_secs: 5,
+                dot_breath: true,
                 alert_enabled: false,
                 alert_cpu: 90,
                 alert_streak: 3,

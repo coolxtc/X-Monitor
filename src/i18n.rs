@@ -151,6 +151,7 @@ define_msg!(
     AlertStreakOption,
     AlertCooldownOption,
     RotateSecondsOption,
+    DotBreath,
 );
 
 pub fn tr(lang: Lang, msg: Msg) -> &'static str {
@@ -254,6 +255,7 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             AlertStreakOption => "{v} 次",
             AlertCooldownOption => "{v} 分钟",
             RotateSecondsOption => "{v} 秒",
+            DotBreath => "圆点呼吸动画",
         },
         Lang::En => match msg {
             ColApp => "App",
@@ -353,6 +355,7 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             AlertStreakOption => "{v} samples",
             AlertCooldownOption => "{v} min",
             RotateSecondsOption => "{v}s",
+            DotBreath => "Dot Breathing Animation",
         },
     }
 }

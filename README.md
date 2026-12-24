@@ -40,7 +40,7 @@ English | [简体中文](README.zh-CN.md)
 
 - **Per-app aggregation**: merges a main process with its helpers for CPU, memory, process count, network and disk rates. Supports localized app names (Chinese first on Chinese systems) and color / monochrome app icons, while identity, sorting and quit checks stay based on stable internal names.
 - **Fixed-width status bar rotation**: the status item is pinned at 128pt so the menu bar never jumps. An identity-based queue holds at most 3 candidates (per-core CPU ≥ 5% and ≥ 1/4 of the top app, 2.5 pp hysteresis, 2-sample minimum hold), switching every 5 seconds by default. Each displayed app gets its own 11–13 pt font size; only names still too wide at 11 pt are truncated by measured width with "…".
-- **Load-driven breathing dot**: the leading `●` fades smoothly between opacity 1.0 and 0.15 at a pace driven by whole-machine CPU (≈ 2.8 s per cycle at 0%, ≈ 0.53 s at 100%), composited by Core Animation with no main-thread animation cost. `●` reflects system-wide load, not a specific app.
+- **Load-driven breathing dot**: the leading `●` fades smoothly between opacity 1.0 and 0.15 at a pace driven by whole-machine CPU (≈ 2.8 s per cycle at 0%, ≈ 0.53 s at 100%), composited by Core Animation with no main-thread animation cost. `●` reflects system-wide load, not a specific app. Toggle **Settings › Dot Breathing Animation** off for a static dot (saves the per-frame WindowServer compositing cost).
 - **Four status bar modes & tooltip**: App Rotation / Total CPU / Mem Pressure / Dot Only (28 pt). Hovering shows whole-machine CPU, memory used/total and pressure band, the current top app, the 1-minute peak app and the rotation candidate list (current item marked with `[ ]`).
 - **Lag Analysis**: a three-state machine over 10/60/300s CPU EMAs plus page-ins, disk I/O, thread surge, wait/stall and throttling attributes up to 2 suspects (empty slots hidden), highlighted in deep red in the ranking rows. Nothing is persisted and sampling cadence is unchanged.
 - **App ranking & summaries**: 14 fixed app slots, clickable CPU / Mem / Proc / Net / Disk headers for sorting and direction (persisted), followed by "User Apps Total", "System/Background" (expands to the top 20 processes without an `.app` bundle) and "Overall Load".
@@ -108,6 +108,7 @@ Settings
 ├ Icon Style › Color / Monochrome (disabled when app icons are off)
 ├ Status Bar Display › App Rotation / Total CPU / Mem Pressure / Dot Only
 ├ Rotation Interval › 5s / 8s / 12s
+├ Dot Breathing Animation (on by default; off = static dot)
 ├ High-Load Alerts
 ├ Alert Rules ›
 │  ├ CPU Threshold (exits at threshold − 10) › 70% / 80% / 90% / 95%
@@ -139,6 +140,7 @@ All preferences are stored as strings in `NSUserDefaults` (domain `com.echo.x-mo
 | `XMonLang` | UI language | `en` / `zh` | `en` |
 | `XMonStatusMode` | Status bar mode | `rotate` / `cpu` / `mem` / `dot` | `rotate` |
 | `XMonRotateInterval` | Rotation dwell in seconds | `5`–`30` | `5` |
+| `XMonDotBreath` | Breathing animation on the status dot | `1` / `0` | `1` |
 | `XMonShowAppIcons` | Show app icons | `1` / `0` | `1` |
 | `XMonIconStyle` | Icon style | `color` / `mono` | `color` |
 | `XMonShowBattery` | Show Battery dashboard | `1` / `0` | `1` |
@@ -226,7 +228,7 @@ CFRunLoopTimer (main thread: 5s / 10s idle back-off; no speed-up while menu is o
 - **Settings changes are deferred**: toggling a setting schedules a one-shot main-run-loop timer that rebuilds the menu outside AppKit menu tracking, instead of replacing a tracked `NSMenu` synchronously from a menu action.
 - **On-demand refresh & row mapping**: `NSMenuDelegate` tracks whether the menu is open. The header, 14 app slots, summary and lag slots keep a fixed shape; `build` and `update` consume the same `Row` sequence and update by row index rather than string matching, while Battery/Storage sections are pushed conditionally and the menu is rebuilt on language or dashboard changes.
 - **Fixed status bar width with adaptive font size**: `layout::STATUS_WIDTH` (128pt) pins the `NSStatusItem` length. Font size is chosen from the measured width of the worst-case " 100%" suffix in the 11–13 pt range and stays constant per app; only text still too wide at 11 pt is truncated by measured glyph width with "…".
-- **Breathing load dot**: `●` is a standalone 8 pt `CALayer` on the status item's button, animated with `CABasicAnimation` on `opacity` (`1.0 ↔ 0.15`, `autoreverses`, `easeInEaseOut`, infinite repeat) and composited by Core Animation — near-zero main-thread cost (versus ~9% CPU when rewriting text alpha at 25 Hz, since each `setAttributedTitle` triggers a ~3.4 ms status bar relayout). `sysload::breath_period` uses a single logistic curve `0.335 + 2.465 / (1 + (usage/100 / 0.4748)^3.30)`: 2.8 s at 0%, 2.36 s at 30%, 0.87 s at 70%, 0.71 s at 80%, 0.60 s at 90%, 0.53 s at 100%, smooth with no kink; duration changes under 0.12 s are ignored so jitter does not reset the phase.
+- **Breathing load dot**: `●` is a standalone 8 pt `CALayer` on the status item's button, animated with `CABasicAnimation` on `opacity` (`1.0 ↔ 0.15`, `autoreverses`, `easeInEaseOut`, infinite repeat) and composited by Core Animation — near-zero main-thread cost (versus ~9% CPU when rewriting text alpha at 25 Hz, since each `setAttributedTitle` triggers a ~3.4 ms status bar relayout). `sysload::breath_period` uses a single logistic curve `0.335 + 2.465 / (1 + (usage/100 / 0.4748)^3.30)`: 2.8 s at 0%, 2.36 s at 30%, 0.87 s at 70%, 0.71 s at 80%, 0.60 s at 90%, 0.53 s at 100%, smooth with no kink; duration changes under 0.3 s are ignored so jitter does not reset the phase. Turning off Settings › Dot Breathing Animation removes the animation and pins opacity at 1.0.
 - **Child apps follow their parent**: a process is attributed to the outermost user application in its ppid chain, so helpers and sub-apps launched by an app aggregate into the parent; helper bundles are not used for names or icons.
 - **Background collection does not block the main thread**: network and battery collection run only while the menu is open and are served from background caches; the first battery read runs synchronously on menu open, all later reads are asynchronous.
 - **Single-threaded UI**: timer callbacks, menu actions and header clicks all run on the AppKit main thread; shared state uses `thread_local` with no locks.

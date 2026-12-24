@@ -308,7 +308,15 @@ fn tick(state: &mut AppState) -> f64 {
     // 缓存本次采样：点击表头排序时用它立即重排刷新
     state.last_snap = Some(snap);
 
-    apply_status(state, &title, font_size, width, &tooltip, sys_cpu);
+    apply_status(
+        state,
+        &title,
+        font_size,
+        width,
+        &tooltip,
+        sys_cpu,
+        settings.dot_breath,
+    );
 
     if let Some(body) = alert_body {
         let _ = notify::send("X-Monitor", &body);
@@ -412,7 +420,15 @@ fn apply_settings() {
         call1(item, sel("setMenu:"), menu);
         objc::release(menu);
         let sys_cpu = snap.sys_cpu;
-        apply_status(state, &title, font_size, width, &tooltip, sys_cpu);
+        apply_status(
+            state,
+            &title,
+            font_size,
+            width,
+            &tooltip,
+            sys_cpu,
+            settings.dot_breath,
+        );
         state.menu_has_data = has_cpu;
         // 设置变更后短延迟补采一帧，让新增/切换的数据源（合计、卡顿、语言等）尽快对齐
         schedule_next_fire(state, 1.0);
@@ -684,9 +700,10 @@ fn apply_status(
     width: f64,
     tooltip: &str,
     sys_cpu: f64,
+    dot_breath: bool,
 ) {
     objc::refresh_dot_color();
-    objc::update_breath_period(sysload::breath_period(sys_cpu));
+    objc::update_breath(sysload::breath_period(sys_cpu), dot_breath);
     let item = state.status_item as *mut c_void;
     if (state.last_width - width).abs() > f64::EPSILON {
         objc::set_status_item_length(item, width);

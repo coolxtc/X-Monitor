@@ -57,10 +57,13 @@ static XmSource **g_sources;   // 桶数组，每个桶是一条 XmSource 单链
 static size_t g_sources_cap;   // 桶数量（2 的幂）
 static size_t g_sources_count; // 活跃 source 数
 static dispatch_queue_t g_queue;
-static bool g_started; // 启动中或已启动；失败时回滚为 false（但调用方不会重试）
-static bool g_active; // 仅菜单展开时驱动 source 更新，避免常驻唤醒
+// 以下三个字段只在其所属 g_queue 上创建/销毁/恢复/暂停（静态零初始化后不再跨线程裸写），
+// 保证 NStatManager 回调、定时查询与销毁严格串行，无需额外锁
+static NStatManagerRef g_manager;
 static bool g_timer_resumed;
 static dispatch_source_t g_timer;
+static bool g_started; // 启动中或已启动；失败时回滚为 false（但调用方不会重试）
+static bool g_active;  // 由 g_lock 保护：仅菜单展开时为 true
 
 static void *load_fn(void *handle, const char *name) {
     return dlsym(handle, name);
@@ -80,35 +83,19 @@ static void start_failed(const char *reason) {
     }
 }
 
-// 启动失败路径的资源清理：先销毁 manager（其回调在 g_queue 上），再清空全局句柄并释放 queue。
-// NStatManagerDestroy 是私有框架的配对释放 API；若该符号缺失则不臆造 CFRelease，仅回收其余资源。
-static void cleanup_failed_start(NStatManagerRef manager) {
-    if (manager && p_manager_destroy) {
-        p_manager_destroy(manager);
-    }
-    pthread_mutex_lock(&g_lock);
-    XmSource **dead = g_sources;
-    size_t dead_cap = g_sources_cap;
-    g_sources = NULL;
-    g_sources_cap = 0;
-    g_sources_count = 0;
-    g_timer = NULL;
-    g_timer_resumed = false;
-    dispatch_queue_t queue = g_queue;
-    g_queue = NULL;
-    pthread_mutex_unlock(&g_lock);
-    for (size_t i = 0; i < dead_cap; i++) {
-        XmSource *s = dead[i];
+// 释放全部本地 source 节点；调用方须已持有 g_lock。
+// 销毁 manager 后清空：销毁前已排入 g_queue 的迟到回调因 find_locked 查不到节点而直接忽略。
+static void clear_sources_locked(void) {
+    for (size_t b = 0; b < g_sources_cap; b++) {
+        XmSource *s = g_sources[b];
         while (s) {
             XmSource *next = s->next;
             free(s);
             s = next;
         }
+        g_sources[b] = NULL;
     }
-    free(dead);
-    if (queue) {
-        dispatch_release(queue);
-    }
+    g_sources_count = 0;
 }
 
 static CFStringRef load_cfstring_symbol(void *handle, const char *name) {
@@ -218,6 +205,10 @@ static void remove_locked(void *ref) {
 
 static void on_source_added(NStatSourceRef source) {
     pthread_mutex_lock(&g_lock);
+    if (!g_active) {
+        pthread_mutex_unlock(&g_lock);
+        return;
+    }
     get_or_add_locked((void *)source);
     pthread_mutex_unlock(&g_lock);
 
@@ -248,7 +239,11 @@ static void on_source_added(NStatSourceRef source) {
     p_source_query_description(source);
 }
 
-// 启动订阅（只生效一次）；任何一步失败都清理已创建资源、回滚 g_started 并打印一次原因，快照为空
+static void activate_on_queue(void);
+static void deactivate_on_queue(void);
+
+// 初始化符号与 g_queue（整个进程只执行一次）；manager 订阅本身随菜单展开/收起按需创建与销毁，
+// 若启动完成时菜单已展开则立即补激活
 void xm_netstat_start(void) {
     pthread_mutex_lock(&g_lock);
     if (g_started) {
@@ -298,65 +293,100 @@ void xm_netstat_start(void) {
         return;
     }
 
-    g_queue = dispatch_queue_create("com.echo.x-monitor.netstat", DISPATCH_QUEUE_SERIAL);
-    if (!g_queue) {
+    // 先把 queue 句柄发布到 g_lock 内，再交由下方/后续 set_active 的 dispatch_sync 驱动激活；
+    // 菜单若已在启动期间展开，这里立即补一次激活（activate_on_queue 幂等）
+    dispatch_queue_t queue = dispatch_queue_create("com.echo.x-monitor.netstat", DISPATCH_QUEUE_SERIAL);
+    if (!queue) {
         start_failed("dispatch_queue_create failed");
         return;
     }
-    NStatManagerRef manager = p_manager_create(kCFAllocatorDefault, g_queue, ^(NStatSourceRef source) {
-        on_source_added(source);
+    pthread_mutex_lock(&g_lock);
+    g_queue = queue;
+    pthread_mutex_unlock(&g_lock);
+    dispatch_sync(queue, ^{
+        activate_on_queue();
     });
-    if (!manager) {
-        cleanup_failed_start(NULL);
-        start_failed("NStatManagerCreate failed");
-        return;
+}
+
+// 仅在 g_queue 上执行：按需创建 timer 与 manager 并恢复订阅
+static void activate_on_queue(void) {
+    pthread_mutex_lock(&g_lock);
+    bool active = g_active;
+    pthread_mutex_unlock(&g_lock);
+    if (!active || !p_manager_create) return;
+
+    if (!g_manager) {
+        NStatManagerRef m = p_manager_create(kCFAllocatorDefault, g_queue, ^(NStatSourceRef source) {
+            on_source_added(source);
+        });
+        if (!m) {
+            // 运行期创建失败不释放 g_queue、不回滚 g_started：本轮速率为空，下次展开菜单重试
+            static bool reported_create_fail;
+            if (!reported_create_fail) {
+                reported_create_fail = true;
+                fprintf(stderr, "[x-monitor] NStatManagerCreate failed on activate\n");
+            }
+            return;
+        }
+        g_manager = m;
+        p_manager_add_all_tcp(m);
+        p_manager_add_all_udp(m);
     }
-    p_manager_add_all_tcp(manager);
-    p_manager_add_all_udp(manager);
 
     // 每秒触发一次全量 source 更新（counts 回调随数据变化到达）；
-    // 菜单关闭时 suspend 该 timer，避免常驻唤醒
-    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_queue);
-    if (!timer) {
-        cleanup_failed_start(manager);
-        start_failed("dispatch_source_create failed");
-        return;
-    }
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0),
-                              1ull * NSEC_PER_SEC, 100ull * NSEC_PER_MSEC);
-    dispatch_source_set_event_handler(timer, ^{
-        bool active;
-        pthread_mutex_lock(&g_lock);
-        active = g_active;
-        pthread_mutex_unlock(&g_lock);
-        if (active) {
-            p_manager_query_all_updates(manager, ^{
+    // 菜单关闭时 suspend 该 timer 并销毁 manager，杜绝后台常驻唤醒
+    if (!g_timer) {
+        g_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_queue);
+        if (g_timer) {
+            dispatch_source_set_timer(g_timer, dispatch_time(DISPATCH_TIME_NOW, 0),
+                                      1ull * NSEC_PER_SEC, 100ull * NSEC_PER_MSEC);
+            dispatch_source_set_event_handler(g_timer, ^{
+                NStatManagerRef cur = g_manager; // 同在 g_queue 串行访问，无并发销毁
+                if (cur) {
+                    p_manager_query_all_updates(cur, ^{
+                    });
+                }
             });
         }
-    });
-    pthread_mutex_lock(&g_lock);
-    g_timer = timer;
-    if (g_active) {
-        dispatch_resume(timer);
+    }
+    if (g_timer && !g_timer_resumed) {
+        dispatch_resume(g_timer);
         g_timer_resumed = true;
     }
+}
+
+// 仅在 g_queue 上执行：挂起 timer、销毁 manager（断开内核 nstat 订阅）并清空本地 source 表
+static void deactivate_on_queue(void) {
+    if (g_timer && g_timer_resumed) {
+        dispatch_suspend(g_timer);
+        g_timer_resumed = false;
+    }
+    if (g_manager) {
+        NStatManagerRef m = g_manager;
+        g_manager = NULL;
+        p_manager_destroy(m);
+    }
+    pthread_mutex_lock(&g_lock);
+    clear_sources_locked();
     pthread_mutex_unlock(&g_lock);
 }
 
-// 菜单展开/收起时启停 source 更新；manager 与 timer 只创建一次，避免反复初始化私有框架
+// 菜单展开/收起时启停采集：展开时在 g_queue 上重建 manager 恢复订阅，收起时彻底销毁 manager，
+// 避免 NetworkStatistics 在后台继续推送新 socket 的 description/counts 并触发 queryDescription 网络请求。
+// 用 dispatch_sync 串到 g_queue：返回时 manager 与本地 source 表均已销毁完毕，与回调零并发。
 void xm_netstat_set_active(bool active) {
     pthread_mutex_lock(&g_lock);
     g_active = active;
-    if (g_started && g_timer) {
-        if (active && !g_timer_resumed) {
-            dispatch_resume(g_timer);
-            g_timer_resumed = true;
-        } else if (!active && g_timer_resumed) {
-            dispatch_suspend(g_timer);
-            g_timer_resumed = false;
-        }
-    }
+    dispatch_queue_t queue = g_queue;
     pthread_mutex_unlock(&g_lock);
+    if (!queue) return; // shim 尚未完成初始化：g_active 已记录，start 收尾时会按 g_active 补激活
+    dispatch_sync(queue, ^{
+        if (active) {
+            activate_on_queue();
+        } else {
+            deactivate_on_queue();
+        }
+    });
 }
 
 // 当前所有活跃 source 按 pid 汇总后的累计字节；返回条目数。

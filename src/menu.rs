@@ -49,6 +49,8 @@ const TAG_ROTATE_12: i64 = 28;
 // 合计行与卡顿分析显示开关
 const TAG_SHOW_TOTALS: i64 = 29;
 const TAG_SHOW_LAG_ANALYSIS: i64 = 30;
+// 圆点呼吸动画开关（关闭后为静态圆点）
+const TAG_DOT_BREATH: i64 = 31;
 
 // 数值型设置项：选项值、文案与配置读写由 VALUE_OPTIONS 统一驱动
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -302,6 +304,13 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
         is_on: |cfg| cfg.status_mode == StatusMode::Dot,
         apply: |_| {
             config::set_status_mode(StatusMode::Dot);
+        },
+    },
+    SettingsOption {
+        tag: TAG_DOT_BREATH,
+        is_on: |cfg| cfg.dot_breath,
+        apply: |cfg| {
+            config::set_dot_breath(!cfg.dot_breath);
         },
     },
     SettingsOption {
@@ -967,6 +976,12 @@ impl MenuBuilder {
         call1(rotate_item, sel("setSubmenu:"), rotate_submenu);
         objc::release(rotate_submenu);
         add_item(submenu, rotate_item);
+        self.add_option_item(
+            submenu,
+            tr(lang, Msg::DotBreath),
+            TAG_DOT_BREATH,
+            &mut option_items,
+        );
 
         self.add_separator(submenu);
 
@@ -1844,6 +1859,30 @@ mod tests {
             );
             assert!(!flags[find_sep_before(&rows, is_mem)], "memory sep");
         }
+    }
+
+    #[test]
+    fn settings_options_tags_unique_and_dot_breath_registered() {
+        for (i, a) in SETTINGS_OPTIONS.iter().enumerate() {
+            assert!(
+                SETTINGS_OPTIONS[i + 1..].iter().all(|b| b.tag != a.tag),
+                "duplicate settings option tag {}",
+                a.tag
+            );
+            for b in VALUE_OPTIONS {
+                assert_ne!(
+                    a.tag, b.tag,
+                    "settings/value option tag collision {}",
+                    a.tag
+                );
+            }
+        }
+        let opt = settings_option(TAG_DOT_BREATH);
+        let mut cfg = test_settings(true, true);
+        cfg.dot_breath = true;
+        assert!((opt.is_on)(&cfg));
+        cfg.dot_breath = false;
+        assert!(!(opt.is_on)(&cfg));
     }
 
     #[test]

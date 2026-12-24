@@ -78,7 +78,8 @@ pub struct Settings {
     pub icon_style: IconStyle,
     pub lang: Lang,
     pub status_mode: StatusMode,
-    pub rotate_secs: u8, // 状态栏轮播停留秒数（5..=30，默认 5）
+    pub rotate_secs: u8,  // 状态栏轮播停留秒数（5..=30，默认 5）
+    pub dot_breath: bool, // 圆点呼吸动画（默认开启；关闭后静态圆点，省去 WindowServer 逐帧合成开销）
     pub alert_enabled: bool,
     pub alert_cpu: u8,           // 整机 CPU 告警阈值（50..=99，默认 90）
     pub alert_streak: u32,       // 连续超限采样次数（1..=60，默认 3）
@@ -160,6 +161,7 @@ fn parse_settings(get: &dyn Fn(&str) -> Option<String>) -> Settings {
             alert_default.cooldown.as_secs() / 60,
         ),
         leak_alert: parse_bool(get("XMonLeakAlert").as_deref(), false),
+        dot_breath: parse_bool(get("XMonDotBreath").as_deref(), true),
     }
 }
 
@@ -224,6 +226,9 @@ fn update(f: impl FnOnce(&mut Settings)) -> Settings {
     if s.leak_alert != before.leak_alert {
         objc::defaults_set_string("XMonLeakAlert", if s.leak_alert { "1" } else { "0" });
     }
+    if s.dot_breath != before.dot_breath {
+        objc::defaults_set_string("XMonDotBreath", if s.dot_breath { "1" } else { "0" });
+    }
     s
 }
 
@@ -261,6 +266,10 @@ pub fn set_status_mode(mode: StatusMode) -> Settings {
 
 pub fn set_rotate_secs(v: u8) -> Settings {
     update(|s| s.rotate_secs = clamp_rotate_secs(v))
+}
+
+pub fn set_dot_breath(v: bool) -> Settings {
+    update(|s| s.dot_breath = v)
 }
 
 pub fn set_alert_enabled(v: bool) -> Settings {
@@ -393,6 +402,7 @@ mod tests {
         assert_eq!(s.lang, Lang::En);
         assert_eq!(s.status_mode, StatusMode::Rotate);
         assert_eq!(s.rotate_secs, 5);
+        assert!(s.dot_breath);
         assert!(!s.alert_enabled);
     }
 
@@ -408,6 +418,7 @@ mod tests {
             ("XMonLang", "zh"),
             ("XMonStatusMode", "cpu"),
             ("XMonRotateInterval", "12"),
+            ("XMonDotBreath", "0"),
             ("XMonAlert", "1"),
         ]);
         assert!(!s.show_battery);
@@ -419,6 +430,7 @@ mod tests {
         assert_eq!(s.lang, Lang::Zh);
         assert_eq!(s.status_mode, StatusMode::Cpu);
         assert_eq!(s.rotate_secs, 12);
+        assert!(!s.dot_breath);
         assert!(s.alert_enabled);
     }
 
