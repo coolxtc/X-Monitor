@@ -25,16 +25,18 @@ const TAG_STATUS_CPU: i64 = 7;
 const TAG_STATUS_MEM: i64 = 8;
 const TAG_STATUS_DOT: i64 = 9;
 const TAG_ALERT: i64 = 10;
-// 告警规则子菜单项 tag（CPU 阈值 / 连续次数 / 冷却 / 泄漏观察哨）
+// 告警规则子菜单项 tag（整机 CPU 阈值 / App CPU 阈值 / 冷却 / 泄漏观察哨）
+// 选项值 70/75/80/90（覆盖默认 75 与用户已有 70）
 const TAG_ALERT_CPU_70: i64 = 11;
-const TAG_ALERT_CPU_80: i64 = 12;
-const TAG_ALERT_CPU_90: i64 = 13;
-const TAG_ALERT_CPU_95: i64 = 14;
-const TAG_ALERT_STREAK_2: i64 = 15;
-const TAG_ALERT_STREAK_3: i64 = 16;
-const TAG_ALERT_STREAK_5: i64 = 17;
-const TAG_ALERT_STREAK_10: i64 = 18;
-const TAG_ALERT_COOLDOWN_10: i64 = 19;
+const TAG_ALERT_CPU_75: i64 = 12;
+const TAG_ALERT_CPU_80: i64 = 13;
+const TAG_ALERT_CPU_90: i64 = 14;
+// App CPU 阈值选项（单核口径百分比）
+const TAG_ALERT_APP_CPU_100: i64 = 15;
+const TAG_ALERT_APP_CPU_150: i64 = 16;
+const TAG_ALERT_APP_CPU_200: i64 = 17;
+const TAG_ALERT_APP_CPU_300: i64 = 18;
+const TAG_ALERT_COOLDOWN_15: i64 = 19;
 const TAG_ALERT_COOLDOWN_30: i64 = 20;
 const TAG_ALERT_COOLDOWN_60: i64 = 21;
 const TAG_LEAK_ALERT: i64 = 22;
@@ -51,13 +53,24 @@ const TAG_SHOW_TOTALS: i64 = 29;
 const TAG_SHOW_LAG_ANALYSIS: i64 = 30;
 // 圆点呼吸动画开关（关闭后为静态圆点）
 const TAG_DOT_BREATH: i64 = 31;
+// 持续时长选项（秒）
+const TAG_ALERT_FOR_10: i64 = 32;
+const TAG_ALERT_FOR_20: i64 = 33;
+const TAG_ALERT_FOR_30: i64 = 34;
+const TAG_ALERT_FOR_60: i64 = 35;
+// 持续告警重发间隔选项（分钟）
+const TAG_ALERT_REPEAT_15: i64 = 36;
+const TAG_ALERT_REPEAT_30: i64 = 37;
+const TAG_ALERT_REPEAT_60: i64 = 38;
 
 // 数值型设置项：选项值、文案与配置读写由 VALUE_OPTIONS 统一驱动
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ValueSetting {
     AlertCpu,
-    AlertStreak,
+    AlertAppCpu,
+    AlertForSecs,
     AlertCooldownMin,
+    AlertRepeatMin,
     RotateSecs,
 }
 
@@ -65,8 +78,10 @@ impl ValueSetting {
     fn current(self, cfg: &Settings) -> u64 {
         match self {
             ValueSetting::AlertCpu => cfg.alert_cpu as u64,
-            ValueSetting::AlertStreak => cfg.alert_streak as u64,
+            ValueSetting::AlertAppCpu => cfg.alert_app_cpu as u64,
+            ValueSetting::AlertForSecs => cfg.alert_for_secs,
             ValueSetting::AlertCooldownMin => cfg.alert_cooldown_min,
+            ValueSetting::AlertRepeatMin => cfg.alert_repeat_min,
             ValueSetting::RotateSecs => cfg.rotate_secs as u64,
         }
     }
@@ -76,11 +91,17 @@ impl ValueSetting {
             ValueSetting::AlertCpu => {
                 config::set_alert_cpu(value as u8);
             }
-            ValueSetting::AlertStreak => {
-                config::set_alert_streak(value as u32);
+            ValueSetting::AlertAppCpu => {
+                config::set_alert_app_cpu(value as u32);
+            }
+            ValueSetting::AlertForSecs => {
+                config::set_alert_for_secs(value);
             }
             ValueSetting::AlertCooldownMin => {
                 config::set_alert_cooldown_min(value);
+            }
+            ValueSetting::AlertRepeatMin => {
+                config::set_alert_repeat_min(value);
             }
             ValueSetting::RotateSecs => {
                 config::set_rotate_secs(value as u8);
@@ -105,6 +126,12 @@ const VALUE_OPTIONS: &[ValueOption] = &[
         msg: Msg::AlertCpuOption,
     },
     ValueOption {
+        tag: TAG_ALERT_CPU_75,
+        setting: ValueSetting::AlertCpu,
+        value: 75,
+        msg: Msg::AlertCpuOption,
+    },
+    ValueOption {
         tag: TAG_ALERT_CPU_80,
         setting: ValueSetting::AlertCpu,
         value: 80,
@@ -117,39 +144,57 @@ const VALUE_OPTIONS: &[ValueOption] = &[
         msg: Msg::AlertCpuOption,
     },
     ValueOption {
-        tag: TAG_ALERT_CPU_95,
-        setting: ValueSetting::AlertCpu,
-        value: 95,
+        tag: TAG_ALERT_APP_CPU_100,
+        setting: ValueSetting::AlertAppCpu,
+        value: 100,
         msg: Msg::AlertCpuOption,
     },
     ValueOption {
-        tag: TAG_ALERT_STREAK_2,
-        setting: ValueSetting::AlertStreak,
-        value: 2,
-        msg: Msg::AlertStreakOption,
+        tag: TAG_ALERT_APP_CPU_150,
+        setting: ValueSetting::AlertAppCpu,
+        value: 150,
+        msg: Msg::AlertCpuOption,
     },
     ValueOption {
-        tag: TAG_ALERT_STREAK_3,
-        setting: ValueSetting::AlertStreak,
-        value: 3,
-        msg: Msg::AlertStreakOption,
+        tag: TAG_ALERT_APP_CPU_200,
+        setting: ValueSetting::AlertAppCpu,
+        value: 200,
+        msg: Msg::AlertCpuOption,
     },
     ValueOption {
-        tag: TAG_ALERT_STREAK_5,
-        setting: ValueSetting::AlertStreak,
-        value: 5,
-        msg: Msg::AlertStreakOption,
+        tag: TAG_ALERT_APP_CPU_300,
+        setting: ValueSetting::AlertAppCpu,
+        value: 300,
+        msg: Msg::AlertCpuOption,
     },
     ValueOption {
-        tag: TAG_ALERT_STREAK_10,
-        setting: ValueSetting::AlertStreak,
+        tag: TAG_ALERT_FOR_10,
+        setting: ValueSetting::AlertForSecs,
         value: 10,
-        msg: Msg::AlertStreakOption,
+        msg: Msg::AlertForSecsOption,
     },
     ValueOption {
-        tag: TAG_ALERT_COOLDOWN_10,
+        tag: TAG_ALERT_FOR_20,
+        setting: ValueSetting::AlertForSecs,
+        value: 20,
+        msg: Msg::AlertForSecsOption,
+    },
+    ValueOption {
+        tag: TAG_ALERT_FOR_30,
+        setting: ValueSetting::AlertForSecs,
+        value: 30,
+        msg: Msg::AlertForSecsOption,
+    },
+    ValueOption {
+        tag: TAG_ALERT_FOR_60,
+        setting: ValueSetting::AlertForSecs,
+        value: 60,
+        msg: Msg::AlertForSecsOption,
+    },
+    ValueOption {
+        tag: TAG_ALERT_COOLDOWN_15,
         setting: ValueSetting::AlertCooldownMin,
-        value: 10,
+        value: 15,
         msg: Msg::AlertCooldownOption,
     },
     ValueOption {
@@ -161,6 +206,24 @@ const VALUE_OPTIONS: &[ValueOption] = &[
     ValueOption {
         tag: TAG_ALERT_COOLDOWN_60,
         setting: ValueSetting::AlertCooldownMin,
+        value: 60,
+        msg: Msg::AlertCooldownOption,
+    },
+    ValueOption {
+        tag: TAG_ALERT_REPEAT_15,
+        setting: ValueSetting::AlertRepeatMin,
+        value: 15,
+        msg: Msg::AlertCooldownOption,
+    },
+    ValueOption {
+        tag: TAG_ALERT_REPEAT_30,
+        setting: ValueSetting::AlertRepeatMin,
+        value: 30,
+        msg: Msg::AlertCooldownOption,
+    },
+    ValueOption {
+        tag: TAG_ALERT_REPEAT_60,
+        setting: ValueSetting::AlertRepeatMin,
         value: 60,
         msg: Msg::AlertCooldownOption,
     },
@@ -841,9 +904,16 @@ impl MenuBuilder {
         self.add_separator(submenu);
         add_item(
             submenu,
-            self.make_hint_item(tr(lang, Msg::AlertStreakHeading)),
+            self.make_hint_item(tr(lang, Msg::AlertAppCpuHeading)),
         );
-        add_group(ValueSetting::AlertStreak);
+        add_group(ValueSetting::AlertAppCpu);
+
+        self.add_separator(submenu);
+        add_item(
+            submenu,
+            self.make_hint_item(tr(lang, Msg::AlertForSecsHeading)),
+        );
+        add_group(ValueSetting::AlertForSecs);
 
         self.add_separator(submenu);
         add_item(
@@ -851,6 +921,13 @@ impl MenuBuilder {
             self.make_hint_item(tr(lang, Msg::AlertCooldownHeading)),
         );
         add_group(ValueSetting::AlertCooldownMin);
+
+        self.add_separator(submenu);
+        add_item(
+            submenu,
+            self.make_hint_item(tr(lang, Msg::AlertRepeatHeading)),
+        );
+        add_group(ValueSetting::AlertRepeatMin);
 
         self.add_separator(submenu);
         let leak = (
@@ -1888,20 +1965,63 @@ mod tests {
     #[test]
     fn value_options_table_covers_expected_choices_and_labels() {
         assert_eq!(options_for(ValueSetting::AlertCpu).count(), 4);
-        assert_eq!(options_for(ValueSetting::AlertStreak).count(), 4);
+        assert_eq!(options_for(ValueSetting::AlertAppCpu).count(), 4);
+        assert_eq!(options_for(ValueSetting::AlertForSecs).count(), 4);
         assert_eq!(options_for(ValueSetting::AlertCooldownMin).count(), 3);
+        assert_eq!(options_for(ValueSetting::AlertRepeatMin).count(), 3);
         assert_eq!(options_for(ValueSetting::RotateSecs).count(), 3);
         for (i, a) in VALUE_OPTIONS.iter().enumerate() {
             assert!(VALUE_OPTIONS[i + 1..].iter().all(|b| b.tag != a.tag));
+            assert!(
+                (1..=38).contains(&a.tag),
+                "value option tag out of range: {}",
+                a.tag
+            );
         }
+        assert_eq!(
+            options_for(ValueSetting::AlertCpu)
+                .map(|o| o.value)
+                .collect::<Vec<_>>(),
+            vec![70, 75, 80, 90]
+        );
+        assert_eq!(
+            options_for(ValueSetting::AlertAppCpu)
+                .map(|o| o.value)
+                .collect::<Vec<_>>(),
+            vec![100, 150, 200, 300]
+        );
+        assert_eq!(
+            options_for(ValueSetting::AlertForSecs)
+                .map(|o| o.value)
+                .collect::<Vec<_>>(),
+            vec![10, 20, 30, 60]
+        );
+        assert_eq!(
+            options_for(ValueSetting::AlertCooldownMin)
+                .map(|o| o.value)
+                .collect::<Vec<_>>(),
+            vec![15, 30, 60]
+        );
+        assert_eq!(
+            options_for(ValueSetting::AlertRepeatMin)
+                .map(|o| o.value)
+                .collect::<Vec<_>>(),
+            vec![15, 30, 60]
+        );
         assert_eq!(option_label(Lang::Zh, &VALUE_OPTIONS[0]), "70%");
         assert_eq!(option_label(Lang::En, &VALUE_OPTIONS[0]), "70%");
-        let streak = options_for(ValueSetting::AlertStreak).next().unwrap();
-        assert_eq!(option_label(Lang::Zh, streak), "2 次");
-        assert_eq!(option_label(Lang::En, streak), "2 samples");
+        let app_cpu = options_for(ValueSetting::AlertAppCpu).next().unwrap();
+        assert_eq!(option_label(Lang::Zh, app_cpu), "100%");
+        assert_eq!(option_label(Lang::En, app_cpu), "100%");
+        let for_secs = options_for(ValueSetting::AlertForSecs).next().unwrap();
+        assert_eq!(option_label(Lang::Zh, for_secs), "10 秒");
+        assert_eq!(option_label(Lang::En, for_secs), "10 s");
         let cooldown = options_for(ValueSetting::AlertCooldownMin).next().unwrap();
-        assert_eq!(option_label(Lang::Zh, cooldown), "10 分钟");
-        assert_eq!(option_label(Lang::En, cooldown), "10 min");
+        assert_eq!(option_label(Lang::Zh, cooldown), "15 分钟");
+        assert_eq!(option_label(Lang::En, cooldown), "15 min");
+        let repeat = options_for(ValueSetting::AlertRepeatMin).next().unwrap();
+        assert_eq!(option_label(Lang::Zh, repeat), "15 分钟");
+        assert_eq!(option_label(Lang::En, repeat), "15 min");
         let rotate = options_for(ValueSetting::RotateSecs).next().unwrap();
         assert_eq!(option_label(Lang::Zh, rotate), "5 秒");
         assert_eq!(option_label(Lang::En, rotate), "5s");

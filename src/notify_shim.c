@@ -9,10 +9,13 @@
 // 导出 C ABI：
 //   int xm_notify_available(void);                   可用 1 / 不可用 0
 //   int xm_notify_request_auth(void);                已发起或此前已发起 0 / 不可用 -1
-//   int xm_notify_send(const char *title,
-//                      const char *body);            已提交 0 / 不可用 -1
+//   int xm_notify_send(const char *tag,
+//                      const char *title,
+//                      const char *body);            已提交 0 / 不可用或参数非法 -1
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -20,6 +23,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 // ObjC 对象与 SEL 统一按 void* 传递；ARC 运行时函数显式 extern 声明（在 libobjc 中）
 typedef void *XmId;
@@ -36,13 +43,14 @@ typedef void (^XmSendBlock)(XmId error);
 
 // 方法签名对应的调用类型（全部定参，禁止变参）
 typedef XmId (*XmMsg0)(XmId, XmSel);
-typedef void (*XmMsg0Void)(XmId, XmSel);
 typedef XmId (*XmMsgId)(XmId, XmSel, XmId);
 typedef void (*XmMsgIdVoid)(XmId, XmSel, XmId);
 typedef XmId (*XmMsgStr)(XmId, XmSel, const char *);
 typedef XmId (*XmMsgIdIdId)(XmId, XmSel, XmId, XmId, XmId);
 typedef void (*XmMsgAuth)(XmId, XmSel, unsigned long, XmAuthBlock);
 typedef void (*XmMsgSend)(XmId, XmSel, XmId, XmSendBlock);
+typedef long (*XmMsgLong)(XmId, XmSel);
+typedef void (*XmMsgULong)(XmId, XmSel, unsigned long);
 
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static bool g_ready;
@@ -50,9 +58,42 @@ static XmClass g_center_cls; // UNUserNotificationCenter
 static XmClass g_content_cls; // UNMutableNotificationContent
 static XmClass g_request_cls; // UNNotificationRequest
 static XmClass g_string_cls; // NSString
+static _Atomic int g_auth_state = -1; // -1 未知、0 明确拒绝、1 已授权
 
 static XmSel xm_sel(const char *name) {
     return (XmSel)sel_registerName(name);
+}
+
+// 纯 C 追加日志：[epoch秒] <msg>\n；路径超长或写入失败直接放弃，不影响投递主流程。
+// 每行 <1KB 且单次 write + O_APPEND，保证跨线程追加不交错；超过 5MB 时截断重写。
+static void log_notify(const char *msg) {
+    if (!msg) return;
+    const char *home = getenv("HOME");
+    if (!home || !*home) return;
+
+    char dir[1024];
+    char path[1024];
+    int dir_len = snprintf(dir, sizeof(dir), "%s/Library/Logs/X-Monitor", home);
+    if (dir_len < 0 || (size_t)dir_len >= sizeof(dir)) return;
+    int path_len = snprintf(path, sizeof(path), "%s/notify.log", dir);
+    if (path_len < 0 || (size_t)path_len >= sizeof(path)) return;
+    if (mkdir(dir, 0755) != 0 && errno != EEXIST) return;
+
+    char buf[1024];
+    int len = snprintf(buf, sizeof(buf), "[%lld] %s\n", (long long)time(NULL), msg);
+    if (len < 0 || (size_t)len >= sizeof(buf)) return;
+
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size > 5 * 1024 * 1024) {
+        close(fd);
+        fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_TRUNC, 0644);
+        if (fd < 0) return;
+    }
+    ssize_t written = write(fd, buf, (size_t)len);
+    (void)written;
+    close(fd);
 }
 
 // 懒加载只做一次：判 bundleIdentifier -> dlopen 框架 -> 取类，任一步失败即不可用
@@ -99,7 +140,8 @@ int xm_notify_available(void) {
     return g_ready ? 1 : 0;
 }
 
-// 幂等请求通知授权：只真正调用一次；4 = UNAuthorizationOptionAlert（不带 badge/sound）
+// 幂等请求通知授权：只真正调用一次；6 = UNAuthorizationOptionAlert(4) | Sound(2)
+// completion block 只做原子写与纯 C 日志，不捕获任何外层栈变量或 autorelease 对象
 int xm_notify_request_auth(void) {
     if (!xm_notify_available()) return -1;
     // 用原子标志保证并发调用也只真正发起一次
@@ -119,27 +161,25 @@ int xm_notify_request_auth(void) {
     }
     ((XmMsgAuth)objc_msgSend)(
         center, xm_sel("requestAuthorizationWithOptions:completionHandler:"),
-        (unsigned long)4, ^(bool granted, XmId error) {
-            (void)granted;
-            if (error) {
-                static _Atomic int reported;
-                int exp = 0;
-                if (atomic_compare_exchange_strong(&reported, &exp, 1)) {
-                    fprintf(stderr,
-                            "[x-monitor] notify auth failed (check notification permission)\n");
-                }
-            }
+        (unsigned long)6, ^(bool granted, XmId error) {
+            atomic_store(&g_auth_state, (granted && !error) ? 1 : 0);
+            long code = error ? ((XmMsgLong)objc_msgSend)(error, xm_sel("code")) : 0;
+            char line[128];
+            snprintf(line, sizeof(line), "auth granted=%d error_code=%ld",
+                     granted ? 1 : 0, code);
+            log_notify(line);
         });
     objc_autoreleasePoolPop(pool);
     return 0;
 }
 
-// 投递本地通知：可用且已提交返回 0，不可用返回 -1
-int xm_notify_send(const char *title, const char *body) {
-    if (!xm_notify_available() || !title || !body) return -1;
+// 投递本地通知：已提交 0 / 不可用或参数非法 -1
+// 不预检授权状态：用户在系统设置里补授权后无需重启即可恢复投递，系统拒收由异步 error 日志记录。
+// tag 仅用于同步提交日志；completion block 绝不捕获调用方字符串指针
+int xm_notify_send(const char *tag, const char *title, const char *body) {
+    if (!xm_notify_available() || !tag || !title || !body) return -1;
 
     void *pool = objc_autoreleasePoolPush();
-    XmMsgStr str_with_utf8 = (XmMsgStr)objc_msgSend;
     XmMsg0 msg_alloc = (XmMsg0)objc_msgSend;
     XmMsg0 msg_init = (XmMsg0)objc_msgSend;
     XmMsgIdVoid msg_set = (XmMsgIdVoid)objc_msgSend;
@@ -153,9 +193,17 @@ int xm_notify_send(const char *title, const char *body) {
     }
 
     // title / body 转 NSString（stringWithUTF8String: 返回 +0 自动释放对象）
-    XmId ns_title = str_with_utf8((XmId)g_string_cls, xm_sel("stringWithUTF8String:"), title);
-    XmId ns_body = str_with_utf8((XmId)g_string_cls, xm_sel("stringWithUTF8String:"), body);
-    XmId ns_ident = str_with_utf8((XmId)g_string_cls, xm_sel("stringWithUTF8String:"), "xmon-alert");
+    XmId ns_title = ((XmMsgStr)objc_msgSend)((XmId)g_string_cls,
+                                             xm_sel("stringWithUTF8String:"), title);
+    XmId ns_body = ((XmMsgStr)objc_msgSend)((XmId)g_string_cls,
+                                            xm_sel("stringWithUTF8String:"), body);
+    // identifier 每次由 NSUUID 生成（NSString 在当前 pool 生命周期内有效，request 内部会 retain/copy）
+    XmClass uuid_cls = (XmClass)objc_getClass("NSUUID");
+    XmId ns_ident = NULL;
+    if (uuid_cls) {
+        XmId uuid = ((XmMsg0)objc_msgSend)((XmId)uuid_cls, xm_sel("UUID"));
+        if (uuid) ns_ident = ((XmMsg0)objc_msgSend)(uuid, xm_sel("UUIDString"));
+    }
     if (!ns_title || !ns_body || !ns_ident) {
         objc_release(content);
         objc_autoreleasePoolPop(pool);
@@ -163,6 +211,18 @@ int xm_notify_send(const char *title, const char *body) {
     }
     msg_set(content, xm_sel("setTitle:"), ns_title);
     msg_set(content, xm_sel("setBody:"), ns_body);
+
+    // sound：默认提示音（不支持时跳过，不影响投递）
+    XmClass sound_cls = (XmClass)objc_getClass("UNNotificationSound");
+    if (sound_cls) {
+        XmId sound = ((XmMsg0)objc_msgSend)((XmId)sound_cls, xm_sel("defaultSound"));
+        if (sound) msg_set(content, xm_sel("setSound:"), sound);
+    }
+    // interruptionLevel = 2（TimeSensitive）；不加 .critical、不设 badge
+    XmSel set_level = xm_sel("setInterruptionLevel:");
+    if (class_respondsToSelector(object_getClass(content), set_level)) {
+        ((XmMsgULong)objc_msgSend)(content, set_level, (unsigned long)2);
+    }
 
     // request = [UNNotificationRequest requestWithIdentifier:content:trigger:NULL]
     XmId request = ((XmMsgIdIdId)objc_msgSend)(
@@ -180,18 +240,28 @@ int xm_notify_send(const char *title, const char *body) {
         objc_autoreleasePoolPop(pool);
         return -1;
     }
+    static _Atomic long last_err_ts; // 异常错误日志 60s 节流，防刷屏
     ((XmMsgSend)objc_msgSend)(
         center, xm_sel("addNotificationRequest:withCompletionHandler:"), request,
         ^(XmId error) {
             if (error) {
-                // 投递失败只在 stderr 打一行诊断（只打一次），不弹任何 UI
-                static _Atomic int reported;
-                int exp = 0;
-                if (atomic_compare_exchange_strong(&reported, &exp, 1)) {
-                    fprintf(stderr, "[x-monitor] notify send rejected by system\n");
+                long code = ((XmMsgLong)objc_msgSend)(error, xm_sel("code"));
+                long now = (long)time(NULL);
+                long prev = atomic_load(&last_err_ts);
+                if ((now < prev || now - prev >= 60) &&
+                    atomic_compare_exchange_strong(&last_err_ts, &prev, now)) {
+                    char line[128];
+                    snprintf(line, sizeof(line), "send async err code=%ld", code);
+                    log_notify(line);
                 }
+            } else {
+                log_notify("send async ok");
             }
         });
+    char line[256];
+    snprintf(line, sizeof(line), "send submit tag=%s auth=%d",
+             tag, atomic_load(&g_auth_state));
+    log_notify(line);
     objc_autoreleasePoolPop(pool);
     return 0;
 }

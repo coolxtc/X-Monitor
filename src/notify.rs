@@ -9,7 +9,7 @@ use std::os::raw::c_char;
 extern "C" {
     fn xm_notify_available() -> i32;
     fn xm_notify_request_auth() -> i32;
-    fn xm_notify_send(title: *const c_char, body: *const c_char) -> i32;
+    fn xm_notify_send(tag: *const c_char, title: *const c_char, body: *const c_char) -> i32;
 }
 
 // 当前环境通知是否可用：bundled .app 且框架可加载
@@ -25,19 +25,20 @@ pub fn request_auth() -> bool {
 }
 
 // 投递本地通知；可用且已提交返回 true，字符串含 NUL 或不可用返回 false
-pub fn send(title: &str, body: &str) -> bool {
-    let Some((title, body)) = c_strings(title, body) else {
+pub fn send(tag: &str, title: &str, body: &str) -> bool {
+    let Some((tag, title, body)) = c_strings(tag, title, body) else {
         return false;
     };
-    // SAFETY: 两个 CString 在调用期间存活，指针有效且以 NUL 结尾
-    unsafe { xm_notify_send(title.as_ptr(), body.as_ptr()) == 0 }
+    // SAFETY: 三个 CString 在调用期间存活，指针有效且以 NUL 结尾
+    unsafe { xm_notify_send(tag.as_ptr(), title.as_ptr(), body.as_ptr()) == 0 }
 }
 
 // 转成 C 字符串（含 NUL 字节的 str 无法传给 C，直接失败）
-fn c_strings(title: &str, body: &str) -> Option<(CString, CString)> {
+fn c_strings(tag: &str, title: &str, body: &str) -> Option<(CString, CString, CString)> {
+    let tag = CString::new(tag).ok()?;
     let title = CString::new(title).ok()?;
     let body = CString::new(body).ok()?;
-    Some((title, body))
+    Some((tag, title, body))
 }
 
 #[cfg(test)]
@@ -46,22 +47,26 @@ mod tests {
 
     #[test]
     fn plain_and_unicode_strings_convert() {
-        let (t, b) = c_strings("CPU 高负载", "连续 3 分钟超过 90%").expect("应能转换");
-        assert_eq!(t.to_str().unwrap(), "CPU 高负载");
+        let (t, h, b) =
+            c_strings("app_cpu", "CPU 高负载", "连续 3 分钟超过 90%").expect("应能转换");
+        assert_eq!(t.to_str().unwrap(), "app_cpu");
+        assert_eq!(h.to_str().unwrap(), "CPU 高负载");
         assert_eq!(b.to_str().unwrap(), "连续 3 分钟超过 90%");
     }
 
     #[test]
     fn empty_strings_convert() {
-        let (t, b) = c_strings("", "").expect("空串合法");
+        let (t, h, b) = c_strings("", "", "").expect("空串合法");
         assert_eq!(t.as_bytes_with_nul(), b"\0");
+        assert_eq!(h.as_bytes_with_nul(), b"\0");
         assert_eq!(b.as_bytes_with_nul(), b"\0");
     }
 
     #[test]
     fn interior_nul_is_rejected() {
-        assert!(c_strings("a\0b", "body").is_none());
-        assert!(c_strings("title", "a\0b").is_none());
-        assert!(c_strings("\0", "\0").is_none());
+        assert!(c_strings("a\0b", "title", "body").is_none());
+        assert!(c_strings("tag", "a\0b", "body").is_none());
+        assert!(c_strings("tag", "title", "a\0b").is_none());
+        assert!(c_strings("\0", "\0", "\0").is_none());
     }
 }

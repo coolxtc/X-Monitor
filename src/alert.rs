@@ -1,80 +1,84 @@
-// 高负载通知状态机（纯逻辑，无系统依赖，便于单测）。
-// 规则：CPU 与内存各自维护「连续超限计数」与「上次通知时间」；
-// 连续 cfg.streak 个采样点超限且该类型冷却已过才通知，CPU 带迟滞（默认 80~90 之间保持计数）。
-// 每轮采样最多返回一个通知类型（CPU 优先），内存满足状态保留到下一轮再触发。
+// 高负载通知状态机（纯逻辑，无系统调用，便于单测）。
+// 三条通道独立维护 pending 起始时间、episode 是否已发出、以及上次发出时间；
+// 触发需同时满足持续时长、当前值达到进入线、冷却/重发速率门限。
 
 use std::time::{Duration, Instant};
 
-pub const CPU_THRESHOLD: f64 = 90.0; // 进入高负载阈值（%）
-pub const CPU_EXIT_THRESHOLD: f64 = 80.0; // 低于该值清零连续计数（迟滞下限）
 pub const MEM_ALERT_STATE: u64 = 2; // 内核压力档位 >=2（警告/紧张）触发
-pub const STREAK: u32 = 3; // 连续 3 个采样点超限才通知
-pub const COOLDOWN: Duration = Duration::from_secs(30 * 60); // 同类通知冷却 30 分钟
+pub const MAX_SAMPLE_GAP_SECS: u64 = 15; // 采样最大容忍间隔（大于 10s 空闲周期 + 0.5s 容差）
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlertKind {
+    AppCpu,
     Cpu,
     Memory,
 }
 
-// 可配置的高负载通知参数（默认值与现有常量一致）
+impl AlertKind {
+    pub const ALL: [AlertKind; 3] = [AlertKind::AppCpu, AlertKind::Cpu, AlertKind::Memory];
+
+    // 供日志与 notify::send 标签使用
+    pub fn tag(self) -> &'static str {
+        match self {
+            AlertKind::AppCpu => "app_cpu",
+            AlertKind::Cpu => "cpu",
+            AlertKind::Memory => "mem",
+        }
+    }
+}
+
+// 可配置的高负载通知参数（默认值与菜单、配置层单一来源一致）
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AlertConfig {
     pub cpu_threshold: f64,
     pub cpu_exit_threshold: f64,
-    pub streak: u32,
+    pub app_cpu_threshold: f64,
+    pub app_cpu_exit_threshold: f64,
+    pub for_duration: Duration,
     pub cooldown: Duration,
+    pub repeat: Duration,
 }
 
 impl Default for AlertConfig {
     fn default() -> Self {
         Self {
-            cpu_threshold: CPU_THRESHOLD,
-            cpu_exit_threshold: CPU_EXIT_THRESHOLD,
-            streak: STREAK,
-            cooldown: COOLDOWN,
+            cpu_threshold: 75.0,
+            cpu_exit_threshold: 65.0,
+            app_cpu_threshold: 150.0,
+            app_cpu_exit_threshold: 120.0,
+            for_duration: Duration::from_secs(10),
+            cooldown: Duration::from_secs(15 * 60),
+            repeat: Duration::from_secs(30 * 60),
         }
     }
 }
 
-// 单个告警通道的连续计数与冷却状态
+#[derive(Debug, Clone, Copy)]
+pub struct AlertInput {
+    pub sys_cpu: f64,
+    pub max_app_cpu: f64,
+    pub mem_pressure_state: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AlertFiring {
+    pub kind: AlertKind,
+}
+
+// 单通道状态：pending_since 为持续累计窗口起点，last_sent 是冷却与重发唯一锚点
 #[derive(Debug, Clone, Copy, Default)]
 struct Channel {
-    count: u32,
-    last: Option<Instant>,
-}
-
-impl Channel {
-    // 冷却已过：从未通知过，或距上次通知已满 cooldown
-    fn ready(&self, now: Instant, cooldown: Duration) -> bool {
-        match self.last {
-            Some(t) => now.saturating_duration_since(t) >= cooldown,
-            None => true,
-        }
-    }
-
-    // 连续计数只增到 streak（饱和），长时间高负载也不会溢出
-    fn bump(&mut self, streak: u32) {
-        if self.count < streak {
-            self.count += 1;
-        }
-    }
-
-    fn clear(&mut self) {
-        self.count = 0;
-    }
-
-    // 触发通知：计数清零并记录本次通知时间（作为冷却起点）
-    fn fire(&mut self, now: Instant) {
-        self.count = 0;
-        self.last = Some(now);
-    }
+    pending_since: Option<Instant>,
+    firing: bool,
+    last_sent: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AlertState {
+    app_cpu: Channel,
     cpu: Channel,
-    mem: Channel,
+    memory: Channel,
+    last_tick_at: Option<Instant>,
 }
 
 impl AlertState {
@@ -82,57 +86,104 @@ impl AlertState {
         Self::default()
     }
 
-    // 清空所有计数与冷却时间（关闭通知时调用）
+    // 清空三通道全部状态（含 last_sent）与 tick 时间：仅用户关闭通知开关时调用
     pub fn reset(&mut self) {
+        self.app_cpu = Channel::default();
         self.cpu = Channel::default();
-        self.mem = Channel::default();
+        self.memory = Channel::default();
+        self.last_tick_at = None;
     }
 
-    // 改配时只清零 CPU 连续计数，保留 last 冷却起点，避免改配绕过冷却。
-    // CPU 在 [cpu_exit_threshold, cpu_threshold) 迟滞区不清零，若降低 streak
-    // 或 cpu_threshold，旧饱和计数可不经过新 streak 次确认立即触发。
-    // 内存通道无迟滞（pressure < MEM_ALERT_STATE 同轮 clear），无需清零。
+    // 仅清 pending 窗口，保留 firing 与 last_sent，避免断档或改配绕过冷却
+    pub fn clear_pending_all(&mut self) {
+        self.app_cpu.pending_since = None;
+        self.cpu.pending_since = None;
+        self.memory.pending_since = None;
+    }
+
+    // 配置变化时清 pending，绝不清 last_sent
     pub fn on_config_changed(&mut self, old: AlertConfig, new: AlertConfig) {
-        if old.streak != new.streak || old.cpu_threshold != new.cpu_threshold {
-            self.cpu.clear();
+        if old != new {
+            self.clear_pending_all();
         }
     }
 
-    // 使用自定义阈值/连续次数/冷却的采样判定
+    // 每轮采样判定；非触发轮返回空 Vec（零分配）
     pub fn observe_with(
         &mut self,
-        sys_cpu: f64,
-        mem_pressure_state: u64,
+        input: AlertInput,
+        has_cpu: bool,
         now: Instant,
         cfg: AlertConfig,
-    ) -> Option<AlertKind> {
-        // 1. 先更新两条通道的连续计数：>= 触发阈值 +1；低于退出阈值清零；
-        //    CPU 处于 [cpu_exit_threshold, cpu_threshold) 时保持当前计数（迟滞）
-        let cpu = &mut self.cpu;
-        if sys_cpu >= cfg.cpu_threshold {
-            cpu.bump(cfg.streak);
-        } else if sys_cpu < cfg.cpu_exit_threshold {
-            cpu.clear();
-        }
-        let mem = &mut self.mem;
-        if mem_pressure_state >= MEM_ALERT_STATE {
-            mem.bump(cfg.streak);
-        } else {
-            mem.clear();
+    ) -> Vec<AlertFiring> {
+        // Step A：断档保护。无论是否断档，last_tick_at 都更新为 now。
+        let prev = self.last_tick_at.replace(now);
+        if !has_cpu
+            || prev.is_some_and(|t| {
+                now.saturating_duration_since(t) > Duration::from_secs(MAX_SAMPLE_GAP_SECS)
+            })
+        {
+            self.clear_pending_all();
+            return Vec::new();
         }
 
-        // 2. 判定：只有真正返回时才清零计数并记录时间，
-        //    被 CPU 抢先的内存通道保留满计数到下一轮
-        // 低于当前阈值时，旧饱和计数不得触发矛盾告警
-        if sys_cpu >= cfg.cpu_threshold && cpu.count >= cfg.streak && cpu.ready(now, cfg.cooldown) {
-            cpu.fire(now);
-            return Some(AlertKind::Cpu);
+        // Step B：按 AlertKind::ALL 顺序逐通道更新与判定
+        let mut out = Vec::new();
+        for kind in AlertKind::ALL {
+            let (value, enter, exit) = match kind {
+                AlertKind::AppCpu => (
+                    input.max_app_cpu,
+                    cfg.app_cpu_threshold,
+                    cfg.app_cpu_exit_threshold,
+                ),
+                AlertKind::Cpu => (input.sys_cpu, cfg.cpu_threshold, cfg.cpu_exit_threshold),
+                AlertKind::Memory => (
+                    input.mem_pressure_state as f64,
+                    MEM_ALERT_STATE as f64,
+                    MEM_ALERT_STATE as f64,
+                ),
+            };
+            let ch = match kind {
+                AlertKind::AppCpu => &mut self.app_cpu,
+                AlertKind::Cpu => &mut self.cpu,
+                AlertKind::Memory => &mut self.memory,
+            };
+
+            // 1. 低于退出线：清 pending 并结束本轮 episode
+            if value < exit {
+                ch.pending_since = None;
+                ch.firing = false;
+                continue;
+            }
+            // 2. 达到进入线才开始累计；迟滞带 [exit, enter) 内保留已有 pending
+            if value >= enter {
+                ch.pending_since.get_or_insert(now);
+            }
+            let Some(since) = ch.pending_since else {
+                continue;
+            };
+
+            // 3. 持续时长 + 当前值达到进入线 + 速率门限（三者同时满足）
+            if now.saturating_duration_since(since) < cfg.for_duration || value < enter {
+                continue;
+            }
+            let rate_ok = match ch.last_sent {
+                None => true,
+                Some(last) => {
+                    let needed = if ch.firing { cfg.repeat } else { cfg.cooldown };
+                    now.saturating_duration_since(last) >= needed
+                }
+            };
+            if !rate_ok {
+                continue;
+            }
+
+            // 4. 决定发出时立即在状态机内更新锚点，不依赖 notify::send 返回值
+            out.push(AlertFiring { kind });
+            ch.firing = true;
+            ch.last_sent = Some(now);
         }
-        if mem.count >= cfg.streak && mem.ready(now, cfg.cooldown) {
-            mem.fire(now);
-            return Some(AlertKind::Memory);
-        }
-        None
+        out
     }
 }
 
@@ -140,540 +191,409 @@ impl AlertState {
 mod tests {
     use super::*;
 
-    #[test]
-    fn cpu_triggers_on_third_consecutive_point() {
-        let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        let mut st = AlertState::new();
-        // 连续 2 次不触发，第 3 次触发
-        assert_eq!(
-            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(1), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(2), AlertConfig::default()),
-            Some(AlertKind::Cpu)
-        );
+    fn at(base: Instant, secs: u64) -> Instant {
+        base + Duration::from_secs(secs)
     }
 
-    #[test]
-    fn thresholds_are_inclusive_at_top_and_exclusive_at_bottom() {
-        let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        // 恰好 90.0 算超限
-        let mut st = AlertState::new();
-        assert_eq!(
-            st.observe_with(CPU_THRESHOLD, 0, at(0), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(CPU_THRESHOLD, 0, at(1), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(CPU_THRESHOLD, 0, at(2), AlertConfig::default()),
-            Some(AlertKind::Cpu)
-        );
-
-        // 恰好 80.0 不清零（仍保持计数），79.99 才清零
-        let mut st = AlertState::new();
-        assert_eq!(
-            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(1), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(80.0, 0, at(2), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(3), AlertConfig::default()),
-            Some(AlertKind::Cpu)
-        );
-
-        let mut st = AlertState::new();
-        assert_eq!(
-            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(1), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(79.99, 0, at(2), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(3), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(4), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(5), AlertConfig::default()),
-            Some(AlertKind::Cpu)
-        );
+    // 以注入时间逐帧推进，步长不超过 MAX_SAMPLE_GAP_SECS 以避免触发断档保护
+    fn run_ticks(
+        st: &mut AlertState,
+        base: Instant,
+        cfg: AlertConfig,
+        from: u64,
+        to: u64,
+        step: u64,
+        input_at: impl Fn(u64) -> (AlertInput, bool),
+    ) -> Vec<(u64, AlertKind)> {
+        assert!(step <= MAX_SAMPLE_GAP_SECS);
+        let mut fired = Vec::new();
+        let mut t = from;
+        while t <= to {
+            let (input, has_cpu) = input_at(t);
+            for f in st.observe_with(input, has_cpu, at(base, t), cfg) {
+                fired.push((t, f.kind));
+            }
+            t += step;
+        }
+        fired
     }
 
-    #[test]
-    fn cooldown_blocks_then_allows_again() {
-        let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        let mut st = AlertState::new();
-        assert_eq!(
-            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(1), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(2), AlertConfig::default()),
-            Some(AlertKind::Cpu)
-        );
-
-        // 冷却期内再次连续 3 次超限：不触发，计数饱和停在 STREAK
-        let inside = 2 + 29 * 60;
-        assert_eq!(
-            st.observe_with(95.0, 0, at(inside), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(inside + 1), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(inside + 2), AlertConfig::default()),
-            None
-        );
-
-        // 恰好满 30 分钟：计数已满，直接触发并重新开始冷却
-        assert_eq!(
-            st.observe_with(95.0, 0, at(2 + 30 * 60), AlertConfig::default()),
-            Some(AlertKind::Cpu)
-        );
-        // 新冷却期内（再过 29 分钟）不应触发
-        assert_eq!(
-            st.observe_with(95.0, 0, at(2 + 60 * 60 - 60), AlertConfig::default()),
-            None
-        );
+    fn cpu_input(value: f64) -> AlertInput {
+        AlertInput {
+            sys_cpu: value,
+            max_app_cpu: 0.0,
+            mem_pressure_state: 0,
+        }
     }
 
-    #[test]
-    fn cpu_hysteresis_keeps_streak_between_thresholds() {
-        let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        let mut st = AlertState::new();
-        assert_eq!(
-            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(92.0, 0, at(1), AlertConfig::default()),
-            None
-        );
-        // 85 处于 [80, 90)：不清零也不自增，计数保持 2
-        assert_eq!(
-            st.observe_with(85.0, 0, at(2), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(85.0, 0, at(3), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(4), AlertConfig::default()),
-            Some(AlertKind::Cpu)
-        );
+    fn app_cpu_input(value: f64) -> AlertInput {
+        AlertInput {
+            sys_cpu: 0.0,
+            max_app_cpu: value,
+            mem_pressure_state: 0,
+        }
     }
 
-    #[test]
-    fn cpu_below_exit_threshold_resets_streak() {
-        let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        let mut st = AlertState::new();
-        assert_eq!(
-            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(1), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(79.0, 0, at(2), AlertConfig::default()),
-            None
-        ); // 低于 80：清零
-        assert_eq!(
-            st.observe_with(95.0, 0, at(3), AlertConfig::default()),
-            None
-        ); // 重新从 1 开始计数
-        assert_eq!(
-            st.observe_with(95.0, 0, at(4), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(5), AlertConfig::default()),
-            Some(AlertKind::Cpu)
-        );
-    }
-
-    #[test]
-    fn memory_warning_and_critical_trigger() {
-        let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        // 警告档位 2 连续 3 次触发
-        let mut st = AlertState::new();
-        assert_eq!(
-            st.observe_with(10.0, 1, at(0), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(10.0, 2, at(1), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(10.0, 2, at(2), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(10.0, 2, at(3), AlertConfig::default()),
-            Some(AlertKind::Memory)
-        );
-
-        // 紧张档位 3 连续 3 次触发
-        let mut st = AlertState::new();
-        assert_eq!(
-            st.observe_with(10.0, 3, at(0), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(10.0, 3, at(1), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(10.0, 3, at(2), AlertConfig::default()),
-            Some(AlertKind::Memory)
-        );
-    }
-
-    #[test]
-    fn memory_normal_resets_streak() {
-        let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        let mut st = AlertState::new();
-        assert_eq!(
-            st.observe_with(10.0, 3, at(0), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(10.0, 3, at(1), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(10.0, 1, at(2), AlertConfig::default()),
-            None
-        ); // 恢复正常：清零
-        assert_eq!(
-            st.observe_with(10.0, 0, at(3), AlertConfig::default()),
-            None
-        ); // 更低档位同样清零
-        assert_eq!(
-            st.observe_with(10.0, 2, at(4), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(10.0, 2, at(5), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(10.0, 2, at(6), AlertConfig::default()),
-            Some(AlertKind::Memory)
-        );
-    }
-
-    #[test]
-    fn cpu_wins_when_both_ready_same_round() {
-        let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        let mut st = AlertState::new();
-        assert_eq!(
-            st.observe_with(95.0, 3, at(0), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 3, at(1), AlertConfig::default()),
-            None
-        );
-        // 两者同轮达到 STREAK：先返回 CPU
-        assert_eq!(
-            st.observe_with(95.0, 3, at(2), AlertConfig::default()),
-            Some(AlertKind::Cpu)
-        );
-        // 内存满足状态保留，下一轮触发
-        assert_eq!(
-            st.observe_with(95.0, 3, at(3), AlertConfig::default()),
-            Some(AlertKind::Memory)
-        );
-        // 两者都进了冷却：不再触发
-        assert_eq!(
-            st.observe_with(95.0, 3, at(4), AlertConfig::default()),
-            None
-        );
-    }
-
-    #[test]
-    fn cooldowns_are_independent_per_kind() {
-        let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        let mut st = AlertState::new();
-        assert_eq!(
-            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(1), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(2), AlertConfig::default()),
-            Some(AlertKind::Cpu)
-        );
-        // CPU 刚通知 1 秒后：内存冷却从未开始，连续 3 次超限仍可正常触发
-        assert_eq!(
-            st.observe_with(10.0, 3, at(3), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(10.0, 3, at(4), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(10.0, 3, at(5), AlertConfig::default()),
-            Some(AlertKind::Memory)
-        );
-    }
-
-    #[test]
-    fn reset_clears_counts_and_cooldown() {
-        let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        let mut st = AlertState::new();
-        assert_eq!(
-            st.observe_with(95.0, 0, at(0), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(1), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(2), AlertConfig::default()),
-            Some(AlertKind::Cpu)
-        );
-
-        st.reset();
-        // 冷却被清除：紧接着重新从 0 计数，3 次后即可再次触发
-        assert_eq!(
-            st.observe_with(95.0, 0, at(3), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(4), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(95.0, 0, at(5), AlertConfig::default()),
-            Some(AlertKind::Cpu)
-        );
-
-        // 中途计数（未达 STREAK）同样被 reset 清掉
-        st.reset();
-        assert_eq!(
-            st.observe_with(10.0, 3, at(6), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(10.0, 3, at(7), AlertConfig::default()),
-            None
-        );
-        st.reset();
-        assert_eq!(
-            st.observe_with(10.0, 3, at(8), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(10.0, 3, at(9), AlertConfig::default()),
-            None
-        );
-        assert_eq!(
-            st.observe_with(10.0, 3, at(10), AlertConfig::default()),
-            Some(AlertKind::Memory)
-        );
-    }
-
-    #[test]
-    fn default_starts_from_clean_state() {
-        let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        let mut a = AlertState::new();
-        let mut b = AlertState::default();
-        for i in 0..3 {
-            assert_eq!(
-                a.observe_with(95.0, 3, at(i), AlertConfig::default()),
-                b.observe_with(95.0, 3, at(i), AlertConfig::default()),
-                "new 与 default 行为应一致"
-            );
+    fn mem_input(state: u64) -> AlertInput {
+        AlertInput {
+            sys_cpu: 0.0,
+            max_app_cpu: 0.0,
+            mem_pressure_state: state,
         }
     }
 
     #[test]
-    fn default_config_matches_existing_constants() {
+    fn default_config_and_constants() {
         let cfg = AlertConfig::default();
-        assert_eq!(cfg.cpu_threshold, CPU_THRESHOLD);
-        assert_eq!(cfg.cpu_exit_threshold, CPU_EXIT_THRESHOLD);
-        assert_eq!(cfg.streak, STREAK);
-        assert_eq!(cfg.cooldown, COOLDOWN);
+        assert_eq!(cfg.cpu_threshold, 75.0);
+        assert_eq!(cfg.cpu_exit_threshold, 65.0);
+        assert_eq!(cfg.app_cpu_threshold, 150.0);
+        assert_eq!(cfg.app_cpu_exit_threshold, 120.0);
+        assert_eq!(cfg.for_duration, Duration::from_secs(10));
+        assert_eq!(cfg.cooldown, Duration::from_secs(15 * 60));
+        assert_eq!(cfg.repeat, Duration::from_secs(30 * 60));
+        assert_eq!(MEM_ALERT_STATE, 2);
+        assert_eq!(MAX_SAMPLE_GAP_SECS, 15);
+        assert_eq!(
+            AlertKind::ALL,
+            [AlertKind::AppCpu, AlertKind::Cpu, AlertKind::Memory]
+        );
+        assert_eq!(AlertKind::AppCpu.tag(), "app_cpu");
+        assert_eq!(AlertKind::Cpu.tag(), "cpu");
+        assert_eq!(AlertKind::Memory.tag(), "mem");
     }
 
     #[test]
-    fn custom_cpu_threshold_and_hysteresis() {
+    fn normal_for_duration_fires_once_at_ten_seconds() {
         let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
+        let cfg = AlertConfig::default();
+        let mut st = AlertState::new();
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 0), cfg)
+            .is_empty());
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 5), cfg)
+            .is_empty());
+        let out = st.observe_with(cpu_input(75.0), true, at(base, 10), cfg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, AlertKind::Cpu);
+        // 当帧 value >= enter 才触发，且立即记录 last_sent
+        assert_eq!(st.cpu.pending_since, Some(at(base, 0)));
+        assert_eq!(st.cpu.last_sent, Some(at(base, 10)));
+        assert!(st.cpu.firing);
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 15), cfg)
+            .is_empty());
+    }
+
+    #[test]
+    fn hysteresis_keeps_pending_but_does_not_fire_inside_band() {
+        let base = Instant::now();
+        let cfg = AlertConfig::default();
+        // 场景一：带内保持 pending，回到进入线后立刻满足时长并触发
+        let mut st = AlertState::new();
+        assert!(st
+            .observe_with(app_cpu_input(160.0), true, at(base, 0), cfg)
+            .is_empty());
+        assert!(st
+            .observe_with(app_cpu_input(130.0), true, at(base, 5), cfg)
+            .is_empty());
+        assert_eq!(st.app_cpu.pending_since, Some(at(base, 0)));
+        let out = st.observe_with(app_cpu_input(150.0), true, at(base, 10), cfg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, AlertKind::AppCpu);
+
+        // 场景二：带内时间已满 10s，但当前值 < enter，仍不得触发
+        let mut st = AlertState::new();
+        assert!(st
+            .observe_with(app_cpu_input(160.0), true, at(base, 0), cfg)
+            .is_empty());
+        for t in [5, 10, 15] {
+            assert!(st
+                .observe_with(app_cpu_input(130.0), true, at(base, t), cfg)
+                .is_empty());
+        }
+        assert_eq!(st.app_cpu.pending_since, Some(at(base, 0)));
+        assert!(!st.app_cpu.firing);
+        let out = st.observe_with(app_cpu_input(160.0), true, at(base, 16), cfg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, AlertKind::AppCpu);
+    }
+
+    #[test]
+    fn below_exit_clears_pending_and_restarts_duration() {
+        let base = Instant::now();
+        let cfg = AlertConfig::default();
+        let mut st = AlertState::new();
+        assert!(st
+            .observe_with(app_cpu_input(160.0), true, at(base, 0), cfg)
+            .is_empty());
+        // 119 < 120 退出线：清 pending
+        assert!(st
+            .observe_with(app_cpu_input(119.0), true, at(base, 5), cfg)
+            .is_empty());
+        assert_eq!(st.app_cpu.pending_since, None);
+        assert!(st
+            .observe_with(app_cpu_input(160.0), true, at(base, 6), cfg)
+            .is_empty());
+        assert_eq!(st.app_cpu.pending_since, Some(at(base, 6)));
+        assert!(st
+            .observe_with(app_cpu_input(160.0), true, at(base, 10), cfg)
+            .is_empty()); // 累计 4s < 10s
+        let out = st.observe_with(app_cpu_input(160.0), true, at(base, 16), cfg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, AlertKind::AppCpu);
+    }
+
+    #[test]
+    fn memory_has_no_hysteresis() {
+        let base = Instant::now();
+        let cfg = AlertConfig::default();
+        let mut st = AlertState::new();
+        assert!(st
+            .observe_with(mem_input(2), true, at(base, 0), cfg)
+            .is_empty());
+        // <2 立即清 pending，无迟滞带
+        assert!(st
+            .observe_with(mem_input(1), true, at(base, 5), cfg)
+            .is_empty());
+        assert_eq!(st.memory.pending_since, None);
+        assert!(st
+            .observe_with(mem_input(2), true, at(base, 6), cfg)
+            .is_empty());
+        assert!(st
+            .observe_with(mem_input(2), true, at(base, 10), cfg)
+            .is_empty());
+        let out = st.observe_with(mem_input(2), true, at(base, 16), cfg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, AlertKind::Memory);
+
+        // 档位 3 同样作为 >=2 进入
+        let mut st = AlertState::new();
+        assert!(st
+            .observe_with(mem_input(3), true, at(base, 0), cfg)
+            .is_empty());
+        let out = st.observe_with(mem_input(3), true, at(base, 10), cfg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, AlertKind::Memory);
+    }
+
+    #[test]
+    fn missing_cpu_and_gap_clear_pending_and_reset_for_window() {
+        let base = Instant::now();
+        let cfg = AlertConfig::default();
+        let mut st = AlertState::new();
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 0), cfg)
+            .is_empty());
+        // t=60：gap=60 > 15s，清 pending 且当帧不触发
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 60), cfg)
+            .is_empty());
+        assert_eq!(st.cpu.pending_since, None);
+        assert_eq!(st.cpu.last_sent, None);
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 65), cfg)
+            .is_empty());
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 70), cfg)
+            .is_empty());
+        let out = st.observe_with(cpu_input(80.0), true, at(base, 75), cfg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, AlertKind::Cpu);
+        assert_eq!(st.cpu.last_sent, Some(at(base, 75)));
+
+        // !has_cpu 断档同样清 pending，且保留 last_sent
+        let mut st = AlertState::new();
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 0), cfg)
+            .is_empty());
+        assert!(st
+            .observe_with(cpu_input(80.0), false, at(base, 5), cfg)
+            .is_empty());
+        assert_eq!(st.cpu.pending_since, None);
+        assert_eq!(st.cpu.last_sent, None);
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 6), cfg)
+            .is_empty());
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 10), cfg)
+            .is_empty());
+        let out = st.observe_with(cpu_input(80.0), true, at(base, 16), cfg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, AlertKind::Cpu);
+    }
+
+    #[test]
+    fn gap_boundary_is_strictly_greater_than_limit() {
+        let base = Instant::now();
         let cfg = AlertConfig {
-            cpu_threshold: 70.0,
-            cpu_exit_threshold: 60.0,
+            for_duration: Duration::from_secs(20),
             ..AlertConfig::default()
         };
+        // gap == 15s 不算断档，pending 保留
         let mut st = AlertState::new();
-        assert_eq!(st.observe_with(75.0, 0, at(0), cfg), None);
-        // 65 处于 [60, 70)：保持计数 1
-        assert_eq!(st.observe_with(65.0, 0, at(1), cfg), None);
-        // 低于 60：清零
-        assert_eq!(st.observe_with(59.9, 0, at(2), cfg), None);
-        assert_eq!(st.observe_with(70.0, 0, at(3), cfg), None); // 恰好 70 算超限
-        assert_eq!(st.observe_with(75.0, 0, at(4), cfg), None);
-        assert_eq!(st.observe_with(60.0, 0, at(5), cfg), None); // 恰好 60 保持计数
-        assert_eq!(st.observe_with(75.0, 0, at(6), cfg), Some(AlertKind::Cpu));
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 0), cfg)
+            .is_empty());
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 15), cfg)
+            .is_empty());
+        assert_eq!(st.cpu.pending_since, Some(at(base, 0)));
+        let out = st.observe_with(cpu_input(80.0), true, at(base, 20), cfg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, AlertKind::Cpu);
+
+        // gap == 16s 触发断档，pending 清零
+        let mut st = AlertState::new();
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 0), cfg)
+            .is_empty());
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 16), cfg)
+            .is_empty());
+        assert_eq!(st.cpu.pending_since, None);
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 20), cfg)
+            .is_empty());
     }
 
     #[test]
-    fn custom_streak_one_and_five() {
+    fn gap_and_missing_cpu_keep_last_sent_and_cooldown() {
         let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        let one = AlertConfig {
-            streak: 1,
-            ..AlertConfig::default()
-        };
+        let cfg = AlertConfig::default();
         let mut st = AlertState::new();
-        assert_eq!(st.observe_with(95.0, 0, at(0), one), Some(AlertKind::Cpu));
-        assert_eq!(
-            st.observe_with(10.0, 2, at(1), one),
-            Some(AlertKind::Memory)
-        );
+        let fired = run_ticks(&mut st, base, cfg, 0, 10, 5, |_| (cpu_input(80.0), true));
+        assert_eq!(fired, vec![(10, AlertKind::Cpu)]);
+        assert_eq!(st.cpu.last_sent, Some(at(base, 10)));
 
-        let five = AlertConfig {
-            streak: 5,
-            ..AlertConfig::default()
+        // gap > 15s 与 !has_cpu 均不清 last_sent / firing
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 60), cfg)
+            .is_empty());
+        assert_eq!(st.cpu.pending_since, None);
+        assert_eq!(st.cpu.last_sent, Some(at(base, 10)));
+        assert!(st.cpu.firing);
+        assert!(st
+            .observe_with(cpu_input(80.0), false, at(base, 61), cfg)
+            .is_empty());
+        assert_eq!(st.cpu.last_sent, Some(at(base, 10)));
+
+        // 重新累计满足 for，但 firing 期间受 repeat=30min 门限限制
+        let fired = run_ticks(&mut st, base, cfg, 62, 72, 5, |_| (cpu_input(80.0), true));
+        assert!(fired.is_empty());
+        assert_eq!(st.cpu.last_sent, Some(at(base, 10)));
+
+        // 缩短 repeat 后仍以原 last_sent=t=10 为锚点，不会被断档重置
+        let short_repeat = AlertConfig {
+            repeat: Duration::from_secs(70),
+            ..cfg
         };
-        let mut st = AlertState::new();
-        for i in 0..4 {
-            assert_eq!(st.observe_with(95.0, 3, at(i), five), None);
-        }
-        assert_eq!(st.observe_with(95.0, 3, at(4), five), Some(AlertKind::Cpu));
-        assert_eq!(
-            st.observe_with(10.0, 3, at(5), five),
-            Some(AlertKind::Memory)
-        );
+        let fired = run_ticks(&mut st, base, short_repeat, 77, 82, 5, |_| {
+            (cpu_input(80.0), true)
+        });
+        assert_eq!(fired, vec![(82, AlertKind::Cpu)]);
+        assert_eq!(st.cpu.last_sent, Some(at(base, 82)));
     }
 
     #[test]
-    fn custom_cooldown() {
+    fn repeat_gate_requires_thirty_minutes_while_firing() {
         let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        let cfg = AlertConfig {
-            streak: 1,
-            cooldown: Duration::from_secs(10),
-            ..AlertConfig::default()
-        };
+        let cfg = AlertConfig::default();
         let mut st = AlertState::new();
-        assert_eq!(st.observe_with(95.0, 0, at(0), cfg), Some(AlertKind::Cpu));
-        assert_eq!(st.observe_with(95.0, 0, at(9), cfg), None);
-        assert_eq!(st.observe_with(95.0, 0, at(10), cfg), Some(AlertKind::Cpu));
-        // 内存通道独立冷却
+        // 持续越限，每 5s 一帧覆盖 30min 重发门限前后
+        let fired = run_ticks(&mut st, base, cfg, 0, 10 + 30 * 60 + 5, 5, |_| {
+            (cpu_input(80.0), true)
+        });
         assert_eq!(
-            st.observe_with(10.0, 2, at(11), cfg),
-            Some(AlertKind::Memory)
+            fired,
+            vec![(10, AlertKind::Cpu), (10 + 30 * 60, AlertKind::Cpu)]
         );
-        assert_eq!(st.observe_with(10.0, 2, at(20), cfg), None);
-        assert_eq!(
-            st.observe_with(10.0, 2, at(21), cfg),
-            Some(AlertKind::Memory)
-        );
+        assert_eq!(st.cpu.last_sent, Some(at(base, 10 + 30 * 60)));
+        assert!(st.cpu.firing);
     }
 
     #[test]
-    fn lowering_threshold_and_streak_does_not_fire_on_stale_saturated_count() {
+    fn new_episode_after_exit_respects_cooldown() {
         let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        let old = AlertConfig {
-            streak: 10,
-            ..AlertConfig::default()
-        };
-        let new = AlertConfig {
-            cpu_threshold: 70.0,
-            cpu_exit_threshold: 60.0,
-            streak: 3,
-            ..AlertConfig::default()
-        };
+        let cfg = AlertConfig::default();
         let mut st = AlertState::new();
-        // 按旧配置累积 9 次 95%，计数饱和在 9
-        for i in 0..9 {
-            assert_eq!(st.observe_with(95.0, 0, at(i), old), None);
-        }
-        // 改配后输入 65% 低于新阈值 70%：即便处于迟滞区间也不得触发旧计数告警
-        assert_eq!(st.observe_with(65.0, 0, at(9), new), None);
-        assert_eq!(st.observe_with(65.0, 0, at(10), new), None);
-        // 低于新退出阈值 60% 才清零旧计数，随后按新规则重新计数
-        assert_eq!(st.observe_with(59.0, 0, at(11), new), None);
-        assert_eq!(st.observe_with(70.0, 0, at(12), new), None);
-        assert_eq!(st.observe_with(70.0, 0, at(13), new), None);
-        assert_eq!(st.observe_with(70.0, 0, at(14), new), Some(AlertKind::Cpu));
+        let fired = run_ticks(&mut st, base, cfg, 0, 10, 5, |_| (cpu_input(80.0), true));
+        assert_eq!(fired, vec![(10, AlertKind::Cpu)]);
+
+        // t=5m 跌穿退出线 65：firing=false 且 pending 清空
+        let fired = run_ticks(&mut st, base, cfg, 15, 300, 5, |_| (cpu_input(64.0), true));
+        assert!(fired.is_empty());
+        assert!(!st.cpu.firing);
+        assert_eq!(st.cpu.pending_since, None);
+        assert_eq!(st.cpu.last_sent, Some(at(base, 10)));
+        let fired = run_ticks(&mut st, base, cfg, 305, 355, 5, |_| (cpu_input(64.0), true));
+        assert!(fired.is_empty());
+
+        // t=6m 重新越限，for 满足但 cooldown=15min 未过，不发；
+        // 冷却在 t=10+15m=910 才满，此后首帧触发
+        let fired = run_ticks(&mut st, base, cfg, 360, 910, 5, |_| (cpu_input(80.0), true));
+        assert_eq!(fired, vec![(910, AlertKind::Cpu)]);
+        assert_eq!(st.cpu.last_sent, Some(at(base, 910)));
+        assert!(st.cpu.firing);
     }
 
     #[test]
-    fn config_change_clears_stale_cpu_count_in_hysteresis() {
+    fn cooldown_elapsed_but_only_hysteresis_band_does_not_fire() {
         let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        // 场景一：降低 streak，旧计数不得让下一帧立即触发
-        let old = AlertConfig {
-            streak: 5,
-            ..AlertConfig::default()
-        };
-        let new = AlertConfig { streak: 2, ..old };
+        let cfg = AlertConfig::default();
         let mut st = AlertState::new();
-        for i in 0..4 {
-            assert_eq!(st.observe_with(95.0, 0, at(i), old), None);
-        }
-        // 85 处于迟滞区，计数保持 4
-        assert_eq!(st.observe_with(85.0, 0, at(4), old), None);
-        st.on_config_changed(old, new);
-        // 需重新满足新 streak=2 次才触发
-        assert_eq!(st.observe_with(95.0, 0, at(5), new), None);
-        assert_eq!(st.observe_with(95.0, 0, at(6), new), Some(AlertKind::Cpu));
+        let fired = run_ticks(&mut st, base, cfg, 0, 10, 5, |_| (cpu_input(80.0), true));
+        assert_eq!(fired, vec![(10, AlertKind::Cpu)]);
 
-        // 场景二：降低 cpu_threshold，迟滞区残留计数不得立即触发
+        // 跌穿退出线让 firing=false，然后一直停留在迟滞带 [65, 75)
+        let fired = run_ticks(&mut st, base, cfg, 15, 20, 5, |_| (cpu_input(60.0), true));
+        assert!(fired.is_empty());
+        assert!(!st.cpu.firing);
+        let fired = run_ticks(&mut st, base, cfg, 25, 10 + 15 * 60 + 60, 10, |_| {
+            (cpu_input(70.0), true)
+        });
+        assert!(fired.is_empty());
+        assert_eq!(st.cpu.pending_since, None);
+        assert_eq!(st.cpu.last_sent, Some(at(base, 10)));
+
+        // 已有 pending 且冷却已过，但当前值仅在迟滞带内：仍不得触发
+        let mut st = AlertState::new();
+        let fired = run_ticks(&mut st, base, cfg, 0, 10, 5, |_| (cpu_input(80.0), true));
+        assert_eq!(fired, vec![(10, AlertKind::Cpu)]);
+        let fired = run_ticks(&mut st, base, cfg, 15, 25, 5, |_| (cpu_input(60.0), true));
+        assert!(fired.is_empty());
+        let fired = run_ticks(&mut st, base, cfg, 30, 40, 5, |_| (cpu_input(80.0), true));
+        assert!(fired.is_empty()); // pending 从 30 起，冷却未满
+        assert_eq!(st.cpu.pending_since, Some(at(base, 30)));
+        let fired = run_ticks(&mut st, base, cfg, 45, 10 + 15 * 60 + 60, 10, |_| {
+            (cpu_input(70.0), true)
+        });
+        assert!(fired.is_empty());
+        assert_eq!(st.cpu.pending_since, Some(at(base, 30)));
+        assert_eq!(st.cpu.last_sent, Some(at(base, 10)));
+    }
+
+    #[test]
+    fn all_three_channels_fire_together_in_all_order() {
+        let base = Instant::now();
+        let cfg = AlertConfig::default();
+        let mut st = AlertState::new();
+        let input = AlertInput {
+            sys_cpu: 80.0,
+            max_app_cpu: 160.0,
+            mem_pressure_state: 2,
+        };
+        assert!(st.observe_with(input, true, at(base, 0), cfg).is_empty());
+        assert!(st.observe_with(input, true, at(base, 5), cfg).is_empty());
+        let out = st.observe_with(input, true, at(base, 10), cfg);
+        let kinds: Vec<AlertKind> = out.iter().map(|f| f.kind).collect();
+        assert_eq!(kinds, AlertKind::ALL.to_vec());
+    }
+
+    #[test]
+    fn on_config_changed_clears_pending_and_keeps_last_sent() {
+        let base = Instant::now();
         let old = AlertConfig::default();
         let new = AlertConfig {
             cpu_threshold: 70.0,
@@ -681,44 +601,95 @@ mod tests {
             ..old
         };
         let mut st = AlertState::new();
-        assert_eq!(st.observe_with(95.0, 0, at(0), old), None);
-        assert_eq!(st.observe_with(95.0, 0, at(1), old), None);
-        assert_eq!(st.observe_with(85.0, 0, at(2), old), None); // 迟滞保持计数 2
+        let fired = run_ticks(&mut st, base, old, 0, 10, 5, |_| (cpu_input(80.0), true));
+        assert_eq!(fired, vec![(10, AlertKind::Cpu)]);
+        assert_eq!(st.cpu.last_sent, Some(at(base, 10)));
+
+        // 先跌穿退出线结束 episode，再建立新的 pending 后改配
+        assert!(st
+            .observe_with(cpu_input(60.0), true, at(base, 15), old)
+            .is_empty());
+        assert_eq!(st.cpu.pending_since, None);
+        assert!(!st.cpu.firing);
+        assert!(st
+            .observe_with(cpu_input(80.0), true, at(base, 20), old)
+            .is_empty());
+        assert_eq!(st.cpu.pending_since, Some(at(base, 20)));
         st.on_config_changed(old, new);
-        assert_eq!(st.observe_with(85.0, 0, at(3), new), None);
-        assert_eq!(st.observe_with(85.0, 0, at(4), new), None);
-        assert_eq!(st.observe_with(85.0, 0, at(5), new), Some(AlertKind::Cpu));
+        assert_eq!(st.cpu.pending_since, None);
+        assert_eq!(st.cpu.last_sent, Some(at(base, 10)));
+        assert!(!st.cpu.firing);
+
+        // 冷却锚点不变：满足 for 但 cooldown=15min 未过，不得绕过
+        let fired = run_ticks(&mut st, base, new, 25, 40, 5, |_| (cpu_input(80.0), true));
+        assert!(fired.is_empty());
+        assert_eq!(st.cpu.last_sent, Some(at(base, 10)));
+
+        // 配置相同则不清除 pending
+        st.on_config_changed(new, new);
+        assert!(st.cpu.pending_since.is_some());
     }
 
     #[test]
-    fn config_change_preserves_cooldown() {
+    fn clear_pending_all_keeps_firing_and_last_sent() {
         let base = Instant::now();
-        let at = |s: u64| base + Duration::from_secs(s);
-        let old = AlertConfig::default();
-        let new = AlertConfig { streak: 1, ..old };
+        let cfg = AlertConfig::default();
         let mut st = AlertState::new();
-        assert_eq!(st.observe_with(95.0, 3, at(0), old), None);
-        assert_eq!(st.observe_with(95.0, 3, at(1), old), None);
-        assert_eq!(st.observe_with(95.0, 3, at(2), old), Some(AlertKind::Cpu));
-        assert_eq!(
-            st.observe_with(10.0, 3, at(3), old),
-            Some(AlertKind::Memory)
-        );
+        let input = AlertInput {
+            sys_cpu: 80.0,
+            max_app_cpu: 160.0,
+            mem_pressure_state: 2,
+        };
+        let fired = run_ticks(&mut st, base, cfg, 0, 10, 5, |_| (input, true));
+        assert_eq!(fired.len(), 3);
+        assert!(st.observe_with(input, true, at(base, 15), cfg).is_empty());
+        st.clear_pending_all();
+        assert_eq!(st.app_cpu.pending_since, None);
+        assert_eq!(st.cpu.pending_since, None);
+        assert_eq!(st.memory.pending_since, None);
+        assert!(st.app_cpu.firing && st.cpu.firing && st.memory.firing);
+        assert_eq!(st.app_cpu.last_sent, Some(at(base, 10)));
+        assert_eq!(st.cpu.last_sent, Some(at(base, 10)));
+        assert_eq!(st.memory.last_sent, Some(at(base, 10)));
+    }
 
-        st.on_config_changed(old, new);
-        // streak=1 使计数当帧即满，但 CPU/内存冷却起点保留，冷却期内均不得触发
-        assert_eq!(st.observe_with(95.0, 3, at(4), new), None);
-        assert_eq!(st.observe_with(10.0, 3, at(5), new), None);
-        assert_eq!(st.observe_with(95.0, 3, at(2 + 30 * 60 - 1), new), None);
-        assert_eq!(st.observe_with(10.0, 3, at(3 + 30 * 60 - 1), new), None);
-        // CPU 冷却满 30 分钟先触发，内存下一帧随后触发（各自冷却仍独立）
-        assert_eq!(
-            st.observe_with(95.0, 3, at(2 + 30 * 60), new),
-            Some(AlertKind::Cpu)
-        );
-        assert_eq!(
-            st.observe_with(10.0, 3, at(3 + 30 * 60), new),
-            Some(AlertKind::Memory)
-        );
+    #[test]
+    fn reset_clears_cooldown_and_tick() {
+        let base = Instant::now();
+        let cfg = AlertConfig::default();
+        let mut st = AlertState::new();
+        let fired = run_ticks(&mut st, base, cfg, 0, 10, 5, |_| (cpu_input(80.0), true));
+        assert_eq!(fired, vec![(10, AlertKind::Cpu)]);
+        assert_eq!(st.cpu.last_sent, Some(at(base, 10)));
+
+        st.reset();
+        assert_eq!(st.cpu.last_sent, None);
+        assert!(!st.cpu.firing);
+        assert_eq!(st.cpu.pending_since, None);
+        assert_eq!(st.last_tick_at, None);
+        // 冷却已清空：重新累计 10s 即可再次触发
+        let fired = run_ticks(&mut st, base, cfg, 11, 21, 5, |_| (cpu_input(80.0), true));
+        assert_eq!(fired, vec![(21, AlertKind::Cpu)]);
+    }
+
+    #[test]
+    fn new_and_default_are_equivalent() {
+        let base = Instant::now();
+        let cfg = AlertConfig::default();
+        let mut a = AlertState::new();
+        let mut b = AlertState::default();
+        let input = AlertInput {
+            sys_cpu: 80.0,
+            max_app_cpu: 160.0,
+            mem_pressure_state: 2,
+        };
+        for t in [0, 5, 10] {
+            let x = a.observe_with(input, true, at(base, t), cfg);
+            let y = b.observe_with(input, true, at(base, t), cfg);
+            assert_eq!(x.len(), y.len());
+            for (l, r) in x.iter().zip(y.iter()) {
+                assert_eq!(l.kind, r.kind);
+            }
+        }
     }
 }

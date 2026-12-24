@@ -46,7 +46,7 @@ English | [简体中文](README.zh-CN.md)
 - **App ranking & summaries**: 14 fixed app slots, clickable CPU / Mem / Proc / Net / Disk headers for sorting and direction (persisted), followed by "User Apps Total", "System/Background" (expands to the top 20 processes without an `.app` bundle) and "Overall Load".
 - **App submenu**: top 3 CPU-burning processes (name + PID + CPU% + memory), Copy Details (plain text including the main process path), Quit (`SIGTERM`) and Force Quit (`SIGKILL`).
 - **System dashboards**: Memory (pressure band, physical/used/cached/swap, App/Wired/Compressed), Battery (charge, power source, max capacity, cycle count, temperature), Storage (capacity, free space, plus S.M.A.R.T. health, wear percentage and power-on hours), aligned with Activity Monitor definitions.
-- **Alerts & leak watch**: High-Load Alerts (off by default) notify on sustained whole-machine CPU or memory pressure and name the top app; the optional memory-leak watch (off by default) flags apps growing ≥512 MiB over 10 minutes using an in-memory window only.
+- **Alerts & leak watch**: High-Load Alerts (off by default) run three independent channels — single-app CPU, whole-machine CPU, and memory pressure — with configurable duration, cooldown and repeat interval, naming the top app; the optional memory-leak watch (off by default) flags apps growing ≥512 MiB over 10 minutes using an in-memory window only.
 - **Settings & i18n**: graphical toggles for dashboards, status bar mode, rotation interval, icon style, alert rules, Launch at Login and UI language (English / 简体中文, **defaults to English**), persisted in `NSUserDefaults`. Idle sampling backs off from 5s to 10s; opening the menu never raises the cadence.
 
 ## Quick Start
@@ -111,9 +111,11 @@ Settings
 ├ Dot Breathing Animation (on by default; off = static dot)
 ├ High-Load Alerts
 ├ Alert Rules ›
-│  ├ CPU Threshold (exits at threshold − 10) › 70% / 80% / 90% / 95%
-│  ├ Consecutive Samples (5s/10s cadence) › 2 / 3 / 5 / 10
-│  ├ Alert Cooldown (per alert kind) › 10 / 30 / 60 minutes
+│  ├ System CPU Threshold (exits 10 pts below) › 70% / 75% / 80% / 90%
+│  ├ App CPU Threshold (exits 30 pts below) › 100% / 150% / 200% / 300%
+│  ├ Duration (continuously above threshold) › 10 / 20 / 30 / 60 s
+│  ├ Alert Cooldown (new episode, per channel) › 15 / 30 / 60 minutes
+│  ├ Repeat Interval (while alert stays active) › 15 / 30 / 60 minutes
 │  └ Memory-Leak Watch (alerts on ≥512 MiB growth in 10 min)
 ├ Launch at Login (disabled outside a .app bundle or on macOS < 13)
 └ Language › 简体中文 / English
@@ -124,7 +126,7 @@ Settings take effect immediately (the menu is rebuilt outside AppKit menu tracki
 ### Self-tests
 
 ```bash
-cargo test                     # 146 unit tests
+cargo test                     # 175 unit tests
 cargo clippy --all-targets -- -D warnings
 cargo run -- --dump            # print one menu snapshot as text lines to stdout
 cargo run -- --selftest        # headless check: ObjC target, menu build and update
@@ -150,9 +152,11 @@ All preferences are stored as strings in `NSUserDefaults` (domain `com.echo.x-mo
 | `XMonSortKey` | Sort column | `cpu` / `mem` / `count` / `net` / `disk` | `cpu` |
 | `XMonSortDir` | Sort direction | `asc` / `desc` | `desc` |
 | `XMonAlert` | High-Load Alerts | `1` / `0` | `0` |
-| `XMonAlertCpu` | CPU alert threshold (exit = threshold − 10) | `50`–`99` | `90` |
-| `XMonAlertStreak` | Consecutive over-limit samples | `1`–`60` | `3` |
-| `XMonAlertCooldownMin` | Per-kind alert cooldown in minutes | `1`–`1440` | `30` |
+| `XMonAlertCpu` | Whole-machine CPU threshold (exit = threshold − 10) | `50`–`99` | `75` |
+| `XMonAlertAppCpu` | Single-app CPU threshold (exit = threshold − 30) | `100`–`600` | `150` |
+| `XMonAlertForSecs` | Continuous over-limit duration in seconds | `5`–`300` | `10` |
+| `XMonAlertCooldownMin` | Cooldown before a new alert episode, in minutes | `1`–`1440` | `15` |
+| `XMonAlertRepeatMin` | Repeat interval while an alert stays active, in minutes | `5`–`1440` | `30` |
 | `XMonLeakAlert` | Memory-leak watch | `1` / `0` | `0` |
 
 ```bash
@@ -202,7 +206,7 @@ CFRunLoopTimer (main thread: 5s / 10s idle back-off; no speed-up while menu is o
 |---|---|
 | `src/main.rs` | CFRunLoop timer, adaptive interval, `AppState` (`thread_local` on main thread), alert/leak driving, `--dump` / `--selftest` / `--notify-test` |
 | `src/sampler.rs` | Process sampling & per-app aggregation, sorting, rotation queue, Lag Analysis, 1-minute peak window, `Row` model and text rendering, tooltip |
-| `src/alert.rs` | High-load alert pure state machine (consecutive samples, hysteresis exit, per-kind cooldown) |
+| `src/alert.rs` | High-load alert pure state machine (three independent channels, duration + hysteresis, cooldown/repeat, gap protection) |
 | `src/leak.rs` | Memory-leak watch (600 s in-memory window, growth criteria and cooldown) |
 | `src/appmeta.rs` | Localized app names and icon paths, caching and background warm-up |
 | `src/procinfo.rs` | Task info, throttling state and system load helpers |
@@ -257,7 +261,7 @@ A: 100% means one fully loaded core, so multi-core apps can exceed it. "Whole-ma
 - `storage.rs` links the legacy `statfs` ABI (non-INODE64 layout) and allocates the full 2168-byte buffer; if macOS removes that ABI, switch to `statfs$INODE64` and its struct.
 - Network monitoring relies on the private `NetworkStatistics.framework` (same source as `nettop`/Activity Monitor); if a future macOS removes or renames its symbols, the Network column silently shows `-` (the shim logs one diagnostic line on failure).
 - Battery max-capacity parsing assumes the Apple Silicon `MaxCapacity` (percent) layout when `MaxCapacity <= 100`; verify on new hardware generations if the ioreg schema changes.
-- High-load alerts require system notification permission; once denied, no further prompt appears.
+- High-load alerts require system notification permission; once denied, no further prompt appears, but enabling permission later in System Settings takes effect without restarting the app.
 - The 1-minute peak and Lag Analysis only cover sample time (5s/10s cadence); spikes shorter than the sampling interval can be missed.
 - "Quit App" is unavailable when the main process cannot be identified or the current user cannot signal it (no submenu is shown).
 - Ad-hoc signed local builds may be blocked by Gatekeeper; see [FAQ](#faq).

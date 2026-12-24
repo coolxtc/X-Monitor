@@ -275,35 +275,67 @@ fn tick(state: &mut AppState) -> f64 {
         state.leak.reset();
         None
     };
-    // 高负载通知（默认关闭）：阈值/连续次数/冷却可配，正文点名最高应用；
+    // 高负载通知（默认关闭）：App CPU / 整机 CPU / 内存压力三通道互相独立；
     // 仅在真正触发时才查找最高应用，关闭时零额外遍历与分配
-    let alert_body = if settings.alert_enabled && has_cpu {
+    let alert_bodies: Vec<(alert::AlertKind, String)> = if settings.alert_enabled {
         let cfg = config::alert_config_from(settings);
+        let max_app_cpu = snap.apps.iter().fold(0.0_f64, |m, a| m.max(a.cpu));
         state
             .alert
-            .observe_with(sys_cpu, mem_state, now, cfg)
-            .map(|kind| match kind {
-                alert::AlertKind::Cpu => {
-                    let top = top_app_by(&snap, |a| a.cpu, settings.lang);
-                    tr(settings.lang, Msg::AlertCpu)
-                        .replace("{t}", &format!("{:.0}", cfg.cpu_threshold))
-                        .replace("{s}", &cfg.streak.to_string())
-                        .replace("{v}", &format!("{:.1}", sys_cpu))
-                        .replace("{app}", &top)
-                }
-                alert::AlertKind::Memory => {
-                    let top = top_app_by(&snap, |a| a.mem_kb as f64, settings.lang);
-                    tr(settings.lang, Msg::AlertMem)
-                        .replace(
-                            "{v}",
-                            meminfo::level_name(mem_state, mem_free, settings.lang),
-                        )
-                        .replace("{app}", &top)
-                }
+            .observe_with(
+                alert::AlertInput {
+                    sys_cpu,
+                    max_app_cpu,
+                    mem_pressure_state: mem_state,
+                },
+                has_cpu,
+                now,
+                cfg,
+            )
+            .into_iter()
+            .map(|f| {
+                let body = match f.kind {
+                    alert::AlertKind::AppCpu => {
+                        let (app, v) = snap
+                            .apps
+                            .iter()
+                            .max_by(|a, b| {
+                                a.cpu
+                                    .partial_cmp(&b.cpu)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .map(|a| (a.display_or_name(), a.cpu))
+                            .unwrap_or(("-", 0.0));
+                        tr(settings.lang, Msg::AlertAppCpu)
+                            .replace("{app}", app)
+                            .replace("{t}", &format!("{:.0}", cfg.app_cpu_threshold))
+                            .replace("{s}", &settings.alert_for_secs.to_string())
+                            .replace("{v}", &format!("{:.1}", v))
+                    }
+                    alert::AlertKind::Cpu => {
+                        let top = top_app_by(&snap, |a| a.cpu, settings.lang);
+                        tr(settings.lang, Msg::AlertCpu)
+                            .replace("{t}", &format!("{:.0}", cfg.cpu_threshold))
+                            .replace("{s}", &settings.alert_for_secs.to_string())
+                            .replace("{v}", &format!("{:.1}", sys_cpu))
+                            .replace("{app}", &top)
+                    }
+                    alert::AlertKind::Memory => {
+                        let top = top_app_by(&snap, |a| a.mem_kb as f64, settings.lang);
+                        tr(settings.lang, Msg::AlertMem)
+                            .replace(
+                                "{v}",
+                                meminfo::level_name(mem_state, mem_free, settings.lang),
+                            )
+                            .replace("{app}", &top)
+                    }
+                };
+                (f.kind, body)
             })
+            .collect()
     } else {
         state.alert.reset();
-        None
+        Vec::new()
     };
     // 缓存本次采样：点击表头排序时用它立即重排刷新
     state.last_snap = Some(snap);
@@ -318,8 +350,8 @@ fn tick(state: &mut AppState) -> f64 {
         settings.dot_breath,
     );
 
-    if let Some(body) = alert_body {
-        let _ = notify::send("X-Monitor", &body);
+    for (kind, body) in alert_bodies {
+        let _ = notify::send(kind.tag(), "X-Monitor", &body);
     }
 
     // 内存泄漏观察哨：通知在状态栏刷新后统一发出
@@ -329,7 +361,7 @@ fn tick(state: &mut AppState) -> f64 {
             .replace("{from}", &sampler::human_mem(ev.from_kb))
             .replace("{to}", &sampler::human_mem(ev.to_kb))
             .replace("{app}", &ev.app);
-        let _ = notify::send("X-Monitor", &body);
+        let _ = notify::send("leak", "X-Monitor", &body);
     }
     sys_cpu
 }
@@ -369,7 +401,7 @@ fn apply_settings() {
             None => return,
         };
         let settings = config::settings();
-        // 告警改配时重置对应通道计数（保留冷却），旧配置取自最近一次采样的快照
+        // 告警改配时清空各通道 pending（保留冷却），旧配置取自最近一次采样的快照
         if let Some(old_snap) = state.last_snap.as_ref() {
             state.alert.on_config_changed(
                 config::alert_config_from(old_snap.settings),
@@ -752,7 +784,11 @@ fn main() {
             eprintln!("[notify-test] available={}", notify::available());
             eprintln!("[notify-test] request_auth={}", notify::request_auth());
             std::thread::sleep(std::time::Duration::from_millis(800));
-            let ok = notify::send("X-Monitor", "X-Monitor test notification / 测试通知");
+            let ok = notify::send(
+                "test",
+                "X-Monitor",
+                "X-Monitor test notification / 测试通知",
+            );
             eprintln!("[notify-test] send={}", ok);
             std::thread::sleep(std::time::Duration::from_millis(500));
             return;
