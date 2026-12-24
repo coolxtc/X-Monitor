@@ -2,9 +2,10 @@
 // 健康信息（S.M.A.R.T. / 寿命消耗 / 通电时长）来自低频 diskutil -plist 缓存，
 // 主线程只读缓存；TTL 过期时由后台线程 stale-while-revalidate 刷新（5 分钟 TTL），
 // 不在 5s/10s 采样主循环或菜单展开回调里同步 fork。
-// 注意：链接的是 legacy `statfs` ABI（i16/i16 开头 + 8 字节 long 字段），不是 INODE64 新布局。
-// 缓冲区按 legacy struct statfs 完整大小 2168 字节分配，不依赖当前内核实际写入长度；
-// 改动布局前先对照 /usr/include/sys/mount.h 实测 sizeof/offset。
+// 统一使用 INODE64 布局（__DARWIN_STRUCT_STATFS64）：
+// x86_64 同时保留 legacy `_statfs` 与 `_statfs$INODE64`，SDK 默认链接后者；
+// arm64 只保留 `_statfs`，且它就是 INODE64 布局。按架构选符号，避免 Apple Silicon 上字段错位。
+// 缓冲区按完整 struct statfs 大小 2168 字节分配，不依赖当前内核实际写入长度。
 use std::ffi::c_void;
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -16,28 +17,24 @@ const HEALTH_RETRY_TTL: Duration = Duration::from_secs(20); // 探测失败后�
 const DISKUTIL_TIMEOUT: Duration = Duration::from_secs(5);
 const DATA_VOLUME: &str = "/System/Volumes/Data";
 
-const STATFS_LEGACY_SIZE: usize = 2168;
-const STATFS_FIELDS_SIZE: usize = 64; // 到 f_ffree 结束（含对齐）
+const STATFS_INODE64_SIZE: usize = 2168;
+const STATFS_FIELDS_SIZE: usize = 48; // 到 f_ffree 结束
 
 #[repr(C)]
 struct StatFs {
-    f_otype: i16,
-    f_oflags: i16,
-    f_bsize: i64,
-    f_iosize: i64,
-    f_blocks: i64,
-    f_bfree: i64,
-    f_bavail: i64,
-    f_files: i64,
-    f_ffree: i64,
+    f_bsize: u32,
+    f_iosize: i32,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64,
+    f_files: u64,
+    f_ffree: u64,
     // 后续字段不需要，但 statfs 可能写出整个结构体
-    _pad: [u8; STATFS_LEGACY_SIZE - STATFS_FIELDS_SIZE],
+    _pad: [u8; STATFS_INODE64_SIZE - STATFS_FIELDS_SIZE],
 }
 impl StatFs {
     fn zeroed() -> Self {
         Self {
-            f_otype: 0,
-            f_oflags: 0,
             f_bsize: 0,
             f_iosize: 0,
             f_blocks: 0,
@@ -45,12 +42,14 @@ impl StatFs {
             f_bavail: 0,
             f_files: 0,
             f_ffree: 0,
-            _pad: [0; STATFS_LEGACY_SIZE - STATFS_FIELDS_SIZE],
+            _pad: [0; STATFS_INODE64_SIZE - STATFS_FIELDS_SIZE],
         }
     }
 }
 
 extern "C" {
+    #[cfg_attr(target_arch = "x86_64", link_name = "statfs$INODE64")]
+    #[cfg_attr(target_arch = "aarch64", link_name = "statfs")]
     fn statfs(path: *const std::ffi::c_char, buf: *mut c_void) -> i32;
 }
 
@@ -394,9 +393,14 @@ mod tests {
     }
 
     #[test]
-    fn statfs_buffer_covers_legacy_struct() {
-        // legacy struct statfs 实测 sizeof 为 2168，缓冲区必须完整覆盖
-        assert_eq!(std::mem::size_of::<StatFs>(), STATFS_LEGACY_SIZE);
+    fn statfs_buffer_covers_inode64_struct() {
+        // INODE64 struct statfs 实测 sizeof 为 2168，字段偏移须与内核 ABI 一致
+        assert_eq!(std::mem::size_of::<StatFs>(), STATFS_INODE64_SIZE);
+        assert_eq!(std::mem::offset_of!(StatFs, f_bsize), 0);
+        assert_eq!(std::mem::offset_of!(StatFs, f_iosize), 4);
+        assert_eq!(std::mem::offset_of!(StatFs, f_blocks), 8);
+        assert_eq!(std::mem::offset_of!(StatFs, f_bfree), 16);
+        assert_eq!(std::mem::offset_of!(StatFs, f_bavail), 24);
     }
 
     #[test]
