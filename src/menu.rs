@@ -190,10 +190,6 @@ fn option_label(lang: Lang, opt: &ValueOption) -> String {
     tr(lang, opt.msg).replace("{v}", &opt.value.to_string())
 }
 
-extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-
 // 空 action：让菜单项可激活，避免 NSMenuItem 无 action 时被系统渲染成灰色
 extern "C" fn noop(_this: Id, _cmd: *const c_void, _sender: Id) {}
 
@@ -380,7 +376,7 @@ fn quit_target(sender: Id) -> Option<(i32, String)> {
     Some((pid, name.to_string()))
 }
 
-// 点击应用子菜单的退出按钮：先核对身份，再直接 kill(2)，不 fork 子进程
+// 点击应用子菜单的退出按钮：先核对身份，再延迟到菜单关闭后发 SIGTERM
 extern "C" fn quit_app(_this: Id, _cmd: *const c_void, sender: Id) {
     let Some((pid, name)) = quit_target(sender) else {
         return;
@@ -389,10 +385,10 @@ extern "C" fn quit_app(_this: Id, _cmd: *const c_void, sender: Id) {
         eprintln!("[x-monitor] quit target mismatch: pid {pid} name {name}");
         return;
     }
-    unsafe { kill(pid, SIGTERM) };
+    crate::schedule_quit(pid, name, SIGTERM);
 }
 
-// 点击应用子菜单的强制退出按钮：先核对身份，再 SIGKILL
+// 点击应用子菜单的强制退出按钮：先核对身份，再延迟发 SIGKILL
 extern "C" fn force_quit_app(_this: Id, _cmd: *const c_void, sender: Id) {
     let Some((pid, name)) = quit_target(sender) else {
         return;
@@ -401,7 +397,7 @@ extern "C" fn force_quit_app(_this: Id, _cmd: *const c_void, sender: Id) {
         eprintln!("[x-monitor] force quit target mismatch: pid {pid} name {name}");
         return;
     }
-    unsafe { kill(pid, SIGKILL) };
+    crate::schedule_quit(pid, name, SIGKILL);
 }
 
 // 点击应用子菜单的复制进程详情按钮：从 sender 取 representedObject (NSString 应用名)

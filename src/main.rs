@@ -26,6 +26,7 @@ use sampler::{Aggregator, Row};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 type CFRunLoopRef = *mut c_void;
@@ -510,6 +511,67 @@ pub(crate) fn verify_quit_target(pid: i32, expected_name: &str) -> bool {
     })
 }
 
+struct QuitRequest {
+    pid: i32,
+    expected_name: String,
+    sig: i32,
+}
+
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+// CFRunLoopTimerCreate 的 context 参数类型是 CFRunLoopTimerContext*，不是任意 void*；
+// 待发信号请求放在队列里，timer context 保持 NULL（与项目其他 timer 一致）。
+static PENDING_QUITS: Mutex<Vec<QuitRequest>> = Mutex::new(Vec::new());
+
+// 退出/强制退出：先核对身份，再延迟到菜单 tracking 结束后发信号。
+// DefaultMode：menu tracking 期间 spin 的不是该 mode，菜单关闭后立即触发。
+pub fn schedule_quit(pid: i32, expected_name: String, sig: i32) {
+    if !verify_quit_target(pid, &expected_name) {
+        return;
+    }
+    PENDING_QUITS.lock().unwrap().push(QuitRequest {
+        pid,
+        expected_name,
+        sig,
+    });
+    unsafe {
+        let timer = CFRunLoopTimerCreate(
+            std::ptr::null(),
+            CFAbsoluteTimeGetCurrent(),
+            0.0,
+            0,
+            0,
+            quit_callback,
+            std::ptr::null_mut(),
+        );
+        if timer.is_null() {
+            PENDING_QUITS.lock().unwrap().pop();
+            return;
+        }
+        CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopDefaultMode);
+    }
+}
+
+unsafe extern "C" fn quit_callback(timer: CFRunLoopTimerRef, _info: *mut c_void) {
+    let req = {
+        let mut pending = PENDING_QUITS.lock().unwrap();
+        if pending.is_empty() {
+            None
+        } else {
+            Some(pending.remove(0))
+        }
+    };
+    // 菜单关闭到 timer 触发之间可能 PID 复用，发信号前再核对一次
+    if let Some(req) = req {
+        if verify_quit_target(req.pid, &req.expected_name) {
+            kill(req.pid, req.sig);
+        }
+    }
+    CFRelease(timer as *const c_void);
+}
+
 // 自适应降频：整机 CPU%（0..100，host_statistics 口径）连续 3 次低于 5% → 10s 采样
 const IDLE_CPU_THRESHOLD: f64 = 5.0;
 const IDLE_CONFIRM_TICKS: u32 = 3;
@@ -683,6 +745,8 @@ fn main() {
         let app = call0(class("NSApplication"), sel("sharedApplication"));
         call1ll(app, sel("setActivationPolicy:"), 1);
         objc::setup_main_menu(config::settings().lang);
+        // 登录项状态探测走同步 XPC，启动即后台预热，避免首次打开菜单时卡主线程
+        autostart::refresh_async();
         // 通知提醒默认关闭；已开启时启动即确认授权（幂等，不重复弹窗）
         if config::settings().alert_enabled || config::leak_alert_enabled() {
             let _ = notify::request_auth();

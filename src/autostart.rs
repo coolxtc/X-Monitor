@@ -2,7 +2,7 @@
 // 通过 dlopen 加载 ServiceManagement 框架，旧系统或非 bundle 运行环境自动降级为不可用。
 
 use crate::objc::{self, call0, call_i64_msg, class, sel, Id};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 // SMAppServiceStatus
 const STATUS_ENABLED: i64 = 1;
@@ -47,21 +47,64 @@ fn enabled_from_status(status: i64) -> bool {
     status == STATUS_ENABLED
 }
 
-// 当前应用是否被系统识别（非 bundle 或框架不可用时为 false）
-pub fn available() -> bool {
-    let svc = main_app_service();
-    if svc.is_null() {
-        return false;
-    }
-    call_i64_msg(svc, sel("status")) != STATUS_NOT_FOUND
+// SMAppService.status 是同步 XPC（到 smd），在菜单 tracking 期间调用会阻塞主线程数秒，
+// 表现为光标转圈。主线程只读缓存，实际探测放到后台线程。
+static STATUS_CACHE: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
+static REFRESH_IN_FLIGHT: OnceLock<Mutex<bool>> = OnceLock::new();
+
+fn status_cache() -> &'static Mutex<Option<bool>> {
+    STATUS_CACHE.get_or_init(|| Mutex::new(None))
 }
 
-pub fn is_enabled() -> bool {
+fn refresh_in_flight() -> &'static Mutex<bool> {
+    REFRESH_IN_FLIGHT.get_or_init(|| Mutex::new(false))
+}
+
+fn raw_status() -> i64 {
     let svc = main_app_service();
     if svc.is_null() {
-        return false;
+        return STATUS_NOT_FOUND;
     }
-    enabled_from_status(call_i64_msg(svc, sel("status")))
+    call_i64_msg(svc, sel("status"))
+}
+
+fn raw_is_enabled() -> bool {
+    enabled_from_status(raw_status())
+}
+
+// 后台异步探测登录项状态；同一次刷新在途时合并请求，结果写回缓存
+pub fn refresh_async() {
+    {
+        let mut in_flight = refresh_in_flight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *in_flight {
+            return;
+        }
+        *in_flight = true;
+    }
+    std::thread::spawn(|| {
+        let _pool = objc::AutoreleasePool::new();
+        let enabled = raw_is_enabled();
+        *status_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(enabled);
+        *refresh_in_flight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = false;
+    });
+}
+
+// 当前应用是否被系统识别（非 bundle 或框架不可用时为 false）
+pub fn available() -> bool {
+    raw_status() != STATUS_NOT_FOUND
+}
+
+// 主线程热路径：只读缓存，首次未命中时触发后台刷新
+pub fn is_enabled() -> bool {
+    let cached = *status_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cached.is_none() {
+        refresh_async();
+    }
+    cached.unwrap_or(false)
 }
 
 // 尝试切换登录项状态，返回是否切换成功。
@@ -82,7 +125,9 @@ pub fn set_enabled(on: bool) -> bool {
     type F = unsafe extern "C" fn(Id, objc::Sel, *mut Id) -> i8;
     let f: F = unsafe { std::mem::transmute(objc::objc_msgSend as *const ()) };
     let ok = unsafe { f(svc, sel(selector), &mut err) } != 0;
-    ok && is_enabled() == on
+    let actual = raw_is_enabled();
+    *status_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(actual);
+    ok && actual == on
 }
 
 #[cfg(test)]
