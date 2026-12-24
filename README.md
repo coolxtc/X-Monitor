@@ -104,21 +104,25 @@ cargo run --release
 
 ```text
 Settings
-├ Show Battery / Show Storage / Show Totals / Show Lag Analysis / Show App Icons
-├ Icon Style › Color / Monochrome (disabled when app icons are off)
-├ Status Bar Display › App Rotation / Total CPU / Mem Pressure / Dot Only
-├ Rotation Interval › 5s / 8s / 12s
-├ Dot Breathing Animation (on by default; off = static dot)
-├ High-Load Alerts
-├ Alert Rules ›
-│  ├ System CPU Threshold (exits 10 pts below) › 70% / 75% / 80% / 90%
-│  ├ App CPU Threshold (exits 30 pts below) › 100% / 150% / 200% / 300%
-│  ├ Duration (continuously above threshold) › 10 / 20 / 30 / 60 s
-│  ├ Alert Cooldown (new episode, per channel) › 15 / 30 / 60 minutes
-│  ├ Repeat Interval (while alert stays active) › 15 / 30 / 60 minutes
-│  └ Memory-Leak Watch (alerts on ≥512 MiB growth in 10 min)
-├ Launch at Login (disabled outside a .app bundle or on macOS < 13)
-└ Language › 简体中文 / English
+├ Display & Appearance ›
+│  ├ Show Battery / Show Storage / Show Totals / Show Lag Analysis / Show App Icons
+│  └ Icon Style: Color / Monochrome (disabled when app icons are off)
+├ Status Bar ›
+│  ├ Status Bar Display: App Rotation / Total CPU / Mem Pressure / Dot Only
+│  ├ Rotation Interval: 5s / 8s / 12s
+│  └ Dot Breathing Animation (on by default; off = static dot)
+├ Alerts ›
+│  ├ High-Load Alerts
+│  ├ Memory-Leak Watch (alerts on ≥512 MiB growth in 10 min; in-memory only)
+│  └ Alert Rules ›
+│     ├ System CPU Threshold (exits 10 pts below) › 70% / 75% / 80% / 90%
+│     ├ App CPU Threshold (exits 30 pts below) › 100% / 150% / 200% / 300%
+│     ├ Duration (continuously above threshold) › 10 / 20 / 30 / 60 s
+│     ├ Alert Cooldown (new episode, per channel) › 15 / 30 / 60 minutes
+│     └ Repeat Interval (while alert stays active) › 15 / 30 / 60 minutes
+└ General ›
+   ├ Launch at Login (disabled outside a .app bundle or on macOS < 13)
+   └ Language › 简体中文 / English
 ```
 
 Settings take effect immediately (the menu is rebuilt outside AppKit menu tracking). First enabling High-Load Alerts triggers the system authorization prompt. On desktop Macs without a battery, the Battery dashboard shows placeholder rows; disable it in Settings to hide the section.

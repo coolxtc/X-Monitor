@@ -255,9 +255,10 @@ fn option_label(lang: Lang, opt: &ValueOption) -> String {
     tr(lang, opt.msg).replace("{v}", &opt.value.to_string())
 }
 
-// 开关/枚举/异步设置项：tag、勾选态判定与点击动作的唯一真相源
+// 开关/枚举/异步设置项：tag、文案、勾选态判定与点击动作的唯一真相源
 struct SettingsOption {
     tag: i64,
+    label: Msg,
     is_on: fn(&Settings) -> bool,
     apply: fn(&Settings),
 }
@@ -265,6 +266,7 @@ struct SettingsOption {
 const SETTINGS_OPTIONS: &[SettingsOption] = &[
     SettingsOption {
         tag: TAG_BATTERY,
+        label: Msg::ShowBattery,
         is_on: |cfg| cfg.show_battery,
         apply: |cfg| {
             config::set_show_battery(!cfg.show_battery);
@@ -272,6 +274,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_STORAGE,
+        label: Msg::ShowStorage,
         is_on: |cfg| cfg.show_storage,
         apply: |cfg| {
             config::set_show_storage(!cfg.show_storage);
@@ -279,6 +282,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_SHOW_TOTALS,
+        label: Msg::ShowTotals,
         is_on: |cfg| cfg.show_totals,
         apply: |cfg| {
             config::set_show_totals(!cfg.show_totals);
@@ -286,6 +290,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_SHOW_LAG_ANALYSIS,
+        label: Msg::ShowLagAnalysis,
         is_on: |cfg| cfg.show_lag_analysis,
         apply: |cfg| {
             config::set_show_lag_analysis(!cfg.show_lag_analysis);
@@ -293,6 +298,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_APP_ICONS,
+        label: Msg::ShowAppIcons,
         is_on: |cfg| cfg.show_app_icons,
         apply: |cfg| {
             config::set_show_app_icons(!cfg.show_app_icons);
@@ -300,6 +306,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_ICON_COLOR,
+        label: Msg::IconColor,
         is_on: |cfg| cfg.icon_style == config::IconStyle::Color,
         apply: |_| {
             config::set_icon_style(config::IconStyle::Color);
@@ -307,6 +314,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_ICON_MONO,
+        label: Msg::IconMono,
         is_on: |cfg| cfg.icon_style == config::IconStyle::Mono,
         apply: |_| {
             config::set_icon_style(config::IconStyle::Mono);
@@ -314,6 +322,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_AUTOSTART,
+        label: Msg::LaunchAtLogin,
         is_on: |_| autostart::is_enabled(),
         apply: |_| {
             let target = !autostart::is_enabled();
@@ -329,6 +338,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_LANG_ZH,
+        label: Msg::LangZh,
         is_on: |cfg| cfg.lang == Lang::Zh,
         apply: |_| {
             config::set_lang(Lang::Zh);
@@ -336,6 +346,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_LANG_EN,
+        label: Msg::LangEn,
         is_on: |cfg| cfg.lang == Lang::En,
         apply: |_| {
             config::set_lang(Lang::En);
@@ -343,6 +354,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_STATUS_ROTATE,
+        label: Msg::StatusRotate,
         is_on: |cfg| cfg.status_mode == StatusMode::Rotate,
         apply: |_| {
             config::set_status_mode(StatusMode::Rotate);
@@ -350,6 +362,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_STATUS_CPU,
+        label: Msg::StatusCpu,
         is_on: |cfg| cfg.status_mode == StatusMode::Cpu,
         apply: |_| {
             config::set_status_mode(StatusMode::Cpu);
@@ -357,6 +370,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_STATUS_MEM,
+        label: Msg::MemoryPressure,
         is_on: |cfg| cfg.status_mode == StatusMode::Memory,
         apply: |_| {
             config::set_status_mode(StatusMode::Memory);
@@ -364,6 +378,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_STATUS_DOT,
+        label: Msg::StatusDot,
         is_on: |cfg| cfg.status_mode == StatusMode::Dot,
         apply: |_| {
             config::set_status_mode(StatusMode::Dot);
@@ -371,6 +386,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_DOT_BREATH,
+        label: Msg::DotBreath,
         is_on: |cfg| cfg.dot_breath,
         apply: |cfg| {
             config::set_dot_breath(!cfg.dot_breath);
@@ -378,6 +394,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_ALERT,
+        label: Msg::NotifyAlert,
         is_on: |cfg| cfg.alert_enabled,
         apply: |cfg| {
             let next = !cfg.alert_enabled;
@@ -389,6 +406,7 @@ const SETTINGS_OPTIONS: &[SettingsOption] = &[
     },
     SettingsOption {
         tag: TAG_LEAK_ALERT,
+        label: Msg::LeakAlert,
         is_on: |cfg| cfg.leak_alert,
         apply: |cfg| {
             let next = !cfg.leak_alert;
@@ -406,6 +424,114 @@ fn settings_option(tag: i64) -> &'static SettingsOption {
         .find(|opt| opt.tag == tag)
         .expect("settings tag must exist in SETTINGS_OPTIONS")
 }
+
+// 设置菜单结构：唯一真相源，驱动子菜单递归构建与勾选态收集
+enum SettingsNode {
+    Sep,
+    Heading(Msg), // 禁用不可点的分组标题
+    Hint(Msg),    // 12pt 说明行，点击不关闭菜单
+    Option(i64),  // 对应 SETTINGS_OPTIONS 中的 tag
+    ValueGroup {
+        heading: Option<Msg>,
+        setting: ValueSetting,
+    },
+    Submenu {
+        title: Msg,
+        children: &'static [SettingsNode],
+    },
+}
+
+use SettingsNode as N;
+
+// 告警规则细节：数值项由 VALUE_OPTIONS 按 setting 展开
+const ALERT_RULES_NODES: &[SettingsNode] = &[
+    N::Hint(Msg::AlertRulesDesc),
+    N::Sep,
+    N::ValueGroup {
+        heading: Some(Msg::AlertCpuHeading),
+        setting: ValueSetting::AlertCpu,
+    },
+    N::Sep,
+    N::ValueGroup {
+        heading: Some(Msg::AlertAppCpuHeading),
+        setting: ValueSetting::AlertAppCpu,
+    },
+    N::Sep,
+    N::ValueGroup {
+        heading: Some(Msg::AlertForSecsHeading),
+        setting: ValueSetting::AlertForSecs,
+    },
+    N::Sep,
+    N::ValueGroup {
+        heading: Some(Msg::AlertCooldownHeading),
+        setting: ValueSetting::AlertCooldownMin,
+    },
+    N::Sep,
+    N::ValueGroup {
+        heading: Some(Msg::AlertRepeatHeading),
+        setting: ValueSetting::AlertRepeatMin,
+    },
+];
+
+// 设置顶层按四类分组，避免一屏平铺大量配置
+const SETTINGS_TREE: &[SettingsNode] = &[
+    N::Submenu {
+        title: Msg::SettingsDisplay,
+        children: &[
+            N::Option(TAG_BATTERY),
+            N::Option(TAG_STORAGE),
+            N::Option(TAG_SHOW_TOTALS),
+            N::Option(TAG_SHOW_LAG_ANALYSIS),
+            N::Option(TAG_APP_ICONS),
+            N::Sep,
+            N::Heading(Msg::IconStyle),
+            N::Option(TAG_ICON_COLOR),
+            N::Option(TAG_ICON_MONO),
+        ],
+    },
+    N::Submenu {
+        title: Msg::SettingsStatusBar,
+        children: &[
+            N::Heading(Msg::StatusBarMode),
+            N::Option(TAG_STATUS_ROTATE),
+            N::Option(TAG_STATUS_CPU),
+            N::Option(TAG_STATUS_MEM),
+            N::Option(TAG_STATUS_DOT),
+            N::Sep,
+            N::Heading(Msg::RotateInterval),
+            N::ValueGroup {
+                heading: None,
+                setting: ValueSetting::RotateSecs,
+            },
+            N::Sep,
+            N::Option(TAG_DOT_BREATH),
+        ],
+    },
+    N::Submenu {
+        title: Msg::SettingsAlerts,
+        children: &[
+            N::Option(TAG_ALERT),
+            N::Option(TAG_LEAK_ALERT),
+            N::Hint(Msg::LeakDesc),
+            N::Sep,
+            N::Submenu {
+                title: Msg::AlertRules,
+                children: ALERT_RULES_NODES,
+            },
+        ],
+    },
+    N::Submenu {
+        title: Msg::SettingsGeneral,
+        children: &[
+            N::Option(TAG_AUTOSTART),
+            N::Sep,
+            N::Submenu {
+                title: Msg::Language,
+                children: &[N::Option(TAG_LANG_ZH), N::Option(TAG_LANG_EN)],
+            },
+        ],
+    },
+];
 
 // 空 action：让菜单项可激活，避免 NSMenuItem 无 action 时被系统渲染成灰色
 extern "C" fn noop(_this: Id, _cmd: *const c_void, _sender: Id) {}
@@ -615,18 +741,11 @@ struct SubmenuState {
     item_texts: Vec<String>, // 各子项当前显示的文本，未变则不重建富文本
 }
 
-// 设置子项的 NSMenuItem 指针（由设置子菜单持有），与 SETTINGS_OPTIONS 绑定以同步勾选状态
+// 设置子项的 NSMenuItem 指针（由设置子菜单树持有），与 SETTINGS_OPTIONS / VALUE_OPTIONS 绑定以同步勾选状态
 struct SettingsItems {
     option_items: Vec<(Id, &'static SettingsOption)>,
-    icon_style: Id,
-    // 数值选项的 item 指针与 VALUE_OPTIONS 描述绑定，勾选状态直接由表驱动
     value_items: Vec<(Id, &'static ValueOption)>,
-}
-
-// 告警规则子菜单内的勾选项指针（由该子菜单持有）
-struct AlertSettingsItems {
-    leak: (Id, &'static SettingsOption),
-    value_items: Vec<(Id, &'static ValueOption)>,
+    icon_style_items: Vec<Id>,
 }
 
 // 分隔线指针与当前隐藏状态（按 Row::Sep 在菜单中的顺序排列）
@@ -879,237 +998,86 @@ impl MenuBuilder {
         call1_void(submenu, sel("addItem:"), sep);
     }
 
-    // 构建「告警规则」子菜单：返回 +1 NSMenu 与各勾选项指针
-    fn build_alert_rules_submenu(&self, cfg: &Settings) -> (Id, AlertSettingsItems) {
-        let _pool = AutoreleasePool::new();
-        let lang = cfg.lang;
-        let submenu = call0(class("NSMenu"), sel("new")); // +1
-        call1(submenu, sel("setDelegate:"), self.target);
-
-        add_item(submenu, self.make_hint_item(tr(lang, Msg::AlertRulesDesc)));
-        self.add_separator(submenu);
-
-        let mut value_items = Vec::new();
-        let mut add_group = |setting: ValueSetting| {
-            for opt in options_for(setting) {
-                let item = self.make_settings_item(&option_label(lang, opt), opt.tag);
-                add_item(submenu, item);
-                value_items.push((item, opt));
-            }
-        };
-
-        add_item(submenu, self.make_hint_item(tr(lang, Msg::AlertCpuHeading)));
-        add_group(ValueSetting::AlertCpu);
-
-        self.add_separator(submenu);
-        add_item(
-            submenu,
-            self.make_hint_item(tr(lang, Msg::AlertAppCpuHeading)),
-        );
-        add_group(ValueSetting::AlertAppCpu);
-
-        self.add_separator(submenu);
-        add_item(
-            submenu,
-            self.make_hint_item(tr(lang, Msg::AlertForSecsHeading)),
-        );
-        add_group(ValueSetting::AlertForSecs);
-
-        self.add_separator(submenu);
-        add_item(
-            submenu,
-            self.make_hint_item(tr(lang, Msg::AlertCooldownHeading)),
-        );
-        add_group(ValueSetting::AlertCooldownMin);
-
-        self.add_separator(submenu);
-        add_item(
-            submenu,
-            self.make_hint_item(tr(lang, Msg::AlertRepeatHeading)),
-        );
-        add_group(ValueSetting::AlertRepeatMin);
-
-        self.add_separator(submenu);
-        let leak = (
-            self.make_settings_item(tr(lang, Msg::LeakAlert), TAG_LEAK_ALERT),
-            settings_option(TAG_LEAK_ALERT),
-        );
-        add_item(submenu, leak.0);
-        add_item(submenu, self.make_hint_item(tr(lang, Msg::LeakDesc)));
-
-        (submenu, AlertSettingsItems { leak, value_items })
+    // 普通文本项：等宽 13pt，由调用方决定禁用或挂子菜单
+    fn make_plain_item(&self, title: &str) -> Id {
+        let item = objc::new_menu_item(title);
+        objc::set_monospace_title(item, title, FONT_SIZE, layout::MENU_TABS);
+        item
     }
 
-    // 构建「图标色调」子菜单：返回 +1 NSMenu，彩色/黑白项登记到 SETTINGS_OPTIONS 列表
-    fn build_icon_style_submenu(
+    // 递归构建设置子菜单节点，并把勾选项指针登记到 state 供勾选同步
+    fn build_settings_nodes(
         &self,
+        submenu: Id,
+        nodes: &[SettingsNode],
         lang: Lang,
-        options: &mut Vec<(Id, &'static SettingsOption)>,
-    ) -> Id {
-        let _pool = AutoreleasePool::new();
-        let submenu = call0(class("NSMenu"), sel("new")); // +1
-        call1(submenu, sel("setDelegate:"), self.target);
-        self.add_option_item(submenu, tr(lang, Msg::IconColor), TAG_ICON_COLOR, options);
-        self.add_option_item(submenu, tr(lang, Msg::IconMono), TAG_ICON_MONO, options);
-        submenu
+        state: &mut SettingsItems,
+    ) {
+        for node in nodes {
+            match node {
+                SettingsNode::Sep => self.add_separator(submenu),
+                SettingsNode::Heading(msg) => {
+                    let item = self.make_plain_item(tr(lang, *msg));
+                    objc::call_bool(item, sel("setEnabled:"), 0);
+                    add_item(submenu, item);
+                }
+                SettingsNode::Hint(msg) => {
+                    add_item(submenu, self.make_hint_item(tr(lang, *msg)));
+                }
+                SettingsNode::Option(tag) => {
+                    let opt = settings_option(*tag);
+                    let item = self.add_option_item(
+                        submenu,
+                        tr(lang, opt.label),
+                        *tag,
+                        &mut state.option_items,
+                    );
+                    match *tag {
+                        TAG_ICON_COLOR | TAG_ICON_MONO => state.icon_style_items.push(item),
+                        // available() 仅探测框架可用性，不触发同步 XPC
+                        TAG_AUTOSTART if !autostart::available() => {
+                            objc::call_bool(item, sel("setEnabled:"), 0);
+                        }
+                        _ => {}
+                    }
+                }
+                SettingsNode::ValueGroup { heading, setting } => {
+                    if let Some(msg) = heading {
+                        let item = self.make_plain_item(tr(lang, *msg));
+                        objc::call_bool(item, sel("setEnabled:"), 0);
+                        add_item(submenu, item);
+                    }
+                    for opt in options_for(*setting) {
+                        let item = self.make_settings_item(&option_label(lang, opt), opt.tag);
+                        add_item(submenu, item);
+                        state.value_items.push((item, opt));
+                    }
+                }
+                SettingsNode::Submenu { title, children } => {
+                    let child = call0(class("NSMenu"), sel("new")); // +1
+                    call1(child, sel("setDelegate:"), self.target);
+                    self.build_settings_nodes(child, children, lang, state);
+                    let item = self.make_plain_item(tr(lang, *title));
+                    call1(item, sel("setSubmenu:"), child);
+                    objc::release(child);
+                    add_item(submenu, item);
+                }
+            }
+        }
     }
 
-    // 构建设置子菜单：返回 +1 NSMenu 与各子项指针
+    // 构建设置子菜单：返回 +1 NSMenu 与各勾选项指针
     fn build_settings_submenu(&self, cfg: &Settings) -> (Id, SettingsItems) {
         let _pool = AutoreleasePool::new();
-        let lang = cfg.lang;
         let submenu = call0(class("NSMenu"), sel("new")); // +1
         call1(submenu, sel("setDelegate:"), self.target);
-
-        let mut option_items = Vec::new();
-        self.add_option_item(
-            submenu,
-            tr(lang, Msg::ShowBattery),
-            TAG_BATTERY,
-            &mut option_items,
-        );
-        self.add_option_item(
-            submenu,
-            tr(lang, Msg::ShowStorage),
-            TAG_STORAGE,
-            &mut option_items,
-        );
-        self.add_option_item(
-            submenu,
-            tr(lang, Msg::ShowTotals),
-            TAG_SHOW_TOTALS,
-            &mut option_items,
-        );
-        self.add_option_item(
-            submenu,
-            tr(lang, Msg::ShowLagAnalysis),
-            TAG_SHOW_LAG_ANALYSIS,
-            &mut option_items,
-        );
-        self.add_option_item(
-            submenu,
-            tr(lang, Msg::ShowAppIcons),
-            TAG_APP_ICONS,
-            &mut option_items,
-        );
-        let style_submenu = self.build_icon_style_submenu(lang, &mut option_items);
-        let style_title = tr(lang, Msg::IconStyle);
-        let icon_style = objc::new_menu_item(style_title);
-        objc::set_monospace_title(icon_style, style_title, FONT_SIZE, layout::MENU_TABS);
-        call1(icon_style, sel("setSubmenu:"), style_submenu);
-        objc::release(style_submenu);
-        add_item(submenu, icon_style);
-
-        self.add_separator(submenu);
-
-        // 状态栏显示分组标题（禁用，不可点）
-        let status_heading_title = tr(lang, Msg::StatusBarMode);
-        let status_heading = objc::new_menu_item(status_heading_title);
-        objc::set_monospace_title(
-            status_heading,
-            status_heading_title,
-            FONT_SIZE,
-            layout::MENU_TABS,
-        );
-        objc::call_bool(status_heading, sel("setEnabled:"), 0);
-        add_item(submenu, status_heading);
-        self.add_option_item(
-            submenu,
-            tr(lang, Msg::StatusRotate),
-            TAG_STATUS_ROTATE,
-            &mut option_items,
-        );
-        self.add_option_item(
-            submenu,
-            tr(lang, Msg::StatusCpu),
-            TAG_STATUS_CPU,
-            &mut option_items,
-        );
-        self.add_option_item(
-            submenu,
-            tr(lang, Msg::MemoryPressure),
-            TAG_STATUS_MEM,
-            &mut option_items,
-        );
-        self.add_option_item(
-            submenu,
-            tr(lang, Msg::StatusDot),
-            TAG_STATUS_DOT,
-            &mut option_items,
-        );
-
-        // 轮播间隔子菜单（与 5s/10s 采样周期解耦）
-        let rotate_submenu = call0(class("NSMenu"), sel("new")); // +1
-        call1(rotate_submenu, sel("setDelegate:"), self.target);
-        let mut value_items = Vec::new();
-        for opt in options_for(ValueSetting::RotateSecs) {
-            let item = self.make_settings_item(&option_label(lang, opt), opt.tag);
-            add_item(rotate_submenu, item);
-            value_items.push((item, opt));
-        }
-        let rotate_title = tr(lang, Msg::RotateInterval);
-        let rotate_item = objc::new_menu_item(rotate_title);
-        objc::set_monospace_title(rotate_item, rotate_title, FONT_SIZE, layout::MENU_TABS);
-        call1(rotate_item, sel("setSubmenu:"), rotate_submenu);
-        objc::release(rotate_submenu);
-        add_item(submenu, rotate_item);
-        self.add_option_item(
-            submenu,
-            tr(lang, Msg::DotBreath),
-            TAG_DOT_BREATH,
-            &mut option_items,
-        );
-
-        self.add_separator(submenu);
-
-        self.add_option_item(
-            submenu,
-            tr(lang, Msg::NotifyAlert),
-            TAG_ALERT,
-            &mut option_items,
-        );
-        let (rules_submenu, rules_state) = self.build_alert_rules_submenu(cfg);
-        option_items.push(rules_state.leak);
-        value_items.extend(rules_state.value_items.iter().copied());
-        let rules_title = tr(lang, Msg::AlertRules);
-        let rules_item = objc::new_menu_item(rules_title);
-        objc::set_monospace_title(rules_item, rules_title, FONT_SIZE, layout::MENU_TABS);
-        call1(rules_item, sel("setSubmenu:"), rules_submenu);
-        objc::release(rules_submenu);
-        add_item(submenu, rules_item);
-
-        self.add_separator(submenu);
-
-        let autostart_item = self.add_option_item(
-            submenu,
-            tr(lang, Msg::LaunchAtLogin),
-            TAG_AUTOSTART,
-            &mut option_items,
-        );
-        // available() 仅探测框架可用性，不触发同步 XPC
-        if !autostart::available() {
-            objc::call_bool(autostart_item, sel("setEnabled:"), 0);
-        }
-
-        self.add_separator(submenu);
-
-        // 语言分组标题（禁用，不可点）
-        let heading_title = tr(lang, Msg::Language);
-        let heading = objc::new_menu_item(heading_title);
-        objc::set_monospace_title(heading, heading_title, FONT_SIZE, layout::MENU_TABS);
-        objc::call_bool(heading, sel("setEnabled:"), 0);
-        add_item(submenu, heading);
-        self.add_option_item(submenu, "简体中文", TAG_LANG_ZH, &mut option_items);
-        self.add_option_item(submenu, "English", TAG_LANG_EN, &mut option_items);
-
-        (
-            submenu,
-            SettingsItems {
-                option_items,
-                icon_style,
-                value_items,
-            },
-        )
+        let mut state = SettingsItems {
+            option_items: Vec::new(),
+            value_items: Vec::new(),
+            icon_style_items: Vec::new(),
+        };
+        self.build_settings_nodes(submenu, SETTINGS_TREE, cfg.lang, &mut state);
+        (submenu, state)
     }
 
     // 同步设置子菜单勾选状态（菜单展开时调用）；登录项勾选读缓存，并按需触发后台刷新，
@@ -1134,11 +1102,10 @@ impl MenuBuilder {
             };
             objc::call1ll(item, sel("setState:"), state);
         }
-        objc::call_bool(
-            items.icon_style,
-            sel("setEnabled:"),
-            if cfg.show_app_icons { 1 } else { 0 },
-        );
+        let enabled: i8 = if cfg.show_app_icons { 1 } else { 0 };
+        for &item in &items.icon_style_items {
+            objc::call_bool(item, sel("setEnabled:"), enabled);
+        }
     }
 
     // 详情子菜单表头行（可选说明行）：正常深色文字（不 setEnabled:0），点击不关闭菜单
@@ -1935,6 +1902,55 @@ mod tests {
                 "lag sep (totals={totals}, lag={lag})"
             );
             assert!(!flags[find_sep_before(&rows, is_mem)], "memory sep");
+        }
+    }
+
+    #[test]
+    fn settings_tree_groups_all_options_without_omission() {
+        fn collect(nodes: &[SettingsNode]) -> (Vec<i64>, Vec<ValueSetting>) {
+            let mut tags = Vec::new();
+            let mut values = Vec::new();
+            for node in nodes {
+                match node {
+                    SettingsNode::Option(tag) => tags.push(*tag),
+                    SettingsNode::ValueGroup { setting, .. } => values.push(*setting),
+                    SettingsNode::Submenu { children, .. } => {
+                        let (t, v) = collect(children);
+                        tags.extend(t);
+                        values.extend(v);
+                    }
+                    _ => {}
+                }
+            }
+            (tags, values)
+        }
+
+        // 顶层全部是分类入口，分类一眼可辨
+        assert_eq!(SETTINGS_TREE.len(), 4);
+        assert!(SETTINGS_TREE
+            .iter()
+            .all(|n| matches!(n, SettingsNode::Submenu { .. })));
+
+        let (tags, values) = collect(SETTINGS_TREE);
+        assert_eq!(tags.len(), SETTINGS_OPTIONS.len());
+        for opt in SETTINGS_OPTIONS {
+            assert_eq!(
+                tags.iter().filter(|&&t| t == opt.tag).count(),
+                1,
+                "设置项 tag {} 未在结构树中恰好出现一次",
+                opt.tag
+            );
+        }
+        assert_eq!(values.len(), 6);
+        for setting in [
+            ValueSetting::AlertCpu,
+            ValueSetting::AlertAppCpu,
+            ValueSetting::AlertForSecs,
+            ValueSetting::AlertCooldownMin,
+            ValueSetting::AlertRepeatMin,
+            ValueSetting::RotateSecs,
+        ] {
+            assert_eq!(values.iter().filter(|&&v| v == setting).count(), 1);
         }
     }
 
