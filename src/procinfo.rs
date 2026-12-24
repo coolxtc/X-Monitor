@@ -2,7 +2,7 @@
 // 父进程与节流标志、可执行路径，以及 getloadavg 读取系统负载均值。
 // 全部为只读 syscall，单次采样无额外依赖，可在采样主线程直接调用。
 
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr};
 use std::mem::size_of;
 
 // sys/proc_info.h: PROC_PIDTASKINFO = 4, PROC_PIDT_SHORTBSDINFO = 13
@@ -139,7 +139,8 @@ pub fn read_bsd_info(pid: i32) -> Option<ProcBsdInfo> {
 
 /// 读取可执行文件路径；失败返回空串。
 pub fn read_path(pid: i32) -> String {
-    let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE as usize];
+    // 用栈缓冲避免每次采样堆分配 4096B
+    let mut buf = [0u8; PROC_PIDPATHINFO_MAXSIZE as usize];
     let ret = unsafe {
         proc_pidpath(
             pid,
@@ -150,7 +151,12 @@ pub fn read_path(pid: i32) -> String {
     if ret <= 0 {
         return String::new();
     }
-    String::from_utf8_lossy(&buf[..ret as usize]).into_owned()
+    // 长度夹到缓冲上限，按第一个 NUL 截断再转字符串
+    let len = (ret as usize).min(buf.len());
+    match CStr::from_bytes_until_nul(&buf[..len]) {
+        Ok(s) => s.to_string_lossy().into_owned(),
+        Err(_) => String::from_utf8_lossy(&buf[..len]).into_owned(),
+    }
 }
 
 /// 返回 1/5/15 分钟系统负载均值；getloadavg 失败时返回 None。

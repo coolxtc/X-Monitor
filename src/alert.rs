@@ -88,6 +88,16 @@ impl AlertState {
         self.mem = Channel::default();
     }
 
+    // 改配时只清零 CPU 连续计数，保留 last 冷却起点，避免改配绕过冷却。
+    // CPU 在 [cpu_exit_threshold, cpu_threshold) 迟滞区不清零，若降低 streak
+    // 或 cpu_threshold，旧饱和计数可不经过新 streak 次确认立即触发。
+    // 内存通道无迟滞（pressure < MEM_ALERT_STATE 同轮 clear），无需清零。
+    pub fn on_config_changed(&mut self, old: AlertConfig, new: AlertConfig) {
+        if old.streak != new.streak || old.cpu_threshold != new.cpu_threshold {
+            self.cpu.clear();
+        }
+    }
+
     // 使用自定义阈值/连续次数/冷却的采样判定
     pub fn observe_with(
         &mut self,
@@ -640,5 +650,75 @@ mod tests {
         assert_eq!(st.observe_with(70.0, 0, at(12), new), None);
         assert_eq!(st.observe_with(70.0, 0, at(13), new), None);
         assert_eq!(st.observe_with(70.0, 0, at(14), new), Some(AlertKind::Cpu));
+    }
+
+    #[test]
+    fn config_change_clears_stale_cpu_count_in_hysteresis() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        // 场景一：降低 streak，旧计数不得让下一帧立即触发
+        let old = AlertConfig {
+            streak: 5,
+            ..AlertConfig::default()
+        };
+        let new = AlertConfig { streak: 2, ..old };
+        let mut st = AlertState::new();
+        for i in 0..4 {
+            assert_eq!(st.observe_with(95.0, 0, at(i), old), None);
+        }
+        // 85 处于迟滞区，计数保持 4
+        assert_eq!(st.observe_with(85.0, 0, at(4), old), None);
+        st.on_config_changed(old, new);
+        // 需重新满足新 streak=2 次才触发
+        assert_eq!(st.observe_with(95.0, 0, at(5), new), None);
+        assert_eq!(st.observe_with(95.0, 0, at(6), new), Some(AlertKind::Cpu));
+
+        // 场景二：降低 cpu_threshold，迟滞区残留计数不得立即触发
+        let old = AlertConfig::default();
+        let new = AlertConfig {
+            cpu_threshold: 70.0,
+            cpu_exit_threshold: 60.0,
+            ..old
+        };
+        let mut st = AlertState::new();
+        assert_eq!(st.observe_with(95.0, 0, at(0), old), None);
+        assert_eq!(st.observe_with(95.0, 0, at(1), old), None);
+        assert_eq!(st.observe_with(85.0, 0, at(2), old), None); // 迟滞保持计数 2
+        st.on_config_changed(old, new);
+        assert_eq!(st.observe_with(85.0, 0, at(3), new), None);
+        assert_eq!(st.observe_with(85.0, 0, at(4), new), None);
+        assert_eq!(st.observe_with(85.0, 0, at(5), new), Some(AlertKind::Cpu));
+    }
+
+    #[test]
+    fn config_change_preserves_cooldown() {
+        let base = Instant::now();
+        let at = |s: u64| base + Duration::from_secs(s);
+        let old = AlertConfig::default();
+        let new = AlertConfig { streak: 1, ..old };
+        let mut st = AlertState::new();
+        assert_eq!(st.observe_with(95.0, 3, at(0), old), None);
+        assert_eq!(st.observe_with(95.0, 3, at(1), old), None);
+        assert_eq!(st.observe_with(95.0, 3, at(2), old), Some(AlertKind::Cpu));
+        assert_eq!(
+            st.observe_with(10.0, 3, at(3), old),
+            Some(AlertKind::Memory)
+        );
+
+        st.on_config_changed(old, new);
+        // streak=1 使计数当帧即满，但 CPU/内存冷却起点保留，冷却期内均不得触发
+        assert_eq!(st.observe_with(95.0, 3, at(4), new), None);
+        assert_eq!(st.observe_with(10.0, 3, at(5), new), None);
+        assert_eq!(st.observe_with(95.0, 3, at(2 + 30 * 60 - 1), new), None);
+        assert_eq!(st.observe_with(10.0, 3, at(3 + 30 * 60 - 1), new), None);
+        // CPU 冷却满 30 分钟先触发，内存下一帧随后触发（各自冷却仍独立）
+        assert_eq!(
+            st.observe_with(95.0, 3, at(2 + 30 * 60), new),
+            Some(AlertKind::Cpu)
+        );
+        assert_eq!(
+            st.observe_with(10.0, 3, at(3 + 30 * 60), new),
+            Some(AlertKind::Memory)
+        );
     }
 }

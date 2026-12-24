@@ -22,6 +22,7 @@ typedef void (^XmRemovedBlock)(NStatSourceRef source);
 typedef void (^XmVoidBlock)(void);
 
 static NStatManagerRef (*p_manager_create)(CFAllocatorRef, dispatch_queue_t, XmAddedBlock);
+static void (*p_manager_destroy)(NStatManagerRef);
 static void (*p_manager_add_all_tcp)(NStatManagerRef);
 static void (*p_manager_add_all_udp)(NStatManagerRef);
 static void (*p_manager_query_all_updates)(NStatManagerRef, XmVoidBlock);
@@ -51,7 +52,7 @@ typedef struct {
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static XmSource *g_sources;
 static dispatch_queue_t g_queue;
-static bool g_started; // 启动中或已启动；失败时回滚为 false 允许重试
+static bool g_started; // 启动中或已启动；失败时回滚为 false（但调用方不会重试）
 static bool g_active; // 仅菜单展开时驱动 source 更新，避免常驻唤醒
 static bool g_timer_resumed;
 static dispatch_source_t g_timer;
@@ -60,7 +61,9 @@ static void *load_fn(void *handle, const char *name) {
     return dlsym(handle, name);
 }
 
-// 启动失败：回滚 g_started 允许后续重试，失败原因只打印一次
+// 启动失败：回滚 g_started 并只打印一次原因。
+// Rust 侧（netinfo.rs:77）只在 refresher 线程首次运行时调用一次 start，失败后不会再重试，
+// 因此启动失败意味着网络速率在本进程生命周期内持续为空，此处回滚仅维持状态一致性。
 static void start_failed(const char *reason) {
     pthread_mutex_lock(&g_lock);
     g_started = false;
@@ -69,6 +72,30 @@ static void start_failed(const char *reason) {
     if (!reported) {
         reported = true;
         fprintf(stderr, "[x-monitor] netstat shim unavailable (%s)\n", reason);
+    }
+}
+
+// 启动失败路径的资源清理：先销毁 manager（其回调在 g_queue 上），再清空全局句柄并释放 queue。
+// NStatManagerDestroy 是私有框架的配对释放 API；若该符号缺失则不臆造 CFRelease，仅回收其余资源。
+static void cleanup_failed_start(NStatManagerRef manager) {
+    if (manager && p_manager_destroy) {
+        p_manager_destroy(manager);
+    }
+    pthread_mutex_lock(&g_lock);
+    XmSource *dead = g_sources;
+    g_sources = NULL;
+    g_timer = NULL;
+    g_timer_resumed = false;
+    dispatch_queue_t queue = g_queue;
+    g_queue = NULL;
+    pthread_mutex_unlock(&g_lock);
+    while (dead) {
+        XmSource *next = dead->next;
+        free(dead);
+        dead = next;
+    }
+    if (queue) {
+        dispatch_release(queue);
     }
 }
 
@@ -156,14 +183,14 @@ static void on_source_added(NStatSourceRef source) {
     p_source_query_description(source);
 }
 
-// 启动订阅（只生效一次）；任何一步失败都回滚 g_started 并打印一次原因，快照为空
+// 启动订阅（只生效一次）；任何一步失败都清理已创建资源、回滚 g_started 并打印一次原因，快照为空
 void xm_netstat_start(void) {
     pthread_mutex_lock(&g_lock);
     if (g_started) {
         pthread_mutex_unlock(&g_lock);
         return;
     }
-    g_started = true; // 先占位防止并发重复初始化，失败时由 start_failed 回滚
+    g_started = true; // 先占位防止并发重复初始化，失败时由 start_failed 回滚（调用方不会重试）
     pthread_mutex_unlock(&g_lock);
 
     void *handle = dlopen(
@@ -184,6 +211,7 @@ void xm_netstat_start(void) {
     g_key_tx_bytes = load_cfstring_symbol(handle, "kNStatSrcKeyTxBytes");
     p_manager_create = (NStatManagerRef (*)(CFAllocatorRef, dispatch_queue_t, XmAddedBlock))
         load_fn(handle, "NStatManagerCreate");
+    p_manager_destroy = (void (*)(NStatManagerRef))load_fn(handle, "NStatManagerDestroy");
     p_manager_add_all_tcp = (void (*)(NStatManagerRef))load_fn(handle, "NStatManagerAddAllTCP");
     p_manager_add_all_udp = (void (*)(NStatManagerRef))load_fn(handle, "NStatManagerAddAllUDP");
     p_manager_query_all_updates = (void (*)(NStatManagerRef, XmVoidBlock))
@@ -214,6 +242,7 @@ void xm_netstat_start(void) {
         on_source_added(source);
     });
     if (!manager) {
+        cleanup_failed_start(NULL);
         start_failed("NStatManagerCreate failed");
         return;
     }
@@ -224,6 +253,7 @@ void xm_netstat_start(void) {
     // 菜单关闭时 suspend 该 timer，避免常驻唤醒
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_queue);
     if (!timer) {
+        cleanup_failed_start(manager);
         start_failed("dispatch_source_create failed");
         return;
     }

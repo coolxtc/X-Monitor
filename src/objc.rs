@@ -1,7 +1,5 @@
 // Objective-C runtime 最小 FFI：只声明用到的函数与类型。
 
-use crate::i18n::{tr, Lang, Msg};
-use crate::layout;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::{Mutex, OnceLock};
@@ -9,6 +7,25 @@ use std::sync::{Mutex, OnceLock};
 pub type Id = *mut c_void;
 pub type Sel = *const c_void;
 pub type Cls = *const c_void;
+
+// 状态栏排版参数（纯数值）：由调用方从 layout.rs 注入，避免 objc 层反向依赖业务布局
+#[derive(Clone, Copy)]
+pub struct StatusMetrics {
+    pub width: f64,
+    pub width_dot: f64,
+    pub side_pad: f64,
+    pub font_min: f64,
+    pub font_max: f64,
+}
+
+// 菜单 tabStops（纯数值）：由调用方从 layout.rs 注入；缓存仍按各属性表 + 字号为键，语义不变
+#[derive(Clone, Copy)]
+pub struct MenuTabs {
+    pub action: &'static [f64],
+    pub table: &'static [f64],
+    pub board: &'static [f64],
+    pub sub: &'static [f64],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -184,6 +201,13 @@ extern "C" {
     static NSKernAttributeName: Id;
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGColorRetain(color: Id) -> Id;
+    fn CGColorRelease(color: Id);
+    fn CGColorEqualToColor(c1: Id, c2: Id) -> bool;
+}
+
 extern "C" {
     fn dlopen(path: *const c_char, flags: i32) -> *mut c_void;
 }
@@ -244,9 +268,8 @@ fn status_measure(text: &str, attrs: Id) -> f64 {
 }
 
 // 状态栏文本可用宽度（pt）：固定项宽减去左右边距与「圆点 + 间距」占位
-fn status_text_budget() -> f64 {
-    (crate::layout::STATUS_WIDTH - 2.0 * crate::layout::STATUS_SIDE_PAD - DOT_SIZE - DOT_GAP)
-        .max(0.0)
+fn status_text_budget(m: StatusMetrics) -> f64 {
+    (m.width - 2.0 * m.side_pad - DOT_SIZE - DOT_GAP).max(0.0)
 }
 
 // 在给定字号下量文本实际渲染宽度（pt）
@@ -274,18 +297,15 @@ struct TruncCacheEntry {
 }
 static ROTATE_FONT_LAST: OnceLock<Mutex<Option<(String, f64)>>> = OnceLock::new();
 
-pub fn fit_font_size(text: &str) -> f64 {
+pub fn fit_font_size(text: &str, m: StatusMetrics) -> f64 {
     let cache = FIT_FONT_LAST.get_or_init(|| Mutex::new(None));
     if let Some((cached_text, size)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if cached_text == text {
             return *size;
         }
     }
-    let budget = status_text_budget();
-    let (min, max) = (
-        crate::layout::STATUS_FONT_SIZE_MIN,
-        crate::layout::STATUS_FONT_SIZE_MAX,
-    );
+    let budget = status_text_budget(m);
+    let (min, max) = (m.font_min, m.font_max);
     let size = if measure_at_size(text, max) <= budget {
         max
     } else if measure_at_size(text, min) > budget {
@@ -310,7 +330,7 @@ pub fn fit_font_size(text: &str) -> f64 {
 
 // 按真实字形宽截断应用名：整名在给定字号下放得下原样返回，否则取最长可容纳前缀
 // + 「…」+ suffix。比例字体下不按字符格估算，避免窄字符浪费预算、宽字符溢出。
-pub fn truncate_status_name_at(name: &str, suffix: &str, size: f64) -> String {
+pub fn truncate_status_name_at(name: &str, suffix: &str, size: f64, m: StatusMetrics) -> String {
     let size_bits = size.to_bits();
     let cache = TRUNC_STATUS_LAST.get_or_init(|| Mutex::new(None));
     if let Some(e) = cache.lock().unwrap_or_else(|err| err.into_inner()).as_ref() {
@@ -318,7 +338,7 @@ pub fn truncate_status_name_at(name: &str, suffix: &str, size: f64) -> String {
             return e.out.clone();
         }
     }
-    let out = truncate_status_name_uncached(name, suffix, size);
+    let out = truncate_status_name_uncached(name, suffix, size, m);
     *cache.lock().unwrap_or_else(|err| err.into_inner()) = Some(TruncCacheEntry {
         name: name.to_string(),
         suffix: suffix.to_string(),
@@ -328,12 +348,12 @@ pub fn truncate_status_name_at(name: &str, suffix: &str, size: f64) -> String {
     out
 }
 
-fn truncate_status_name_uncached(name: &str, suffix: &str, size: f64) -> String {
+fn truncate_status_name_uncached(name: &str, suffix: &str, size: f64, m: StatusMetrics) -> String {
     let _pool = AutoreleasePool::new();
     let full = format!("{name}{suffix}");
     let font = status_font(size);
     let attrs = status_attrs(font); // +1
-    let budget = status_text_budget();
+    let budget = status_text_budget(m);
     if status_measure(&full, attrs) <= budget {
         release(attrs);
         return full;
@@ -359,7 +379,7 @@ fn truncate_status_name_uncached(name: &str, suffix: &str, size: f64) -> String 
 
 // 按名字选整 pt 档位（11..=13），按最坏后缀「 100%」测宽，
 // 让该应用名顶满固定宽度；同一应用字号恒定，不受其他候选牵连。
-pub fn fit_rotation_font_size(names: &[&str]) -> f64 {
+pub fn fit_rotation_font_size(names: &[&str], m: StatusMetrics) -> f64 {
     // 实际调用只传当前展示项单个名字：命中同一名字缓存后跳过逐档字号测量
     if names.len() == 1 {
         let cache = ROTATE_FONT_LAST.get_or_init(|| Mutex::new(None));
@@ -368,20 +388,17 @@ pub fn fit_rotation_font_size(names: &[&str]) -> f64 {
                 return *size;
             }
         }
-        let size = fit_rotation_font_size_uncached(names);
+        let size = fit_rotation_font_size_uncached(names, m);
         *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((names[0].to_string(), size));
         return size;
     }
-    fit_rotation_font_size_uncached(names)
+    fit_rotation_font_size_uncached(names, m)
 }
 
-fn fit_rotation_font_size_uncached(names: &[&str]) -> f64 {
+fn fit_rotation_font_size_uncached(names: &[&str], m: StatusMetrics) -> f64 {
     let _pool = AutoreleasePool::new();
-    let budget = status_text_budget();
-    for size in (crate::layout::STATUS_FONT_SIZE_MIN as u8
-        ..=crate::layout::STATUS_FONT_SIZE_MAX as u8)
-        .rev()
-    {
+    let budget = status_text_budget(m);
+    for size in (m.font_min as u8..=m.font_max as u8).rev() {
         let font = status_font(size as f64);
         let attrs = status_attrs(font); // +1
         let fits = names
@@ -392,13 +409,13 @@ fn fit_rotation_font_size_uncached(names: &[&str]) -> f64 {
             return size as f64;
         }
     }
-    crate::layout::STATUS_FONT_SIZE_MIN
+    m.font_min
 }
 
 // CALayer 对象（+1，进程生命周期内不释放）与当前呼吸周期
 static DOT_LAYER: OnceLock<usize> = OnceLock::new();
 static DOT_PERIOD: Mutex<f64> = Mutex::new(0.0);
-// 上次设置到圆点的 CGColor 指针（0 表示尚未设置）
+// 上次设置到圆点的 CGColor（+1 持有，0 表示尚未设置）
 static LAST_DOT_COLOR: Mutex<usize> = Mutex::new(0);
 
 // 在状态栏按钮上安装独立 CALayer 圆点，呼吸透明度动画交给 Core Animation（渲染进程合成）。
@@ -440,13 +457,13 @@ pub fn setup_status_dot(button: Id) {
 
 // 安装最小主菜单：仅提供「退出」的 Command+Q 键位。菜单栏应用无主菜单时需要它，
 // 否则菜单展开（tracking 模式）下 Command+Q 不会分发。
-pub fn setup_main_menu(lang: Lang) {
+pub fn setup_main_menu(quit_title: &str) {
     let _pool = AutoreleasePool::new();
     let app = call0(class("NSApplication"), sel("sharedApplication"));
     let main = call0(class("NSMenu"), sel("new")); // +1
     let app_item = new_menu_item("X-Monitor");
     let app_menu = call0(class("NSMenu"), sel("new")); // +1
-    let quit = new_menu_item(tr(lang, Msg::QuitSelf));
+    let quit = new_menu_item(quit_title);
     call1(quit, sel("setAction:"), sel("terminate:") as Id);
     call1(quit, sel("setTarget:"), app);
     call1(quit, sel("setKeyEquivalent:"), str_to_ns("q"));
@@ -475,19 +492,26 @@ pub fn refresh_dot_color() {
     if cg.is_null() {
         return;
     }
-    // 颜色未变直接返回，避免每 tick 触发图层属性写入与重绘
-    {
+    // 颜色未变直接返回，避免每 tick 触发图层属性写入与重绘；
+    // 缓存必须 retain CGColor，否则 pool 弹出后地址可能被复用导致误判未变
+    let (retained, old) = {
         let mut guard = LAST_DOT_COLOR.lock().unwrap_or_else(|e| e.into_inner());
-        if *guard == cg as usize {
+        let old = *guard as Id;
+        if !old.is_null() && unsafe { CGColorEqualToColor(old, cg) } {
             return;
         }
-        *guard = cg as usize;
-    }
+        let retained = unsafe { CGColorRetain(cg) };
+        *guard = retained as usize;
+        (retained, old)
+    };
     // 关掉隐式动画：颜色切换瞬时生效
     call0(class("CATransaction"), sel("begin"));
     call1ll(class("CATransaction"), sel("setDisableActions:"), 1);
-    call1(*dot as Id, sel("setBackgroundColor:"), cg);
+    call1(*dot as Id, sel("setBackgroundColor:"), retained);
     call0(class("CATransaction"), sel("commit"));
+    if !old.is_null() {
+        unsafe { CGColorRelease(old) };
+    }
 }
 
 // 设置呼吸周期（秒，一亮一灭为一轮）：duration 半程 + autoreverses 做无限往返，
@@ -544,7 +568,7 @@ pub fn update_breath_period(period: f64) {
 // 状态栏文字（不含圆点）：沿用 button 系统居中标题（高亮自动反色、无裁剪），
 // 量出文本排版宽后把 ● 圆点 layer 摆到文字左侧并整体居中。
 // font_size 由调用方（fit_font_size 或候选集统一字号）选定，这里不再重复测量选字号。
-pub fn set_status_text(button: Id, text: &str, font_size: f64) {
+pub fn set_status_text(button: Id, text: &str, font_size: f64, m: StatusMetrics) {
     let _pool = AutoreleasePool::new();
     let font = status_font(font_size);
     let dict = status_attrs(font); // +1
@@ -604,9 +628,9 @@ pub fn set_status_text(button: Id, text: &str, font_size: f64) {
     // 预算已扣掉左右保底边距与圆点占位，x 最小就是 SIDE_PAD（不能再按 2pt 钳，否则满预算文本会被右移溢出）；
     // 「仅圆点」模式 title 为空、状态栏项收窄到 STATUS_WIDTH_DOT，圆点直接在窄项内居中
     let x = if text.is_empty() {
-        ((crate::layout::STATUS_WIDTH_DOT - DOT_SIZE) / 2.0).max(0.0)
+        ((m.width_dot - DOT_SIZE) / 2.0).max(0.0)
     } else {
-        ((crate::layout::STATUS_WIDTH - size.w) / 2.0).max(0.0)
+        ((m.width - size.w) / 2.0).max(0.0)
     };
 
     if let Some(dot) = DOT_LAYER.get() {
@@ -645,9 +669,9 @@ fn add_attr(s: Id, name: Id, value: Id, range: NSRange) {
 
 // 等宽标题 + 指定区间基线偏移（用于动作项里的 ↗：SF Mono 箭头字形偏高，需下移对齐中文；
 // 版本号由 ACTION_TABS[1] 的左对齐 tab 定位到 610pt，而非右对齐）
-pub fn set_action_title(item: Id, text: &str, size: f64) {
+pub fn set_action_title(item: Id, text: &str, size: f64, tabs: MenuTabs) {
     let _pool = AutoreleasePool::new();
-    let attrs = cached_attrs(&ACTION_ATTRS, &layout::ACTION_TABS, size);
+    let attrs = cached_attrs(&ACTION_ATTRS, tabs.action, size);
     let attr_str = call2(
         call0(class("NSMutableAttributedString"), sel("alloc")),
         sel("initWithString:attributes:"),
@@ -668,19 +692,19 @@ pub fn set_action_title(item: Id, text: &str, size: f64) {
 }
 
 // 给菜单项设置等宽字体 + 固定 tab stops（按像素定位列，中英混排也精确对齐）
-pub fn set_monospace_title(item: Id, text: &str, size: f64) {
-    let attrs = cached_attrs(&TABLE_ATTRS, &layout::TABLE_TABS, size);
+pub fn set_monospace_title(item: Id, text: &str, size: f64, tabs: MenuTabs) {
+    let attrs = cached_attrs(&TABLE_ATTRS, tabs.table, size);
     set_title_with_attrs(item, text, attrs);
 }
 
-pub fn set_mem_title(item: Id, text: &str, size: f64) {
-    let attrs = cached_attrs(&BOARD_ATTRS, &layout::BOARD_TABS, size);
+pub fn set_mem_title(item: Id, text: &str, size: f64, tabs: MenuTabs) {
+    let attrs = cached_attrs(&BOARD_ATTRS, tabs.board, size);
     set_title_with_attrs(item, text, attrs);
 }
 
 // 详情子菜单行：按 SUB_TABS 对齐进程名 / PID / CPU / 内存
-pub fn set_sub_title(item: Id, text: &str, size: f64) {
-    let attrs = cached_attrs(&SUB_ATTRS, &layout::SUB_TABS, size);
+pub fn set_sub_title(item: Id, text: &str, size: f64, tabs: MenuTabs) {
+    let attrs = cached_attrs(&SUB_ATTRS, tabs.sub, size);
     set_title_with_attrs(item, text, attrs);
 }
 
@@ -891,9 +915,16 @@ fn warn_color() -> Id {
 }
 
 // 应用行：在名称列前插入应用图标（NSTextAttachment），后续列的 tabStops 保持不变
-pub fn set_app_title(item: Id, text: &str, size: f64, icon: Option<Id>, warn: bool) {
+pub fn set_app_title(
+    item: Id,
+    text: &str,
+    size: f64,
+    icon: Option<Id>,
+    warn: bool,
+    tabs: MenuTabs,
+) {
     let _pool = AutoreleasePool::new();
-    let attrs = cached_attrs(&TABLE_ATTRS, &layout::TABLE_TABS, size);
+    let attrs = cached_attrs(&TABLE_ATTRS, tabs.table, size);
     let attr_str = call2(
         call0(class_c(c"NSMutableAttributedString"), sel_c(c"alloc")),
         sel_c(c"initWithString:attributes:"),
@@ -1197,7 +1228,12 @@ mod tests {
     fn set_status_text_keeps_text() {
         let _app = call0(class("NSApplication"), sel("sharedApplication"));
         let btn = call0(class("NSButton"), sel("new"));
-        set_status_text(btn, "Safari 12%", crate::layout::STATUS_FONT_SIZE_MAX);
+        set_status_text(
+            btn,
+            "Safari 12%",
+            crate::layout::STATUS_FONT_SIZE_MAX,
+            crate::layout::STATUS_METRICS,
+        );
         let att = call0(btn, sel("attributedTitle"));
         assert_eq!(
             ns_to_string(call0(att, sel("string"))).as_deref(),
@@ -1215,7 +1251,7 @@ mod tests {
             "/System/Applications/Utilities/Activity Monitor.app",
             crate::config::IconStyle::Color,
         );
-        set_app_title(item, text, 13.0, icon, false);
+        set_app_title(item, text, 13.0, icon, false, crate::layout::MENU_TABS);
         let att = call0(item, sel("attributedTitle"));
         assert!(!att.is_null());
         let s = ns_to_string(call0(att, sel("string"))).unwrap_or_default();
@@ -1268,55 +1304,54 @@ mod tests {
 
     #[test]
     fn truncate_status_name_at_uses_measured_pixel_width() {
-        let (min, max) = (
-            crate::layout::STATUS_FONT_SIZE_MIN,
-            crate::layout::STATUS_FONT_SIZE_MAX,
-        );
+        let m = crate::layout::STATUS_METRICS;
+        let (min, max) = (m.font_min, m.font_max);
         // 短名放得下：原样返回，不加省略号
-        assert_eq!(truncate_status_name_at("A", " 50%", max), "A 50%");
+        assert_eq!(truncate_status_name_at("A", " 50%", max, m), "A 50%");
         // 超长名：截断后保留后缀、带省略号，且实测宽度不超过预算
         let long = "AnExtremelyLongApplicationNameThatCannotFit";
-        let size = fit_font_size(&format!("{long} 100%"));
-        let out = truncate_status_name_at(long, " 100%", size);
+        let size = fit_font_size(&format!("{long} 100%"), m);
+        let out = truncate_status_name_at(long, " 100%", size, m);
         assert!(out.ends_with("… 100%"));
         assert!(out.len() < long.len() + 6);
         assert!((min..=max).contains(&size), "size {}", size);
         let _pool = AutoreleasePool::new();
         let attrs = status_attrs(status_font(size));
-        assert!(status_measure(&out, attrs) <= status_text_budget());
+        assert!(status_measure(&out, attrs) <= status_text_budget(m));
         release(attrs);
         // 中文名同样按实测宽度截断
-        let zh_size = fit_font_size("活动监视器测试应用名称 42%");
+        let zh_size = fit_font_size("活动监视器测试应用名称 42%", m);
         assert!(
-            truncate_status_name_at("活动监视器测试应用名称", " 42%", zh_size).ends_with("… 42%")
+            truncate_status_name_at("活动监视器测试应用名称", " 42%", zh_size, m)
+                .ends_with("… 42%")
         );
     }
 
     #[test]
     fn rotation_font_size_is_integer_and_fits_all_candidates() {
+        let m = crate::layout::STATUS_METRICS;
         let names = ["A", "Safari"];
-        let size = fit_rotation_font_size(&names);
+        let size = fit_rotation_font_size(&names, m);
         assert_eq!(size.fract(), 0.0);
-        assert!(
-            (crate::layout::STATUS_FONT_SIZE_MIN..=crate::layout::STATUS_FONT_SIZE_MAX)
-                .contains(&size)
-        );
+        assert!((m.font_min..=m.font_max).contains(&size));
         let _pool = AutoreleasePool::new();
         let attrs = status_attrs(status_font(size));
         for name in &names {
-            assert!(status_measure(&format!("{name} 100%"), attrs) <= status_text_budget());
+            assert!(status_measure(&format!("{name} 100%"), attrs) <= status_text_budget(m));
         }
         release(attrs);
-        assert!(fit_rotation_font_size(&["AnExtremelyLongApplicationNameForTesting"]) < size);
+        assert!(fit_rotation_font_size(&["AnExtremelyLongApplicationNameForTesting"], m) < size);
     }
 
     #[test]
     fn truncate_status_name_at_keeps_suffix() {
-        assert_eq!(truncate_status_name_at("A", " 50%", 12.0), "A 50%");
+        let m = crate::layout::STATUS_METRICS;
+        assert_eq!(truncate_status_name_at("A", " 50%", 12.0, m), "A 50%");
         let out = truncate_status_name_at(
             "AnExtremelyLongApplicationNameForTesting",
             " 100%",
-            crate::layout::STATUS_FONT_SIZE_MIN,
+            m.font_min,
+            m,
         );
         assert!(out.ends_with("… 100%"));
     }
@@ -1339,21 +1374,19 @@ mod tests {
 
     #[test]
     fn font_size_scales_with_text_length() {
-        let (min, max) = (
-            crate::layout::STATUS_FONT_SIZE_MIN,
-            crate::layout::STATUS_FONT_SIZE_MAX,
-        );
+        let m = crate::layout::STATUS_METRICS;
+        let (min, max) = (m.font_min, m.font_max);
         // 短文本放大到上限，长文本缩到下限，中等长度落在区间内
-        assert_eq!(fit_font_size("A 50%"), max);
+        assert_eq!(fit_font_size("A 50%", m), max);
         assert_eq!(
-            fit_font_size("AnExtremelyLongApplicationNameThatCannotFit 100%"),
+            fit_font_size("AnExtremelyLongApplicationNameThatCannotFit 100%", m),
             min
         );
         let t = "Microsoft Edge 2%";
-        let mid = fit_font_size(t);
+        let mid = fit_font_size(t, m);
         assert!((min..=max).contains(&mid), "size {}", mid);
         // 选定字号下整段文本一定不超过预算
-        assert!(measure_at_size(t, mid) <= status_text_budget());
+        assert!(measure_at_size(t, mid) <= status_text_budget(m));
         // 字号越小宽度越小（单调性）
         assert!(measure_at_size("WorkBuddy 40%", min) < measure_at_size("WorkBuddy 40%", max));
     }

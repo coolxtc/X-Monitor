@@ -20,6 +20,8 @@ pub const STATUS_SIDE_PAD: f64 = 0.5;
 
 // 表头容器尺寸（pt）与表头文字相对数据列的右移偏移
 pub const HEADER_WIDTH: f64 = 660.0;
+// 数据列右边界到 HEADER_WIDTH 的右留白（pt）：最后一列宽由该留白与 TABLE_TABS 推导
+pub const HEADER_RIGHT_PAD: f64 = 40.0;
 pub const HEADER_HEIGHT: f64 = 20.0;
 // 应用行名称前的图标尺寸（pt）与图标间距（等宽 13pt 空格约 7.8pt）
 pub const APP_ICON_SIZE: f64 = 16.0;
@@ -118,45 +120,61 @@ pub const SUB_NAME_MAX_W: f64 = SUB_TABS[1] - SUB_TABS[0] - 20.0;
 pub const SYSTEM_PROC_ROWS: usize = 20;
 
 // 列顺序即表头顺序；表头相对数据行整体右移（setView 后 AppKit 重置 origin，偏移加在 cell 相对 x 上）。
-// 列起点由数据列 tabStop + HEADER_TEXT_OFFSET 推导，改 TABLE_TABS 时表头自动跟随。
+// 列起点由数据列 tabStop + HEADER_TEXT_OFFSET 推导，列宽由相邻 tabStop 差值减去偏移推导，
+// 末列右边界停在 HEADER_WIDTH - HEADER_RIGHT_PAD；改 TABLE_TABS 时表头自动跟随。
 pub const COLUMNS: [Column; 6] = [
     Column {
         title: Msg::ColApp,
         sort: None,
         x: TABLE_TABS[1] + APP_ICON_SIZE + APP_ICON_GAP + HEADER_TEXT_OFFSET,
-        w: 193.0 - APP_ICON_SIZE - APP_ICON_GAP,
+        w: TABLE_TABS[2] - TABLE_TABS[1] - HEADER_TEXT_OFFSET - APP_ICON_SIZE - APP_ICON_GAP,
     },
     Column {
         title: Msg::ColCpu,
         sort: Some(SortKey::Cpu),
         x: TABLE_TABS[2] + HEADER_TEXT_OFFSET,
-        w: 69.0,
+        w: TABLE_TABS[3] - TABLE_TABS[2] - HEADER_TEXT_OFFSET,
     },
     Column {
         title: Msg::ColMem,
         sort: Some(SortKey::Mem),
         x: TABLE_TABS[3] + HEADER_TEXT_OFFSET,
-        w: 59.0,
+        w: TABLE_TABS[4] - TABLE_TABS[3] - HEADER_TEXT_OFFSET,
     },
     Column {
         title: Msg::ColProc,
         sort: Some(SortKey::Count),
         x: TABLE_TABS[4] + HEADER_TEXT_OFFSET,
-        w: 55.0,
+        w: TABLE_TABS[5] - TABLE_TABS[4] - HEADER_TEXT_OFFSET,
     },
     Column {
         title: Msg::ColNet,
         sort: Some(SortKey::Net),
         x: TABLE_TABS[5] + HEADER_TEXT_OFFSET,
-        w: 55.0,
+        w: TABLE_TABS[6] - TABLE_TABS[5] - HEADER_TEXT_OFFSET,
     },
     Column {
         title: Msg::ColDisk,
         sort: Some(SortKey::Disk),
         x: TABLE_TABS[6] + HEADER_TEXT_OFFSET,
-        w: 59.0,
+        w: HEADER_WIDTH - HEADER_RIGHT_PAD - TABLE_TABS[6] - HEADER_TEXT_OFFSET,
     },
 ];
+
+// 注入 objc 层的纯数值排版参数：objc.rs 不反向依赖本模块，尺寸真相源仍在这里
+pub const STATUS_METRICS: crate::objc::StatusMetrics = crate::objc::StatusMetrics {
+    width: STATUS_WIDTH,
+    width_dot: STATUS_WIDTH_DOT,
+    side_pad: STATUS_SIDE_PAD,
+    font_min: STATUS_FONT_SIZE_MIN,
+    font_max: STATUS_FONT_SIZE_MAX,
+};
+pub const MENU_TABS: crate::objc::MenuTabs = crate::objc::MenuTabs {
+    action: &ACTION_TABS,
+    table: &TABLE_TABS,
+    board: &BOARD_TABS,
+    sub: &SUB_TABS,
+};
 
 // 应用列表头位置随图标开关变化：开图标时右移 16+8pt 并等宽收窄，右边界不变
 pub fn app_column(show_app_icons: bool) -> (f64, f64) {
@@ -184,6 +202,20 @@ mod tests {
         assert_eq!(x, TABLE_TABS[1] + HEADER_TEXT_OFFSET);
         assert_eq!(x + w, COLUMNS[0].x + COLUMNS[0].w);
         assert!(x >= 0.0 && x + w <= HEADER_WIDTH);
+    }
+
+    #[test]
+    fn column_widths_derive_from_tabs() {
+        // 名称列含图标缩进，扣除图标与间距后应等于原始 193 - 16 - 8
+        assert_eq!(
+            COLUMNS[0].w + APP_ICON_SIZE + APP_ICON_GAP,
+            193.0,
+            "app column raw width"
+        );
+        for (i, expected) in [69.0, 59.0, 55.0, 55.0, 59.0].iter().enumerate() {
+            assert_eq!(COLUMNS[i + 1].w, *expected, "col {} width", i + 1);
+        }
+        assert_eq!(COLUMNS[5].x + COLUMNS[5].w, HEADER_WIDTH - HEADER_RIGHT_PAD);
     }
 
     #[test]

@@ -51,6 +51,8 @@ fn enabled_from_status(status: i64) -> bool {
 // 表现为光标转圈。主线程只读缓存，实际探测放到后台线程。
 static STATUS_CACHE: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
 static REFRESH_IN_FLIGHT: OnceLock<Mutex<bool>> = OnceLock::new();
+// 串行化后台 SMAppService XPC，避免探测与切换并发时旧状态覆盖新状态
+static XPC_SERIAL: Mutex<()> = Mutex::new(());
 
 fn status_cache() -> &'static Mutex<Option<bool>> {
     STATUS_CACHE.get_or_init(|| Mutex::new(None))
@@ -85,6 +87,7 @@ pub fn refresh_async() {
     }
     std::thread::spawn(|| {
         let _pool = objc::AutoreleasePool::new();
+        let _serial = XPC_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let enabled = raw_is_enabled();
         *status_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(enabled);
         *refresh_in_flight()
@@ -93,12 +96,12 @@ pub fn refresh_async() {
     });
 }
 
-// 当前应用是否被系统识别（非 bundle 或框架不可用时为 false）
+// 当前应用能否使用 SMAppService（纯 OnceLock 探测，不触发同步 XPC）
 pub fn available() -> bool {
-    raw_status() != STATUS_NOT_FOUND
+    framework_loaded()
 }
 
-// 主线程热路径：只读缓存，首次未命中时触发后台刷新
+// 主线程热路径：只读缓存，未命中时触发后台刷新（展开设置菜单时由 sync_settings 显式刷新）
 pub fn is_enabled() -> bool {
     let cached = *status_cache().lock().unwrap_or_else(|e| e.into_inner());
     if cached.is_none() {
@@ -107,27 +110,35 @@ pub fn is_enabled() -> bool {
     cached.unwrap_or(false)
 }
 
-// 尝试切换登录项状态，返回是否切换成功。
-// 以系统实际状态为准：调用成功且实际状态等于目标才算成功，失败返回 false。
-// 注意：SMAppService 要求 .app bundle 有有效签名（build.sh 默认做 ad-hoc 签名）。
-pub fn set_enabled(on: bool) -> bool {
-    let svc = main_app_service();
-    if svc.is_null() {
-        return false;
-    }
-    let _pool = objc::AutoreleasePool::new();
-    let selector = if on {
-        "registerAndReturnError:"
-    } else {
-        "unregisterAndReturnError:"
-    };
-    let mut err: Id = std::ptr::null_mut();
-    type F = unsafe extern "C" fn(Id, objc::Sel, *mut Id) -> i8;
-    let f: F = unsafe { std::mem::transmute(objc::objc_msgSend as *const ()) };
-    let ok = unsafe { f(svc, sel(selector), &mut err) } != 0;
-    let actual = raw_is_enabled();
-    *status_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(actual);
+// 以系统实际状态为准：调用成功且实际状态等于目标才算成功
+fn toggle_succeeded(ok: bool, actual: bool, on: bool) -> bool {
     ok && actual == on
+}
+
+// 后台切换登录项并复核状态，写回缓存后回调；主线程不等待 XPC。
+// 注意：SMAppService 要求 .app bundle 有有效签名（build.sh 默认做 ad-hoc 签名）。
+pub fn set_enabled(on: bool, done: impl FnOnce(bool) + Send + 'static) {
+    std::thread::spawn(move || {
+        let _pool = objc::AutoreleasePool::new();
+        let _serial = XPC_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let svc = main_app_service();
+        let ok = if svc.is_null() {
+            false
+        } else {
+            let selector = if on {
+                "registerAndReturnError:"
+            } else {
+                "unregisterAndReturnError:"
+            };
+            let mut err: Id = std::ptr::null_mut();
+            type F = unsafe extern "C" fn(Id, objc::Sel, *mut Id) -> i8;
+            let f: F = unsafe { std::mem::transmute(objc::objc_msgSend as *const ()) };
+            (unsafe { f(svc, sel(selector), &mut err) }) != 0
+        };
+        let actual = raw_is_enabled();
+        *status_cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(actual);
+        done(toggle_succeeded(ok, actual, on));
+    });
 }
 
 #[cfg(test)]
@@ -140,5 +151,13 @@ mod tests {
         assert!(!enabled_from_status(0));
         assert!(!enabled_from_status(2)); // 等待用户批准视为未启用
         assert!(!enabled_from_status(3));
+    }
+
+    #[test]
+    fn toggle_result_requires_actual_state() {
+        assert!(toggle_succeeded(true, true, true));
+        assert!(toggle_succeeded(true, false, false));
+        assert!(!toggle_succeeded(true, false, true));
+        assert!(!toggle_succeeded(false, true, true));
     }
 }

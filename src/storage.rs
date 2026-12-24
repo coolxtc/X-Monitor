@@ -108,10 +108,11 @@ struct HealthCache {
 }
 
 impl HealthCache {
-    fn needs_refresh(&self, force: bool, now: Instant) -> bool {
+    fn needs_refresh(&self, #[cfg(test)] force: bool, now: Instant) -> bool {
         if self.in_flight {
             return false;
         }
+        #[cfg(test)]
         if force {
             return true;
         }
@@ -129,8 +130,12 @@ impl HealthCache {
             .is_some_and(|at| now.saturating_duration_since(at) < HEALTH_RETRY_TTL)
     }
 
-    fn claim_refresh(&mut self, force: bool, now: Instant) -> bool {
-        if !self.needs_refresh(force, now) {
+    fn claim_refresh(&mut self, #[cfg(test)] force: bool, now: Instant) -> bool {
+        if !self.needs_refresh(
+            #[cfg(test)]
+            force,
+            now,
+        ) {
             return false;
         }
         self.in_flight = true;
@@ -170,12 +175,16 @@ pub fn health() -> HealthInfo {
 }
 
 // 菜单展开/设置变更时调用；主线程只读缓存，TTL 过期时触发后台 stale-while-revalidate，
-// in_flight 合并并发请求防惊群（force 仅供测试驱动）
+// in_flight 合并并发请求防惊群
 pub fn refresh_health() {
     let cell = health_cell();
     let claimed = {
         let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-        guard.claim_refresh(false, Instant::now())
+        guard.claim_refresh(
+            #[cfg(test)]
+            false,
+            Instant::now(),
+        )
     };
     if !claimed {
         return;
@@ -304,13 +313,14 @@ fn probe_health() -> Option<HealthInfo> {
     Some(info)
 }
 
-// 外部 plist 字段不可信：SMART 状态限长，寿命百分比夹到 0..=100，通电时长非负限幅
+// 外部 plist 字段不可信：SMART 状态限长并过滤控制字符，寿命百分比夹到 0..=100，通电时长非负限幅
 fn sanitize_smart(raw: Option<String>) -> Option<String> {
     raw.map(|s| {
         if s == "Verified" || s == "Failing" {
             s
         } else {
-            s.chars().take(32).collect()
+            // 过滤 \t/\n/\r 等 ASCII 控制字符，避免破坏三栏 tab 排版
+            s.chars().filter(|c| !c.is_control()).take(32).collect()
         }
     })
 }
@@ -462,6 +472,16 @@ mod tests {
         );
         let long = "x".repeat(100);
         assert_eq!(sanitize_smart(Some(long)).unwrap().len(), 32);
+        let dirty = "OK\tbad\nnext\r\x01end";
+        assert_eq!(
+            sanitize_smart(Some(dirty.into())).as_deref(),
+            Some("OKbadnextend")
+        );
+        let info = HealthInfo {
+            smart: sanitize_smart(Some("Veri\tified\n".into())),
+            ..Default::default()
+        };
+        assert_eq!(info.render_line(Lang::En).matches('\t').count(), 2);
     }
 
     #[test]

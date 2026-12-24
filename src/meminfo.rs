@@ -84,40 +84,21 @@ pub struct MemInfo {
     pub compressed_gb: f64,
 }
 
-// 仅接受内核回写长度恰好等于目标类型宽度的结果，不依赖端序/零初始化
-fn sysctl_u64(name: &CStr) -> Option<u64> {
-    let mut value: u64 = 0;
-    let mut len = std::mem::size_of::<u64>();
+// 仅接受内核回写长度恰好等于目标类型宽度的结果，不依赖端序/零初始化；
+// 缓冲区以 T::default() 初始化且长度严格为 size_of::<T>()，避免越界写与未初始化读取
+fn sysctl_value<T: Copy + Default>(name: &CStr) -> Option<T> {
+    let mut value = T::default();
+    let mut len = std::mem::size_of::<T>();
     let ret = unsafe {
         sysctlbyname(
             name.as_ptr(),
-            &mut value as *mut _ as *mut c_void,
+            &mut value as *mut T as *mut c_void,
             &mut len,
             std::ptr::null_mut(),
             0,
         )
     };
-    if ret == 0 && len == std::mem::size_of::<u64>() {
-        Some(value)
-    } else {
-        None
-    }
-}
-
-// 读 int 型 sysctl（kern.memorystatus_level / kern.memorystatus_vm_pressure_level 均为 4 字节）
-fn sysctl_i32(name: &CStr) -> Option<i32> {
-    let mut value: i32 = 0;
-    let mut len = std::mem::size_of::<i32>();
-    let ret = unsafe {
-        sysctlbyname(
-            name.as_ptr(),
-            &mut value as *mut _ as *mut c_void,
-            &mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if ret == 0 && len == std::mem::size_of::<i32>() {
+    if ret == 0 && len == std::mem::size_of::<T>() {
         Some(value)
     } else {
         None
@@ -126,14 +107,14 @@ fn sysctl_i32(name: &CStr) -> Option<i32> {
 
 fn page_size() -> u64 {
     static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
-    *PAGE_SIZE.get_or_init(|| sysctl_u64(c"hw.pagesize").unwrap_or(4096))
+    *PAGE_SIZE.get_or_init(|| sysctl_value::<u64>(c"hw.pagesize").unwrap_or(4096))
 }
 
 // 物理内存恒定不变，读一次缓存
 fn physical_gb() -> f64 {
     static PHYSICAL_GB: OnceLock<f64> = OnceLock::new();
     *PHYSICAL_GB.get_or_init(|| {
-        sysctl_u64(c"hw.memsize").unwrap_or(16 * 1024 * 1024 * 1024) as f64
+        sysctl_value::<u64>(c"hw.memsize").unwrap_or(16 * 1024 * 1024 * 1024) as f64
             / 1024.0
             / 1024.0
             / 1024.0
@@ -210,10 +191,10 @@ fn compute_usage(st: &VmStatistics64, page: u64) -> (f64, f64, f64, f64, f64) {
 pub fn read() -> MemInfo {
     let physical = physical_gb();
     // int 型 sysctl 负值视为无效，走现有兜底（level 缺省 100、state 缺省 0）
-    let pressure_free = sysctl_i32(c"kern.memorystatus_level")
+    let pressure_free = sysctl_value::<i32>(c"kern.memorystatus_level")
         .filter(|&v| v >= 0)
         .map_or(100, |v| v as u64);
-    let pressure_state = sysctl_i32(c"kern.memorystatus_vm_pressure_level")
+    let pressure_state = sysctl_value::<i32>(c"kern.memorystatus_vm_pressure_level")
         .filter(|&v| v >= 0)
         .map_or(0, |v| v as u64);
     let page = page_size();
@@ -363,10 +344,10 @@ mod tests {
     #[test]
     fn sysctl_helpers_accept_real_kernel_keys() {
         // 长度校验后，u64 键（8 字节）与 int 键（4 字节）都应读成功
-        assert!(sysctl_u64(c"hw.memsize").is_some_and(|v| v > 0));
-        assert!(sysctl_u64(c"hw.pagesize").is_some_and(|v| v > 0));
-        assert!(sysctl_i32(c"kern.memorystatus_level").is_some());
-        assert!(sysctl_i32(c"kern.memorystatus_vm_pressure_level").is_some());
+        assert!(sysctl_value::<u64>(c"hw.memsize").is_some_and(|v| v > 0));
+        assert!(sysctl_value::<u64>(c"hw.pagesize").is_some_and(|v| v > 0));
+        assert!(sysctl_value::<i32>(c"kern.memorystatus_level").is_some());
+        assert!(sysctl_value::<i32>(c"kern.memorystatus_vm_pressure_level").is_some());
     }
 
     #[test]

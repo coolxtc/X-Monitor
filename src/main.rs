@@ -16,6 +16,7 @@ mod netinfo;
 mod notify;
 mod objc;
 mod procinfo;
+mod render;
 mod sampler;
 mod storage;
 mod sysload;
@@ -23,9 +24,10 @@ mod sysload;
 use i18n::{tr, Msg};
 use objc::{call0, call1, call1ll, class, sel, AutoreleasePool};
 use sampler::{Aggregator, Row};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::os::raw::c_ulong;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -43,7 +45,7 @@ extern "C" {
         allocator: *const c_void,
         fire_date: CFAbsoluteTime,
         interval: CFTimeInterval,
-        flags: u32,
+        flags: c_ulong, // SDK: CFOptionFlags = unsigned long（LP64 8B）
         order: isize,
         callout: TimerCallback,
         context: *mut c_void,
@@ -55,6 +57,24 @@ extern "C" {
     fn CFRelease(cf: *const c_void);
     static kCFRunLoopCommonModes: CFStringRef;
     static kCFRunLoopDefaultMode: CFStringRef;
+}
+
+// 统一一次性 timer 创建/添加/失败回滚模板；调用方各自维护去重标志与 mode 语义
+unsafe fn schedule_once_timer(callback: TimerCallback, mode: CFStringRef) -> bool {
+    let timer = CFRunLoopTimerCreate(
+        std::ptr::null(),
+        CFAbsoluteTimeGetCurrent(),
+        0.0,
+        0,
+        0,
+        callback,
+        std::ptr::null_mut(),
+    );
+    if timer.is_null() {
+        return false;
+    }
+    CFRunLoopAddTimer(CFRunLoopGetMain(), timer, mode);
+    true
 }
 
 struct AppState {
@@ -81,9 +101,10 @@ struct AppState {
 // 所有访问都发生在主线程（timer 回调、菜单点击/展开回调、main 初始化）
 thread_local! {
     static STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
-    // 设置变更后的菜单重建是否已排队（同一次 runloop 内多次切换只重建一次）
-    static SETTINGS_REBUILD_SCHEDULED: Cell<bool> = const { Cell::new(false) };
 }
+
+// 设置变更后的菜单重建是否已排队（主线程与后台回调共享，同一次 runloop 内多次触发只重建一次）
+static SETTINGS_REBUILD_SCHEDULED: AtomicBool = AtomicBool::new(false);
 
 // NSMenuDelegate 的 menuWillOpen:/menuDidClose: 可能在 STATE 已被借用、
 // 或 AppKit 正在遍历菜单链发送打开通知时被同步调用；回调若直接访问 STATE 或改菜单
@@ -110,23 +131,10 @@ pub fn queue_menu_event(is_main: bool, opening: bool) {
     } else {
         SUBMENU_OPEN_DIFF.fetch_add(delta, Ordering::Relaxed);
     }
-    if !MENU_EVENT_SCHEDULED.swap(true, Ordering::AcqRel) {
-        unsafe {
-            let timer = CFRunLoopTimerCreate(
-                std::ptr::null(),
-                CFAbsoluteTimeGetCurrent(),
-                0.0,
-                0,
-                0,
-                apply_menu_events_callback,
-                std::ptr::null_mut(),
-            );
-            if timer.is_null() {
-                MENU_EVENT_SCHEDULED.store(false, Ordering::Release);
-            } else {
-                CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
-            }
-        }
+    if !MENU_EVENT_SCHEDULED.swap(true, Ordering::AcqRel)
+        && !unsafe { schedule_once_timer(apply_menu_events_callback, kCFRunLoopCommonModes) }
+    {
+        MENU_EVENT_SCHEDULED.store(false, Ordering::Release);
     }
 }
 
@@ -314,35 +322,25 @@ fn tick(state: &mut AppState) -> f64 {
     sys_cpu
 }
 
-// 设置变更回调（menu.rs settings_action）：延迟到下一轮 runloop 再重建菜单，
-// 避免在菜单 tracking 期间同步 setMenu: 替换/释放正在被 AppKit 跟踪的旧 NSMenu
+// 设置变更回调（menu.rs settings_action / autostart::set_enabled 异步回调）：
+// 延迟到下一轮 runloop 再重建菜单，避免在菜单 tracking 期间同步 setMenu:
+// 替换/释放正在被 AppKit 跟踪的旧 NSMenu；同一次 runloop 内多次触发只重建一次
+pub fn schedule_settings_rebuild() {
+    if SETTINGS_REBUILD_SCHEDULED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // DefaultMode：menu tracking 期间 spin 的不是该 mode，真正延后到 tracking 结束
+    if !unsafe { schedule_once_timer(apply_settings_callback, kCFRunLoopDefaultMode) } {
+        SETTINGS_REBUILD_SCHEDULED.store(false, Ordering::Release);
+    }
+}
+
 pub fn on_settings_changed() {
-    SETTINGS_REBUILD_SCHEDULED.with(|flag| {
-        if flag.replace(true) {
-            return;
-        }
-        unsafe {
-            let timer = CFRunLoopTimerCreate(
-                std::ptr::null(),
-                CFAbsoluteTimeGetCurrent(),
-                0.0,
-                0,
-                0,
-                apply_settings_callback,
-                std::ptr::null_mut(),
-            );
-            if timer.is_null() {
-                flag.set(false);
-                return;
-            }
-            // DefaultMode：menu tracking 期间 spin 的不是该 mode，真正延后到 tracking 结束
-            CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopDefaultMode);
-        }
-    });
+    schedule_settings_rebuild();
 }
 
 unsafe extern "C" fn apply_settings_callback(timer: CFRunLoopTimerRef, _info: *mut c_void) {
-    SETTINGS_REBUILD_SCHEDULED.with(|flag| flag.set(false));
+    SETTINGS_REBUILD_SCHEDULED.store(false, Ordering::Release);
     let _pool = AutoreleasePool::new();
     apply_settings();
     // interval=0 触发后自动失效，这里释放 CFRunLoopTimerCreate 返回的 +1 引用
@@ -359,6 +357,13 @@ fn apply_settings() {
             None => return,
         };
         let settings = config::settings();
+        // 告警改配时重置对应通道计数（保留冷却），旧配置取自最近一次采样的快照
+        if let Some(old_snap) = state.last_snap.as_ref() {
+            state.alert.on_config_changed(
+                config::alert_config_from(old_snap.settings),
+                config::alert_config_from(settings),
+            );
+        }
         // 菜单保持展开时切换「显示电池」也要立即同步采集状态
         battery::set_active(state.menu_open && settings.show_battery);
         let snap = match state.last_snap.as_mut() {
@@ -401,7 +406,7 @@ fn apply_settings() {
         schedule_next_fire(state, 1.0);
         if state.menu_lang != settings.lang {
             state.menu_lang = settings.lang;
-            objc::setup_main_menu(settings.lang);
+            objc::setup_main_menu(tr(settings.lang, Msg::QuitSelf));
         }
         appmeta::schedule_warm(
             &bundles,
@@ -512,6 +517,7 @@ pub(crate) fn verify_quit_target(pid: i32, expected_name: &str) -> bool {
 }
 
 struct QuitRequest {
+    id: u64,
     pid: i32,
     expected_name: String,
     sig: i32,
@@ -522,41 +528,47 @@ extern "C" {
 }
 
 // CFRunLoopTimerCreate 的 context 参数类型是 CFRunLoopTimerContext*，不是任意 void*；
-// 待发信号请求放在队列里，timer context 保持 NULL（与项目其他 timer 一致）。
+// 待发信号请求放在队列里，由单个 timer 依次驱动，timer context 保持 NULL。
 static PENDING_QUITS: Mutex<Vec<QuitRequest>> = Mutex::new(Vec::new());
+static QUIT_TIMER_SCHEDULED: AtomicBool = AtomicBool::new(false);
+static NEXT_QUIT_ID: AtomicU64 = AtomicU64::new(1);
 
-// 退出/强制退出：先核对身份，再延迟到菜单 tracking 结束后发信号。
-// DefaultMode：menu tracking 期间 spin 的不是该 mode，菜单关闭后立即触发。
+// 队列非空且尚无 timer 排队时创建一个一次性 timer；返回是否已有/成功排到 timer
+fn schedule_quit_timer() -> bool {
+    if QUIT_TIMER_SCHEDULED.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+    // DefaultMode：menu tracking 期间 spin 的不是该 mode，菜单关闭后立即触发
+    if unsafe { schedule_once_timer(quit_callback, kCFRunLoopDefaultMode) } {
+        true
+    } else {
+        QUIT_TIMER_SCHEDULED.store(false, Ordering::Release);
+        false
+    }
+}
+
+// 退出/强制退出：先核对身份并入队，再延迟到菜单 tracking 结束后按序发信号。
 pub fn schedule_quit(pid: i32, expected_name: String, sig: i32) {
     if !verify_quit_target(pid, &expected_name) {
         return;
     }
+    let id = NEXT_QUIT_ID.fetch_add(1, Ordering::Relaxed);
     PENDING_QUITS.lock().unwrap().push(QuitRequest {
+        id,
         pid,
         expected_name,
         sig,
     });
-    unsafe {
-        let timer = CFRunLoopTimerCreate(
-            std::ptr::null(),
-            CFAbsoluteTimeGetCurrent(),
-            0.0,
-            0,
-            0,
-            quit_callback,
-            std::ptr::null_mut(),
-        );
-        if timer.is_null() {
-            PENDING_QUITS.lock().unwrap().pop();
-            return;
-        }
-        CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopDefaultMode);
+    if !schedule_quit_timer() {
+        // 创建失败：按 id 精确回滚刚入队的请求，避免误删其他线程入队的项
+        PENDING_QUITS.lock().unwrap().retain(|r| r.id != id);
     }
 }
 
 unsafe extern "C" fn quit_callback(timer: CFRunLoopTimerRef, _info: *mut c_void) {
     let req = {
         let mut pending = PENDING_QUITS.lock().unwrap();
+        QUIT_TIMER_SCHEDULED.store(false, Ordering::Release);
         if pending.is_empty() {
             None
         } else {
@@ -570,6 +582,10 @@ unsafe extern "C" fn quit_callback(timer: CFRunLoopTimerRef, _info: *mut c_void)
         }
     }
     CFRelease(timer as *const c_void);
+    // 队列仍有请求时续排下一个 timer，保证所有请求最终被按序消费
+    if !PENDING_QUITS.lock().unwrap().is_empty() {
+        schedule_quit_timer();
+    }
 }
 
 // 自适应降频：整机 CPU%（0..100，host_statistics 口径）连续 3 次低于 5% → 10s 采样
@@ -669,7 +685,7 @@ fn apply_status(
         return;
     }
     if state.last_title != title || (state.last_font_size - font_size).abs() >= f64::EPSILON {
-        objc::set_status_text(button, title, font_size);
+        objc::set_status_text(button, title, font_size, layout::STATUS_METRICS);
         state.last_title.clear();
         state.last_title.push_str(title);
         state.last_font_size = font_size;
@@ -692,7 +708,7 @@ fn main() {
             let _ = agg.sample();
             std::thread::sleep(std::time::Duration::from_millis(1500));
             let snap = agg.sample();
-            for row in snap.render_rows() {
+            for row in render::render_rows(&snap) {
                 match row {
                     Row::Sep => println!("----"),
                     other => println!("{}", other.text()),
@@ -744,8 +760,8 @@ fn main() {
 
         let app = call0(class("NSApplication"), sel("sharedApplication"));
         call1ll(app, sel("setActivationPolicy:"), 1);
-        objc::setup_main_menu(config::settings().lang);
-        // 登录项状态探测走同步 XPC，启动即后台预热，避免首次打开菜单时卡主线程
+        objc::setup_main_menu(tr(config::settings().lang, Msg::QuitSelf));
+        // 登录项状态探测走后台 XPC，启动即预热缓存，避免首次打开菜单时阻塞主线程
         autostart::refresh_async();
         // 通知提醒默认关闭；已开启时启动即确认授权（幂等，不重复弹窗）
         if config::settings().alert_enabled || config::leak_alert_enabled() {
@@ -757,7 +773,12 @@ fn main() {
         let item = objc::call1f(bar, sel("statusItemWithLength:"), layout::STATUS_WIDTH);
         let button = call0(item, sel("button"));
         objc::setup_status_dot(button);
-        objc::set_status_text(button, "▚ …", layout::STATUS_FONT_SIZE_MAX);
+        objc::set_status_text(
+            button,
+            "▚ …",
+            layout::STATUS_FONT_SIZE_MAX,
+            layout::STATUS_METRICS,
+        );
 
         STATE.with(|cell| {
             *cell.borrow_mut() = Some(AppState {
@@ -833,10 +854,8 @@ mod tests {
             count: 5,
             main_pid: 4321,
             tops: vec![(50.0, 100 * 1024, 9876, "Chrome Helper".to_string())],
-            io_read: 0.0,
-            io_write: 0.0,
-            net_in: 2048.0,
-            net_out: 0.0,
+            io_rate: 0.0,
+            net_rate: 2048.0,
             pageins_delta: 0,
             csw_delta: 0,
             threadnum_delta: 0,

@@ -190,6 +190,151 @@ fn option_label(lang: Lang, opt: &ValueOption) -> String {
     tr(lang, opt.msg).replace("{v}", &opt.value.to_string())
 }
 
+// 开关/枚举/异步设置项：tag、勾选态判定与点击动作的唯一真相源
+struct SettingsOption {
+    tag: i64,
+    is_on: fn(&Settings) -> bool,
+    apply: fn(&Settings),
+}
+
+const SETTINGS_OPTIONS: &[SettingsOption] = &[
+    SettingsOption {
+        tag: TAG_BATTERY,
+        is_on: |cfg| cfg.show_battery,
+        apply: |cfg| {
+            config::set_show_battery(!cfg.show_battery);
+        },
+    },
+    SettingsOption {
+        tag: TAG_STORAGE,
+        is_on: |cfg| cfg.show_storage,
+        apply: |cfg| {
+            config::set_show_storage(!cfg.show_storage);
+        },
+    },
+    SettingsOption {
+        tag: TAG_SHOW_TOTALS,
+        is_on: |cfg| cfg.show_totals,
+        apply: |cfg| {
+            config::set_show_totals(!cfg.show_totals);
+        },
+    },
+    SettingsOption {
+        tag: TAG_SHOW_LAG_ANALYSIS,
+        is_on: |cfg| cfg.show_lag_analysis,
+        apply: |cfg| {
+            config::set_show_lag_analysis(!cfg.show_lag_analysis);
+        },
+    },
+    SettingsOption {
+        tag: TAG_APP_ICONS,
+        is_on: |cfg| cfg.show_app_icons,
+        apply: |cfg| {
+            config::set_show_app_icons(!cfg.show_app_icons);
+        },
+    },
+    SettingsOption {
+        tag: TAG_ICON_COLOR,
+        is_on: |cfg| cfg.icon_style == config::IconStyle::Color,
+        apply: |_| {
+            config::set_icon_style(config::IconStyle::Color);
+        },
+    },
+    SettingsOption {
+        tag: TAG_ICON_MONO,
+        is_on: |cfg| cfg.icon_style == config::IconStyle::Mono,
+        apply: |_| {
+            config::set_icon_style(config::IconStyle::Mono);
+        },
+    },
+    SettingsOption {
+        tag: TAG_AUTOSTART,
+        is_on: |_| autostart::is_enabled(),
+        apply: |_| {
+            let target = !autostart::is_enabled();
+            autostart::set_enabled(target, |ok| {
+                if ok {
+                    // 回调在后台线程：只调度主 runloop 重建菜单刷新勾选，不直接操作 NSMenu
+                    crate::schedule_settings_rebuild();
+                } else {
+                    eprintln!("[x-monitor] launch at login toggle failed");
+                }
+            });
+        },
+    },
+    SettingsOption {
+        tag: TAG_LANG_ZH,
+        is_on: |cfg| cfg.lang == Lang::Zh,
+        apply: |_| {
+            config::set_lang(Lang::Zh);
+        },
+    },
+    SettingsOption {
+        tag: TAG_LANG_EN,
+        is_on: |cfg| cfg.lang == Lang::En,
+        apply: |_| {
+            config::set_lang(Lang::En);
+        },
+    },
+    SettingsOption {
+        tag: TAG_STATUS_ROTATE,
+        is_on: |cfg| cfg.status_mode == StatusMode::Rotate,
+        apply: |_| {
+            config::set_status_mode(StatusMode::Rotate);
+        },
+    },
+    SettingsOption {
+        tag: TAG_STATUS_CPU,
+        is_on: |cfg| cfg.status_mode == StatusMode::Cpu,
+        apply: |_| {
+            config::set_status_mode(StatusMode::Cpu);
+        },
+    },
+    SettingsOption {
+        tag: TAG_STATUS_MEM,
+        is_on: |cfg| cfg.status_mode == StatusMode::Memory,
+        apply: |_| {
+            config::set_status_mode(StatusMode::Memory);
+        },
+    },
+    SettingsOption {
+        tag: TAG_STATUS_DOT,
+        is_on: |cfg| cfg.status_mode == StatusMode::Dot,
+        apply: |_| {
+            config::set_status_mode(StatusMode::Dot);
+        },
+    },
+    SettingsOption {
+        tag: TAG_ALERT,
+        is_on: |cfg| cfg.alert_enabled,
+        apply: |cfg| {
+            let next = !cfg.alert_enabled;
+            config::set_alert_enabled(next);
+            if next {
+                let _ = crate::notify::request_auth();
+            }
+        },
+    },
+    SettingsOption {
+        tag: TAG_LEAK_ALERT,
+        is_on: |cfg| cfg.leak_alert,
+        apply: |cfg| {
+            let next = !cfg.leak_alert;
+            config::set_leak_alert(next);
+            if next {
+                let _ = crate::notify::request_auth();
+            }
+        },
+    },
+];
+
+fn settings_option(tag: i64) -> &'static SettingsOption {
+    SETTINGS_OPTIONS
+        .iter()
+        .find(|opt| opt.tag == tag)
+        .expect("settings tag must exist in SETTINGS_OPTIONS")
+}
+
 // 空 action：让菜单项可激活，避免 NSMenuItem 无 action 时被系统渲染成灰色
 extern "C" fn noop(_this: Id, _cmd: *const c_void, _sender: Id) {}
 
@@ -273,69 +418,11 @@ extern "C" fn settings_action(_this: Id, _cmd: *const c_void, sender: Id) {
         crate::on_settings_changed();
         return;
     }
-    let cur = config::settings();
-    match tag {
-        TAG_BATTERY => {
-            config::set_show_battery(!cur.show_battery);
-        }
-        TAG_STORAGE => {
-            config::set_show_storage(!cur.show_storage);
-        }
-        TAG_SHOW_TOTALS => {
-            config::set_show_totals(!cur.show_totals);
-        }
-        TAG_SHOW_LAG_ANALYSIS => {
-            config::set_show_lag_analysis(!cur.show_lag_analysis);
-        }
-        TAG_AUTOSTART => {
-            if !autostart::set_enabled(!autostart::is_enabled()) {
-                eprintln!("[x-monitor] launch at login toggle failed");
-            }
-        }
-        TAG_LANG_ZH => {
-            config::set_lang(Lang::Zh);
-        }
-        TAG_LANG_EN => {
-            config::set_lang(Lang::En);
-        }
-        TAG_STATUS_ROTATE => {
-            config::set_status_mode(StatusMode::Rotate);
-        }
-        TAG_STATUS_CPU => {
-            config::set_status_mode(StatusMode::Cpu);
-        }
-        TAG_STATUS_MEM => {
-            config::set_status_mode(StatusMode::Memory);
-        }
-        TAG_STATUS_DOT => {
-            config::set_status_mode(StatusMode::Dot);
-        }
-        TAG_ALERT => {
-            let next = !cur.alert_enabled;
-            config::set_alert_enabled(next);
-            if next {
-                let _ = crate::notify::request_auth();
-            }
-        }
-        TAG_LEAK_ALERT => {
-            let next = !cur.leak_alert;
-            config::set_leak_alert(next);
-            if next {
-                let _ = crate::notify::request_auth();
-            }
-        }
-        TAG_APP_ICONS => {
-            config::set_show_app_icons(!cur.show_app_icons);
-        }
-        TAG_ICON_COLOR => {
-            config::set_icon_style(config::IconStyle::Color);
-        }
-        TAG_ICON_MONO => {
-            config::set_icon_style(config::IconStyle::Mono);
-        }
-        _ => return,
+    if let Some(opt) = SETTINGS_OPTIONS.iter().find(|opt| opt.tag == tag) {
+        let cur = config::settings();
+        (opt.apply)(&cur);
+        crate::on_settings_changed();
     }
-    crate::on_settings_changed();
 }
 
 // 打开活动监视器：不等子进程退出，避免阻塞主线程
@@ -453,32 +540,17 @@ struct SubmenuState {
     item_texts: Vec<String>, // 各子项当前显示的文本，未变则不重建富文本
 }
 
-// 设置子项的 NSMenuItem 指针（由设置子菜单持有），用于同步勾选状态
+// 设置子项的 NSMenuItem 指针（由设置子菜单持有），与 SETTINGS_OPTIONS 绑定以同步勾选状态
 struct SettingsItems {
-    battery: Id,
-    storage: Id,
-    totals: Id,
-    lag_analysis: Id,
-    app_icons: Id,
+    option_items: Vec<(Id, &'static SettingsOption)>,
     icon_style: Id,
-    icon_color: Id,
-    icon_mono: Id,
-    autostart: Id,
-    lang_zh: Id,
-    lang_en: Id,
-    status_rotate: Id,
-    status_cpu: Id,
-    status_mem: Id,
-    status_dot: Id,
-    alert: Id,
-    alert_rules: Option<AlertSettingsItems>,
     // 数值选项的 item 指针与 VALUE_OPTIONS 描述绑定，勾选状态直接由表驱动
     value_items: Vec<(Id, &'static ValueOption)>,
 }
 
 // 告警规则子菜单内的勾选项指针（由该子菜单持有）
 struct AlertSettingsItems {
-    leak: Id,
+    leak: (Id, &'static SettingsOption),
     value_items: Vec<(Id, &'static ValueOption)>,
 }
 
@@ -652,7 +724,7 @@ impl MenuBuilder {
         let lang = config::settings().lang;
         let title = format!("{} {}", tr(lang, verb), display_name);
         let item = objc::new_menu_item(&title);
-        objc::set_monospace_title(item, &title, FONT_SIZE);
+        objc::set_monospace_title(item, &title, FONT_SIZE, layout::MENU_TABS);
         call1(
             item,
             sel("setRepresentedObject:"),
@@ -673,7 +745,7 @@ impl MenuBuilder {
         let lang = config::settings().lang;
         let title = tr(lang, Msg::CopyDetails);
         let item = objc::new_menu_item(title);
-        objc::set_monospace_title(item, title, FONT_SIZE);
+        objc::set_monospace_title(item, title, FONT_SIZE, layout::MENU_TABS);
         call1(item, sel("setRepresentedObject:"), objc::str_to_ns(name));
         call1(item, sel("setTarget:"), self.target);
         call1(item, sel("setAction:"), sel("copyDetails:") as Id);
@@ -695,10 +767,24 @@ impl MenuBuilder {
     fn make_settings_item(&self, title: &str, tag: i64) -> Id {
         let _pool = AutoreleasePool::new();
         let item = objc::new_menu_item(title);
-        objc::set_monospace_title(item, title, FONT_SIZE);
+        objc::set_monospace_title(item, title, FONT_SIZE, layout::MENU_TABS);
         objc::call1ll(item, sel("setTag:"), tag);
         call1(item, sel("setTarget:"), self.target);
         call1(item, sel("setAction:"), sel("settingsAction:") as Id);
+        item
+    }
+
+    // 创建勾选项并登记到 SETTINGS_OPTIONS 驱动的同步列表
+    fn add_option_item(
+        &self,
+        submenu: Id,
+        title: &str,
+        tag: i64,
+        options: &mut Vec<(Id, &'static SettingsOption)>,
+    ) -> Id {
+        let item = self.make_settings_item(title, tag);
+        add_item(submenu, item);
+        options.push((item, settings_option(tag)));
         item
     }
 
@@ -706,7 +792,7 @@ impl MenuBuilder {
     fn make_hint_item(&self, title: &str) -> Id {
         let _pool = AutoreleasePool::new();
         let item = objc::new_menu_item(title);
-        objc::set_monospace_title(item, title, 12.0);
+        objc::set_monospace_title(item, title, 12.0, layout::MENU_TABS);
         call1(item, sel("setTarget:"), self.target);
         call1(item, sel("setAction:"), sel("noop:") as Id);
         item
@@ -755,23 +841,28 @@ impl MenuBuilder {
         add_group(ValueSetting::AlertCooldownMin);
 
         self.add_separator(submenu);
-        let leak = self.make_settings_item(tr(lang, Msg::LeakAlert), TAG_LEAK_ALERT);
-        add_item(submenu, leak);
+        let leak = (
+            self.make_settings_item(tr(lang, Msg::LeakAlert), TAG_LEAK_ALERT),
+            settings_option(TAG_LEAK_ALERT),
+        );
+        add_item(submenu, leak.0);
         add_item(submenu, self.make_hint_item(tr(lang, Msg::LeakDesc)));
 
         (submenu, AlertSettingsItems { leak, value_items })
     }
 
-    // 构建「图标色调」子菜单：返回 +1 NSMenu 与彩色/黑白勾选项指针
-    fn build_icon_style_submenu(&self, lang: Lang) -> (Id, [Id; 2]) {
+    // 构建「图标色调」子菜单：返回 +1 NSMenu，彩色/黑白项登记到 SETTINGS_OPTIONS 列表
+    fn build_icon_style_submenu(
+        &self,
+        lang: Lang,
+        options: &mut Vec<(Id, &'static SettingsOption)>,
+    ) -> Id {
         let _pool = AutoreleasePool::new();
         let submenu = call0(class("NSMenu"), sel("new")); // +1
         call1(submenu, sel("setDelegate:"), self.target);
-        let color = self.make_settings_item(tr(lang, Msg::IconColor), TAG_ICON_COLOR);
-        add_item(submenu, color);
-        let mono = self.make_settings_item(tr(lang, Msg::IconMono), TAG_ICON_MONO);
-        add_item(submenu, mono);
-        (submenu, [color, mono])
+        self.add_option_item(submenu, tr(lang, Msg::IconColor), TAG_ICON_COLOR, options);
+        self.add_option_item(submenu, tr(lang, Msg::IconMono), TAG_ICON_MONO, options);
+        submenu
     }
 
     // 构建设置子菜单：返回 +1 NSMenu 与各子项指针
@@ -781,21 +872,41 @@ impl MenuBuilder {
         let submenu = call0(class("NSMenu"), sel("new")); // +1
         call1(submenu, sel("setDelegate:"), self.target);
 
-        let battery = self.make_settings_item(tr(lang, Msg::ShowBattery), TAG_BATTERY);
-        add_item(submenu, battery);
-        let storage = self.make_settings_item(tr(lang, Msg::ShowStorage), TAG_STORAGE);
-        add_item(submenu, storage);
-        let totals = self.make_settings_item(tr(lang, Msg::ShowTotals), TAG_SHOW_TOTALS);
-        add_item(submenu, totals);
-        let lag_analysis =
-            self.make_settings_item(tr(lang, Msg::ShowLagAnalysis), TAG_SHOW_LAG_ANALYSIS);
-        add_item(submenu, lag_analysis);
-        let app_icons = self.make_settings_item(tr(lang, Msg::ShowAppIcons), TAG_APP_ICONS);
-        add_item(submenu, app_icons);
-        let (style_submenu, [icon_color, icon_mono]) = self.build_icon_style_submenu(lang);
+        let mut option_items = Vec::new();
+        self.add_option_item(
+            submenu,
+            tr(lang, Msg::ShowBattery),
+            TAG_BATTERY,
+            &mut option_items,
+        );
+        self.add_option_item(
+            submenu,
+            tr(lang, Msg::ShowStorage),
+            TAG_STORAGE,
+            &mut option_items,
+        );
+        self.add_option_item(
+            submenu,
+            tr(lang, Msg::ShowTotals),
+            TAG_SHOW_TOTALS,
+            &mut option_items,
+        );
+        self.add_option_item(
+            submenu,
+            tr(lang, Msg::ShowLagAnalysis),
+            TAG_SHOW_LAG_ANALYSIS,
+            &mut option_items,
+        );
+        self.add_option_item(
+            submenu,
+            tr(lang, Msg::ShowAppIcons),
+            TAG_APP_ICONS,
+            &mut option_items,
+        );
+        let style_submenu = self.build_icon_style_submenu(lang, &mut option_items);
         let style_title = tr(lang, Msg::IconStyle);
         let icon_style = objc::new_menu_item(style_title);
-        objc::set_monospace_title(icon_style, style_title, FONT_SIZE);
+        objc::set_monospace_title(icon_style, style_title, FONT_SIZE, layout::MENU_TABS);
         call1(icon_style, sel("setSubmenu:"), style_submenu);
         objc::release(style_submenu);
         add_item(submenu, icon_style);
@@ -805,17 +916,38 @@ impl MenuBuilder {
         // 状态栏显示分组标题（禁用，不可点）
         let status_heading_title = tr(lang, Msg::StatusBarMode);
         let status_heading = objc::new_menu_item(status_heading_title);
-        objc::set_monospace_title(status_heading, status_heading_title, FONT_SIZE);
+        objc::set_monospace_title(
+            status_heading,
+            status_heading_title,
+            FONT_SIZE,
+            layout::MENU_TABS,
+        );
         objc::call_bool(status_heading, sel("setEnabled:"), 0);
         add_item(submenu, status_heading);
-        let status_rotate = self.make_settings_item(tr(lang, Msg::StatusRotate), TAG_STATUS_ROTATE);
-        add_item(submenu, status_rotate);
-        let status_cpu = self.make_settings_item(tr(lang, Msg::StatusCpu), TAG_STATUS_CPU);
-        add_item(submenu, status_cpu);
-        let status_mem = self.make_settings_item(tr(lang, Msg::MemoryPressure), TAG_STATUS_MEM);
-        add_item(submenu, status_mem);
-        let status_dot = self.make_settings_item(tr(lang, Msg::StatusDot), TAG_STATUS_DOT);
-        add_item(submenu, status_dot);
+        self.add_option_item(
+            submenu,
+            tr(lang, Msg::StatusRotate),
+            TAG_STATUS_ROTATE,
+            &mut option_items,
+        );
+        self.add_option_item(
+            submenu,
+            tr(lang, Msg::StatusCpu),
+            TAG_STATUS_CPU,
+            &mut option_items,
+        );
+        self.add_option_item(
+            submenu,
+            tr(lang, Msg::MemoryPressure),
+            TAG_STATUS_MEM,
+            &mut option_items,
+        );
+        self.add_option_item(
+            submenu,
+            tr(lang, Msg::StatusDot),
+            TAG_STATUS_DOT,
+            &mut option_items,
+        );
 
         // 轮播间隔子菜单（与 5s/10s 采样周期解耦）
         let rotate_submenu = call0(class("NSMenu"), sel("new")); // +1
@@ -828,95 +960,74 @@ impl MenuBuilder {
         }
         let rotate_title = tr(lang, Msg::RotateInterval);
         let rotate_item = objc::new_menu_item(rotate_title);
-        objc::set_monospace_title(rotate_item, rotate_title, FONT_SIZE);
+        objc::set_monospace_title(rotate_item, rotate_title, FONT_SIZE, layout::MENU_TABS);
         call1(rotate_item, sel("setSubmenu:"), rotate_submenu);
         objc::release(rotate_submenu);
         add_item(submenu, rotate_item);
 
         self.add_separator(submenu);
 
-        let alert = self.make_settings_item(tr(lang, Msg::NotifyAlert), TAG_ALERT);
-        add_item(submenu, alert);
+        self.add_option_item(
+            submenu,
+            tr(lang, Msg::NotifyAlert),
+            TAG_ALERT,
+            &mut option_items,
+        );
         let (rules_submenu, rules_state) = self.build_alert_rules_submenu(cfg);
+        option_items.push(rules_state.leak);
         value_items.extend(rules_state.value_items.iter().copied());
         let rules_title = tr(lang, Msg::AlertRules);
         let rules_item = objc::new_menu_item(rules_title);
-        objc::set_monospace_title(rules_item, rules_title, FONT_SIZE);
+        objc::set_monospace_title(rules_item, rules_title, FONT_SIZE, layout::MENU_TABS);
         call1(rules_item, sel("setSubmenu:"), rules_submenu);
         objc::release(rules_submenu);
         add_item(submenu, rules_item);
 
         self.add_separator(submenu);
 
-        let autostart_item = self.make_settings_item(tr(lang, Msg::LaunchAtLogin), TAG_AUTOSTART);
+        let autostart_item = self.add_option_item(
+            submenu,
+            tr(lang, Msg::LaunchAtLogin),
+            TAG_AUTOSTART,
+            &mut option_items,
+        );
+        // available() 仅探测框架可用性，不触发同步 XPC
         if !autostart::available() {
             objc::call_bool(autostart_item, sel("setEnabled:"), 0);
         }
-        add_item(submenu, autostart_item);
 
         self.add_separator(submenu);
 
         // 语言分组标题（禁用，不可点）
         let heading_title = tr(lang, Msg::Language);
         let heading = objc::new_menu_item(heading_title);
-        objc::set_monospace_title(heading, heading_title, FONT_SIZE);
+        objc::set_monospace_title(heading, heading_title, FONT_SIZE, layout::MENU_TABS);
         objc::call_bool(heading, sel("setEnabled:"), 0);
         add_item(submenu, heading);
-        let lang_zh = self.make_settings_item("简体中文", TAG_LANG_ZH);
-        add_item(submenu, lang_zh);
-        let lang_en = self.make_settings_item("English", TAG_LANG_EN);
-        add_item(submenu, lang_en);
+        self.add_option_item(submenu, "简体中文", TAG_LANG_ZH, &mut option_items);
+        self.add_option_item(submenu, "English", TAG_LANG_EN, &mut option_items);
 
         (
             submenu,
             SettingsItems {
-                battery,
-                storage,
-                totals,
-                lag_analysis,
-                app_icons,
+                option_items,
                 icon_style,
-                icon_color,
-                icon_mono,
-                autostart: autostart_item,
-                lang_zh,
-                lang_en,
-                status_rotate,
-                status_cpu,
-                status_mem,
-                status_dot,
-                alert,
-                alert_rules: Some(rules_state),
                 value_items,
             },
         )
     }
 
-    // 同步设置子菜单勾选状态（菜单展开时调用，覆盖系统设置里被外部改动的登录项状态）
+    // 同步设置子菜单勾选状态（菜单展开时调用）；登录项勾选读缓存，并按需触发后台刷新，
+    // 外部改动的系统登录项状态将在刷新完成后由下次同步/重建反映到菜单
     pub fn sync_settings(&self, cfg: &Settings) {
         let items = match &self.settings_items {
             Some(i) => i,
             None => return,
         };
-        let states = [
-            (items.battery, cfg.show_battery),
-            (items.storage, cfg.show_storage),
-            (items.totals, cfg.show_totals),
-            (items.lag_analysis, cfg.show_lag_analysis),
-            (items.app_icons, cfg.show_app_icons),
-            (items.icon_color, cfg.icon_style == config::IconStyle::Color),
-            (items.icon_mono, cfg.icon_style == config::IconStyle::Mono),
-            (items.autostart, autostart::is_enabled()),
-            (items.lang_zh, cfg.lang == Lang::Zh),
-            (items.lang_en, cfg.lang == Lang::En),
-            (items.status_rotate, cfg.status_mode == StatusMode::Rotate),
-            (items.status_cpu, cfg.status_mode == StatusMode::Cpu),
-            (items.status_mem, cfg.status_mode == StatusMode::Memory),
-            (items.status_dot, cfg.status_mode == StatusMode::Dot),
-            (items.alert, cfg.alert_enabled),
-        ];
-        for (item, on) in states {
-            let state: i64 = if on { 1 } else { 0 };
+        autostart::refresh_async();
+        // 勾选态统一由 SETTINGS_OPTIONS 判定，避免与子菜单/点击分发脱节
+        for &(item, opt) in &items.option_items {
+            let state: i64 = if (opt.is_on)(cfg) { 1 } else { 0 };
             objc::call1ll(item, sel("setState:"), state);
         }
         // 数值选项统一由 VALUE_OPTIONS 描述驱动勾选，避免与子菜单/点击分发脱节
@@ -933,10 +1044,6 @@ impl MenuBuilder {
             sel("setEnabled:"),
             if cfg.show_app_icons { 1 } else { 0 },
         );
-        if let Some(rules) = &items.alert_rules {
-            let state: i64 = if cfg.leak_alert { 1 } else { 0 };
-            objc::call1ll(rules.leak, sel("setState:"), state);
-        }
     }
 
     // 详情子菜单表头行（可选说明行）：正常深色文字（不 setEnabled:0），点击不关闭菜单
@@ -944,14 +1051,14 @@ impl MenuBuilder {
         // 说明行放最顶部，其后才是表头与分隔线
         if let Some(hint) = hint {
             let hint_item = objc::new_menu_item(hint);
-            objc::set_monospace_title(hint_item, hint, FONT_SIZE);
+            objc::set_monospace_title(hint_item, hint, FONT_SIZE, layout::MENU_TABS);
             call1(hint_item, sel("setTarget:"), self.target);
             call1(hint_item, sel("setAction:"), sel("noop:") as Id);
             add_item(submenu, hint_item);
         }
         let text = tr(lang, Msg::SubHeader);
         let item = objc::new_menu_item(text);
-        objc::set_sub_title(item, text, FONT_SIZE);
+        objc::set_sub_title(item, text, FONT_SIZE, layout::MENU_TABS);
         call1(item, sel("setTarget:"), self.target);
         call1(item, sel("setAction:"), sel("noop:") as Id);
         add_item(submenu, item);
@@ -967,7 +1074,7 @@ impl MenuBuilder {
             .replace("{n}", &snap.system_proc_count.to_string())
             .replace("{k}", &snap.system_procs.len().to_string());
         let hint = objc::new_menu_item(&summary_text);
-        objc::set_monospace_title(hint, &summary_text, FONT_SIZE);
+        objc::set_monospace_title(hint, &summary_text, FONT_SIZE, layout::MENU_TABS);
         call1(hint, sel("setTarget:"), self.target);
         call1(hint, sel("setAction:"), sel("noop:") as Id);
         add_item(submenu, hint);
@@ -979,7 +1086,7 @@ impl MenuBuilder {
         for p in &snap.system_procs {
             let text = top_text(&p.comm, p.pid, p.cpu, p.mem_kb);
             let item = objc::new_menu_item(&text);
-            objc::set_sub_title(item, &text, FONT_SIZE);
+            objc::set_sub_title(item, &text, FONT_SIZE, layout::MENU_TABS);
             call1(item, sel("setTarget:"), self.target);
             call1(item, sel("setAction:"), sel("noop:") as Id);
             add_item(submenu, item);
@@ -1005,7 +1112,12 @@ impl MenuBuilder {
             .replace("{k}", &snap.system_procs.len().to_string());
         if let Some(state) = self.system_submenu.as_mut() {
             if state.summary_text != summary_text {
-                objc::set_monospace_title(state.summary, &summary_text, FONT_SIZE);
+                objc::set_monospace_title(
+                    state.summary,
+                    &summary_text,
+                    FONT_SIZE,
+                    layout::MENU_TABS,
+                );
                 state.summary_text = summary_text;
             }
             // 逐元素比较身份，避免每 tick 克隆 20 组 (comm, pid)
@@ -1024,7 +1136,7 @@ impl MenuBuilder {
                 {
                     let text = top_text(&p.comm, p.pid, p.cpu, p.mem_kb);
                     if *cached != text {
-                        objc::set_sub_title(item, &text, FONT_SIZE);
+                        objc::set_sub_title(item, &text, FONT_SIZE, layout::MENU_TABS);
                         *cached = text;
                     }
                 }
@@ -1054,7 +1166,7 @@ impl MenuBuilder {
         for (cpu, mem_kb, pid, comm) in &app.tops {
             let text = top_text(comm, *pid, *cpu, *mem_kb);
             let sub_item = objc::new_menu_item(&text);
-            objc::set_sub_title(sub_item, &text, FONT_SIZE);
+            objc::set_sub_title(sub_item, &text, FONT_SIZE, layout::MENU_TABS);
             call1(sub_item, sel("setTarget:"), self.target);
             call1(sub_item, sel("setAction:"), sel("noop:") as Id);
             add_item(submenu, sub_item);
@@ -1107,7 +1219,7 @@ impl MenuBuilder {
                 {
                     let text = top_text(comm, *pid, *cpu, *mem_kb);
                     if *cached != text {
-                        objc::set_sub_title(sub_item, &text, FONT_SIZE);
+                        objc::set_sub_title(sub_item, &text, FONT_SIZE, layout::MENU_TABS);
                         *cached = text;
                     }
                 }
@@ -1138,7 +1250,7 @@ impl MenuBuilder {
             // target 实例与进程同生命周期，作为 delegate 弱引用安全
             let menu = call0(class("NSMenu"), sel("new")); // +1
             call1(menu, sel("setDelegate:"), self.target);
-            let rows = snap.render_rows();
+            let rows = crate::render::render_rows(snap);
             let sep_hidden = separator_hidden(&rows, &snap.settings);
             let mut sep_items = Vec::new();
             let mut items = Vec::new();
@@ -1272,17 +1384,17 @@ impl MenuBuilder {
                             }
                         }
                         let icon = app.and_then(|a| app_icon(a, &snap.settings));
-                        objc::set_app_title(item, text, FONT_SIZE, icon, warn);
+                        objc::set_app_title(item, text, FONT_SIZE, icon, warn, layout::MENU_TABS);
                         call1(item, sel("setTarget:"), self.target);
                         call1(item, sel("setAction:"), sel("noop:") as Id);
                     }
                     Row::Mem(text) => {
-                        objc::set_mem_title(item, text, FONT_SIZE);
+                        objc::set_mem_title(item, text, FONT_SIZE, layout::MENU_TABS);
                         call1(item, sel("setTarget:"), self.target);
                         call1(item, sel("setAction:"), sel("noop:") as Id);
                     }
                     Row::SystemSummary(text) => {
-                        objc::set_monospace_title(item, text, FONT_SIZE);
+                        objc::set_monospace_title(item, text, FONT_SIZE, layout::MENU_TABS);
                         call1(item, sel("setTarget:"), self.target);
                         call1(item, sel("setAction:"), sel("noop:") as Id);
                         if self.target_responds {
@@ -1293,34 +1405,34 @@ impl MenuBuilder {
                         }
                     }
                     Row::Totals(text) => {
-                        objc::set_monospace_title(item, text, FONT_SIZE);
+                        objc::set_monospace_title(item, text, FONT_SIZE, layout::MENU_TABS);
                         call1(item, sel("setTarget:"), self.target);
                         call1(item, sel("setAction:"), sel("noop:") as Id);
                     }
                     Row::LagHeading(text) => {
-                        objc::set_monospace_title(item, text, FONT_SIZE);
+                        objc::set_monospace_title(item, text, FONT_SIZE, layout::MENU_TABS);
                         call1(item, sel("setTarget:"), self.target);
                         call1(item, sel("setAction:"), sel("noop:") as Id);
                     }
                     Row::SuspectSlot { text, .. } => {
-                        objc::set_monospace_title(item, text, FONT_SIZE);
+                        objc::set_monospace_title(item, text, FONT_SIZE, layout::MENU_TABS);
                         call1(item, sel("setTarget:"), self.target);
                         call1(item, sel("setAction:"), sel("noop:") as Id);
                     }
                     Row::Text(text) => {
-                        objc::set_monospace_title(item, text, FONT_SIZE);
+                        objc::set_monospace_title(item, text, FONT_SIZE, layout::MENU_TABS);
                         call1(item, sel("setTarget:"), self.target);
                         call1(item, sel("setAction:"), sel("noop:") as Id);
                     }
                     Row::Settings(_) => {
                         let (submenu, state) = self.build_settings_submenu(&snap.settings);
-                        objc::set_monospace_title(item, row.text(), FONT_SIZE);
+                        objc::set_monospace_title(item, row.text(), FONT_SIZE, layout::MENU_TABS);
                         call1_void(item, sel("setSubmenu:"), submenu);
                         objc::release(submenu);
                         settings_state = Some(state);
                     }
                     Row::Action { text, action } => {
-                        objc::set_action_title(item, text.as_str(), FONT_SIZE);
+                        objc::set_action_title(item, text.as_str(), FONT_SIZE, layout::MENU_TABS);
                         call1(item, sel("setTarget:"), self.target);
                         let action_sel = match action {
                             RowAction::OpenActivity => sel("openActivity:"),
@@ -1386,10 +1498,24 @@ impl MenuBuilder {
         }
     }
 
+    // 文本行通用更新：仅在文本变化时重设富文本标题与缓存，避免重复模板
+    fn update_text_row(
+        &mut self,
+        idx: usize,
+        item: Id,
+        text: &str,
+        set_title: fn(Id, &str, f64, crate::objc::MenuTabs),
+    ) {
+        if self.text_changed(idx, text) {
+            set_title(item, text, FONT_SIZE, layout::MENU_TABS);
+            self.set_last_text(idx, text);
+        }
+    }
+
     /// 更新现有菜单项的标题 + 子菜单。allow_submenu_rebuild=false 时只改文本，不替换子菜单。
     pub fn update(&mut self, snap: &Snapshot, allow_submenu_rebuild: bool) {
         let _pool = AutoreleasePool::new();
-        let rows = snap.render_rows();
+        let rows = crate::render::render_rows(snap);
         let row_items = rows.iter().filter(|r| !matches!(r, Row::Sep)).count();
         // 设置切换后快照行数可能先于菜单重建变化：行数不一致时整轮跳过，
         // 等菜单按新设置重建后再对齐，避免 debug_assert 或行错位
@@ -1499,7 +1625,14 @@ impl MenuBuilder {
                                 .apps
                                 .get(*app_idx)
                                 .and_then(|a| app_icon(a, &snap.settings));
-                            objc::set_app_title(item, text, FONT_SIZE, icon, warn);
+                            objc::set_app_title(
+                                item,
+                                text,
+                                FONT_SIZE,
+                                icon,
+                                warn,
+                                layout::MENU_TABS,
+                            );
                             self.set_last_text(idx, text);
                             if let Some(slot) = self.last_icon_paths.get_mut(idx) {
                                 slot.path.clear();
@@ -1522,57 +1655,21 @@ impl MenuBuilder {
                     }
                 }
                 Row::Mem(text) => {
-                    if allow_submenu_rebuild {
-                        self.drop_submenu(idx, item);
-                    }
-                    if self.text_changed(idx, text) {
-                        objc::set_mem_title(item, text, FONT_SIZE);
-                        self.set_last_text(idx, text);
-                    }
+                    self.update_text_row(idx, item, text, objc::set_mem_title);
                 }
                 Row::SystemSummary(text) => {
-                    if self.text_changed(idx, text) {
-                        objc::set_monospace_title(item, text, FONT_SIZE);
-                        self.set_last_text(idx, text);
-                    }
+                    self.update_text_row(idx, item, text, objc::set_monospace_title);
                     self.sync_system_submenu(item, snap, allow_submenu_rebuild);
                 }
-                Row::Totals(text) => {
-                    if self.text_changed(idx, text) {
-                        objc::set_monospace_title(item, text, FONT_SIZE);
-                        self.set_last_text(idx, text);
-                    }
-                }
-                Row::LagHeading(text) => {
-                    if self.text_changed(idx, text) {
-                        objc::set_monospace_title(item, text, FONT_SIZE);
-                        self.set_last_text(idx, text);
-                    }
-                }
-                Row::SuspectSlot { text, .. } => {
-                    if self.text_changed(idx, text) {
-                        objc::set_monospace_title(item, text, FONT_SIZE);
-                        self.set_last_text(idx, text);
-                    }
+                Row::Totals(text) | Row::LagHeading(text) | Row::SuspectSlot { text, .. } => {
+                    self.update_text_row(idx, item, text, objc::set_monospace_title);
                 }
                 Row::Text(text) => {
-                    if allow_submenu_rebuild {
-                        self.drop_submenu(idx, item);
-                    }
-                    if self.text_changed(idx, text) {
-                        objc::set_monospace_title(item, text, FONT_SIZE);
-                        self.set_last_text(idx, text);
-                    }
+                    self.update_text_row(idx, item, text, objc::set_monospace_title);
                 }
                 Row::Settings(_) => {}
                 Row::Action { text, .. } => {
-                    if allow_submenu_rebuild {
-                        self.drop_submenu(idx, item);
-                    }
-                    if self.text_changed(idx, text.as_str()) {
-                        objc::set_action_title(item, text.as_str(), FONT_SIZE);
-                        self.set_last_text(idx, text.as_str());
-                    }
+                    self.update_text_row(idx, item, text.as_str(), objc::set_action_title);
                 }
             }
             idx += 1;
@@ -1669,7 +1766,7 @@ mod tests {
     fn suspect_slot_tooltip_clears_when_suspect_disappears() {
         let mut mb = MenuBuilder::new();
         let snap = empty_snap(test_settings(true, true));
-        let rows = snap.render_rows();
+        let rows = crate::render::render_rows(&snap);
         let non_sep = rows.iter().filter(|r| !matches!(r, Row::Sep)).count();
         let slot_idx = rows
             .iter()
@@ -1711,7 +1808,7 @@ mod tests {
         // 菜单按 1 行构建，快照切到多行（如刚开启电池/存储）：update 直接跳过，不错位不越界
         mb.items = vec![std::ptr::null_mut(); 1];
         let snap = empty_snap(test_settings(true, true));
-        let rows = snap.render_rows();
+        let rows = crate::render::render_rows(&snap);
         assert!(rows.iter().filter(|r| !matches!(r, Row::Sep)).count() > 1);
         mb.update(&snap, true);
         assert_eq!(mb.items.len(), 1);
@@ -1730,7 +1827,7 @@ mod tests {
             |r: &Row| matches!(r, Row::Text(t) if t.contains("内存") || t.contains("Memory"));
 
         for (totals, lag) in [(true, true), (true, false), (false, true), (false, false)] {
-            let rows = empty_snap(test_settings(totals, lag)).render_rows();
+            let rows = crate::render::render_rows(&empty_snap(test_settings(totals, lag)));
             let flags = separator_hidden(&rows, &test_settings(totals, lag));
             assert_eq!(
                 flags[find_sep_before(&rows, is_totals)],

@@ -15,6 +15,8 @@ use crate::sysload;
 
 // 排序类型定义已迁至 layout（config 负责偏好读写），此处重导出兼容旧路径
 pub use crate::layout::{SortDir, SortKey};
+// 渲染辅助函数已迁至 render，此处重导出兼容旧调用路径
+pub use crate::render::{header_labels, human_mem, human_rate, rate_cell};
 
 // 内部聚合用的系统/后台分组名（不随界面语言变化，仅用于归类，显示时走 i18n）
 const SYSTEM_APP: &str = "系统/后台";
@@ -22,19 +24,6 @@ const SYSTEM_APP: &str = "系统/后台";
 // 卡顿归因仅针对应用级进程；与选择性采集共用同一口径
 fn is_suspect_eligible(app: &str) -> bool {
     app != SYSTEM_APP && app != "X-Monitor"
-}
-
-// 表头各列的显示文本（供自定义 view 的独立 label 更新，与数据列像素对齐）
-// 排序列在文案后加空格 + 方向箭头（macOS Finder 风格），不贴着文字
-pub fn header_labels(lang: Lang) -> Vec<String> {
-    let pref = config::sort_pref();
-    layout::COLUMNS
-        .iter()
-        .map(|col| match col.sort {
-            Some(key) if key == pref.key => format!("{} {}", tr(lang, col.title), pref.dir.arrow()),
-            _ => tr(lang, col.title).to_string(),
-        })
-        .collect()
 }
 
 // 抽出的排序逻辑：sample 与点击后立即重排共用
@@ -165,11 +154,11 @@ impl AppStat {
 
     // 网络读写速率（B/s）
     pub fn net_rate(&self) -> f64 {
-        self.net_in + self.net_out
+        self.net_rate
     }
     // 磁盘读写速率（B/s）
     pub fn disk_rate(&self) -> f64 {
-        self.io_read + self.io_write
+        self.io_rate
     }
 }
 
@@ -182,10 +171,8 @@ pub struct AppStat {
     pub count: usize,
     pub main_pid: i32, // 0 表示未识别到主进程（不提供退出入口）
     pub tops: Vec<(f64, u64, i32, String)>, // (CPU%, 内存KB, PID, 进程名)
-    pub io_read: f64,  // B/s
-    pub io_write: f64, // B/s
-    pub net_in: f64,   // B/s
-    pub net_out: f64,  // B/s
+    pub io_rate: f64,  // 磁盘读写速率合计（B/s）
+    pub net_rate: f64, // 网络读写速率合计（B/s）
     // 卡顿归因用的进程级增量指标（proc_pidinfo PROC_PIDTASKINFO）
     pub pageins_delta: u64,     // 采样间隔内换入页数
     pub csw_delta: u64,         // 上下文切换增量
@@ -299,10 +286,14 @@ impl PeakWindow {
                 }
             }
         }
-        if self.best.is_empty() {
-            // 窗口清空后同步清理 bundle 路径引用集，避免更名/卸载应用的旧路径常驻
-            self.paths.clear();
-        }
+        // 淘汰帧后回收不再被任何帧/峰值引用的 bundle 路径 Arc，避免更名/卸载应用的旧路径常驻
+        let used: HashSet<&str> = self
+            .frames
+            .iter()
+            .flat_map(|(_, f)| f.iter().map(|s| s.icon_path.as_ref()))
+            .chain(self.best.values().map(|s| s.icon_path.as_ref()))
+            .collect();
+        self.paths.retain(|p| used.contains(p.as_ref()));
         self.best
             .values()
             .max_by(|a, b| {
@@ -336,43 +327,6 @@ pub struct SuspectApp {
     pub name: String,
     pub display: String,
     pub reasons: Vec<(SuspectReason, String)>, // 主因 + 实测值
-}
-
-impl SuspectApp {
-    fn reason_text(&self, lang: Lang) -> String {
-        use crate::i18n::Msg;
-        self.reasons
-            .iter()
-            .map(|(r, v)| match r {
-                SuspectReason::SustainedCpu => tr(lang, Msg::SuspectSustained).replace("{v}", v),
-                SuspectReason::PeakCpu => tr(lang, Msg::SuspectPeak).replace("{v}", v),
-                SuspectReason::PageThrash => tr(lang, Msg::SuspectPageThrash).replace("{v}", v),
-                SuspectReason::DiskIo => tr(lang, Msg::SuspectDisk).replace("{v}", v),
-                SuspectReason::ThreadStorm => tr(lang, Msg::SuspectThreadStorm).replace("{v}", v),
-                SuspectReason::Blocked => tr(lang, Msg::SuspectBlocked).replace("{v}", v),
-                SuspectReason::Throttled => tr(lang, Msg::SuspectThrottled).to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join(" · ")
-    }
-
-    // 悬停说明：逐条解释触发的卡顿场景、判据与含义
-    fn tooltip_text(&self, lang: Lang) -> String {
-        use crate::i18n::Msg;
-        self.reasons
-            .iter()
-            .map(|(r, v)| match r {
-                SuspectReason::SustainedCpu => tr(lang, Msg::ExplainSustainedCpu).replace("{v}", v),
-                SuspectReason::PeakCpu => tr(lang, Msg::ExplainPeakCpu).replace("{v}", v),
-                SuspectReason::PageThrash => tr(lang, Msg::ExplainPageThrash).replace("{v}", v),
-                SuspectReason::DiskIo => tr(lang, Msg::ExplainDiskIo).replace("{v}", v),
-                SuspectReason::ThreadStorm => tr(lang, Msg::ExplainThreadStorm).replace("{v}", v),
-                SuspectReason::Blocked => tr(lang, Msg::ExplainBlocked).replace("{v}", v),
-                SuspectReason::Throttled => tr(lang, Msg::ExplainThrottled).to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
 }
 
 // 三态状态机：inactive → pending（1 帧命中）→ firing（连续 2 帧），连续 3 帧不满足才清除
@@ -773,7 +727,7 @@ impl Rotator {
             .and_then(|key| ordered.iter().find(|c| &c.key == key).cloned());
         // 字号只取决于当前展示项：同一应用的字号恒定，不会被同批长名字候选拖小
         let font_size = current.as_ref().map_or(layout::STATUS_FONT_SIZE_MAX, |c| {
-            objc::fit_rotation_font_size(&[c.display.as_str()])
+            objc::fit_rotation_font_size(&[c.display.as_str()], layout::STATUS_METRICS)
         });
         RotationView {
             current,
@@ -854,9 +808,11 @@ struct Prev {
     mem_kb: u64,
     io_read: u64,
     io_write: u64,
-    pageins: u64,
-    csw: u64,
-    threadnum: u64,
+    // None 表示暂无 taskinfo 基线；show_lag_analysis 关闭期间清为 None，
+    // 重开后首帧只重建基线、不求差分，避免把关闭期累计值算作单帧增量
+    pageins: Option<u64>,
+    csw: Option<u64>,
+    threadnum: Option<u64>,
     at: Instant,
     start_abstime: u64, // 进程启动时间：用于检测 PID 复用
 }
@@ -1093,12 +1049,12 @@ impl Aggregator {
         let has_cpu = (0.5..=120.0).contains(&dt);
         self.last_sample = Some(now);
 
-        // 一次遍历建 app → 最小主进程 pid 映射（解析成功且 ppid==1 中取最小，不拿 helper 顶替），
+        // 一次遍历建 app → 最小主进程 pid 映射（解析成功、ppid==1 且非 Helper bundle 中取最小），
         // 避免每个新 app 分组时都全量扫一遍 meta
         // value 为 (主进程 PID, bundle 路径)，图标取主进程所属 bundle
         let mut main_pids: HashMap<&str, (i32, &str)> = HashMap::new();
         for (&pid, m) in &self.meta {
-            if m.resolved && m.ppid == 1 {
+            if m.resolved && m.ppid == 1 && !crate::appmeta::is_helper_bundle(&m.bundle) {
                 main_pids
                     .entry(m.app.as_str())
                     .and_modify(|(p, b)| {
@@ -1118,6 +1074,8 @@ impl Aggregator {
         }
         let mut scratch: HashSet<i32> = HashSet::new();
         let mut groups: HashMap<&str, GroupAcc> = HashMap::new();
+        // 同 app 的兜底 bundle：(是否 Helper, 路径)，按元组序选非 Helper 且路径字典序最小者
+        let mut fallback_bundles: HashMap<&str, (bool, &str)> = HashMap::new();
         // 先按 (cpu, mem_kb, pid) 收集系统进程，排序截断后再取 comm，避免 ~700 次无用 clone
         let mut system_procs: Vec<(f64, u64, i32)> = Vec::new();
         for (&pid, sample) in &samples {
@@ -1145,10 +1103,8 @@ impl Aggregator {
                         count: 0,
                         main_pid,
                         tops: Vec::new(),
-                        io_read: 0.0,
-                        io_write: 0.0,
-                        net_in: 0.0,
-                        net_out: 0.0,
+                        io_rate: 0.0,
+                        net_rate: 0.0,
                         pageins_delta: 0,
                         csw_delta: 0,
                         threadnum_delta: 0,
@@ -1158,16 +1114,19 @@ impl Aggregator {
                     tops: Vec::new(),
                 }
             });
-            // 主进程未解析时优先采用非 Helper 子 app 的 bundle，避免名称/图标取自 Helper.app
-            if g.stat.icon_path.is_empty() || crate::appmeta::is_helper_bundle(&g.stat.icon_path) {
-                if let Some(m) = self.meta.get(&pid) {
-                    let candidate = &m.bundle;
-                    if !candidate.is_empty()
-                        && (g.stat.icon_path.is_empty()
-                            || !crate::appmeta::is_helper_bundle(candidate))
-                    {
-                        g.stat.icon_path = candidate.clone();
-                    }
+            // 收集同 app 的确定性兜底 bundle（非 Helper 优先，路径字典序破平）
+            if let Some(m) = self.meta.get(&pid) {
+                let candidate = m.bundle.as_str();
+                if !candidate.is_empty() {
+                    let rank = (crate::appmeta::is_helper_bundle(candidate), candidate);
+                    fallback_bundles
+                        .entry(app)
+                        .and_modify(|cur| {
+                            if rank < *cur {
+                                *cur = rank;
+                            }
+                        })
+                        .or_insert(rank);
                 }
             }
             g.stat.mem_kb += mem_kb;
@@ -1200,12 +1159,18 @@ impl Aggregator {
             if has_cpu {
                 if let (Some(t), Some(prev)) = (task, self.prev.get(&pid)) {
                     numrunning = t.numrunning;
-                    pageins_delta = t.pageins.saturating_sub(prev.pageins);
-                    csw_delta = t.csw.saturating_sub(prev.csw);
-                    threadnum_delta = t.threadnum as i64 - prev.threadnum as i64;
+                    if let Some(p) = prev.pageins {
+                        pageins_delta = t.pageins.saturating_sub(p);
+                    }
+                    if let Some(p) = prev.csw {
+                        csw_delta = t.csw.saturating_sub(p);
+                    }
+                    if let Some(p) = prev.threadnum {
+                        threadnum_delta = t.threadnum as i64 - p as i64;
+                    }
                 }
             }
-            // 网络速率为 netinfo 每秒差分好的 B/s，直接取用
+            // 网络速率为 netinfo 每秒差分好的 B/s（进出合计），直接取用
             let (net_in_rate, net_out_rate) = net.get(&pid).copied().unwrap_or((0.0, 0.0));
             g.stat.cpu += cpu;
             g.stat.pageins_delta += pageins_delta;
@@ -1215,10 +1180,8 @@ impl Aggregator {
             if bsd.is_some_and(|b| b.throttled) {
                 g.stat.throttled_procs += 1;
             }
-            g.stat.io_read += read_rate;
-            g.stat.io_write += write_rate;
-            g.stat.net_in += net_in_rate;
-            g.stat.net_out += net_out_rate;
+            g.stat.io_rate += read_rate + write_rate;
+            g.stat.net_rate += net_in_rate + net_out_rate;
             g.tops.push((cpu, mem_kb, pid));
             if is_system && collect_system_procs {
                 system_procs.push((cpu, mem_kb, pid));
@@ -1226,11 +1189,8 @@ impl Aggregator {
             // 沿用旧基线的 pid 保留原 Prev（含旧 at），正常样本才刷新基线
             if !carried.contains(&pid) {
                 let (pageins, csw, threadnum) = match task {
-                    Some(t) => (t.pageins, t.csw, t.threadnum),
-                    None => self
-                        .prev
-                        .get(&pid)
-                        .map_or((0, 0, 0), |p| (p.pageins, p.csw, p.threadnum)),
+                    Some(t) => (Some(t.pageins), Some(t.csw), Some(t.threadnum)),
+                    None => (None, None, None),
                 };
                 self.prev.insert(
                     pid,
@@ -1246,6 +1206,15 @@ impl Aggregator {
                         start_abstime: sample.start_abstime,
                     },
                 );
+            }
+        }
+
+        // 主进程未解析或其 bundle 为 Helper 时，套用确定性兜底 bundle，消除 HashMap 迭代顺序影响
+        for (app, g) in &mut groups {
+            if g.stat.icon_path.is_empty() || crate::appmeta::is_helper_bundle(&g.stat.icon_path) {
+                if let Some((_, bundle)) = fallback_bundles.get(*app) {
+                    g.stat.icon_path = (*bundle).to_string();
+                }
             }
         }
 
@@ -1389,7 +1358,10 @@ impl Snapshot {
         let lang = self.settings.lang;
         if !self.has_cpu {
             let sampling = tr(lang, Msg::Sampling);
-            return (sampling.to_string(), objc::fit_font_size(sampling));
+            return (
+                sampling.to_string(),
+                objc::fit_font_size(sampling, layout::STATUS_METRICS),
+            );
         }
         match self.settings.status_mode {
             // 轮播模式：身份队列 + 候选集统一字号，切人时字号恒定
@@ -1397,19 +1369,27 @@ impl Snapshot {
                 Some(a) => {
                     let suffix = format!(" {:.0}%", a.cpu);
                     (
-                        objc::truncate_status_name_at(&a.display, &suffix, self.rotation.font_size),
+                        objc::truncate_status_name_at(
+                            &a.display,
+                            &suffix,
+                            self.rotation.font_size,
+                            layout::STATUS_METRICS,
+                        ),
                         self.rotation.font_size,
                     )
                 }
                 None => {
                     let sampling = tr(lang, Msg::Sampling);
-                    (sampling.to_string(), objc::fit_font_size(sampling))
+                    (
+                        sampling.to_string(),
+                        objc::fit_font_size(sampling, layout::STATUS_METRICS),
+                    )
                 }
             },
             // 整机 CPU 模式：固定显示整机占用百分比
             config::StatusMode::Cpu => {
                 let text = format!("CPU {:.0}%", self.sys_cpu);
-                let size = objc::fit_font_size(&text);
+                let size = objc::fit_font_size(&text, layout::STATUS_METRICS);
                 (text, size)
             }
             // 内存模式：显示「内存 + 压力档位」
@@ -1419,7 +1399,7 @@ impl Snapshot {
                     tr(lang, Msg::MemShort),
                     meminfo::level_name(self.mem.pressure_state, self.mem.pressure_free, lang)
                 );
-                let size = objc::fit_font_size(&text);
+                let size = objc::fit_font_size(&text, layout::STATUS_METRICS);
                 (text, size)
             }
             // 仅圆点模式：无文本，宽度收窄
@@ -1509,180 +1489,6 @@ impl Snapshot {
     pub fn title(&self) -> String {
         self.title_size().0
     }
-
-    // 生成菜单行模型：行数恒定（表头/应用段固定 APP_ROWS 行/看板无效也占位），
-    // 菜单 build/update 据此按固定下标更新，不依赖字符串匹配。
-    pub fn render_rows(&self) -> Vec<Row> {
-        let lang = self.settings.lang;
-        let mut rows = Vec::new();
-        rows.push(Row::Header(header_labels(lang).join("\t")));
-        rows.push(Row::Sep);
-
-        let scale = self.apps.iter().map(|a| a.cpu).fold(25.0, f64::max);
-        for i in 0..layout::APP_ROWS {
-            match self.apps.get(i) {
-                Some(a) => {
-                    // 实时速率（B/s），无流量显示 "-"
-                    let net = rate_cell(a.net_rate());
-                    let disk = rate_cell(a.disk_rate());
-                    let text = format!(
-                        "{}\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
-                        mini_bar(a.cpu / scale),
-                        truncate(a.display_or_name(), NAME_W),
-                        a.cpu,
-                        human_mem(a.mem_kb),
-                        a.count,
-                        net,
-                        disk,
-                    );
-                    rows.push(Row::App { idx: i, text });
-                }
-                None => rows.push(Row::Text(String::new())), // 空占位行，保持行数恒定
-            }
-        }
-
-        let ucpu: f64 = self.apps.iter().map(|a| a.cpu).sum();
-        let umem: u64 = self.apps.iter().map(|a| a.mem_kb).sum();
-        let ucount: usize = self.apps.iter().map(|a| a.count).sum();
-        let unet: f64 = self.apps.iter().map(|a| a.net_rate()).sum();
-        let udisk: f64 = self.apps.iter().map(|a| a.disk_rate()).sum();
-        rows.push(Row::Sep);
-        rows.push(Row::Totals(format!(
-            "\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
-            tr(lang, Msg::UserAppsTotal),
-            ucpu,
-            human_mem(umem),
-            ucount,
-            rate_cell(unet),
-            rate_cell(udisk)
-        )));
-        let (scpu, smem, scnt, snet, sdisk) = match &self.system {
-            Some(s) => (s.cpu, s.mem_kb, s.count, s.net_rate(), s.disk_rate()),
-            None => (0.0, 0, 0, 0.0, 0.0),
-        };
-        rows.push(Row::SystemSummary(format!(
-            "\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
-            tr(lang, Msg::SystemBackground),
-            scpu,
-            human_mem(smem),
-            scnt,
-            rate_cell(snet),
-            rate_cell(sdisk)
-        )));
-        // 整机负载行：CPU 为 host_statistics 整机口径（0~100%，与呼吸圆点同源）；
-        // 内存取整机「已使用内存」（物理口径，≤ 物理内存），不能对上方各行
-        // phys_footprint 求和——各进程占用含共享/压缩/换出页，相加会超过物理内存；
-        // 进程数/网络/磁盘仍是上方所有行的合计（网络/磁盘为实时速率之和）
-        let net_sum = unet + snet;
-        let disk_sum = udisk + sdisk;
-        let net_cell = rate_cell(net_sum);
-        let disk_cell = rate_cell(disk_sum);
-        let overall_mem = if self.mem.used_gb > 0.0 {
-            format!("{:.2}G", self.mem.used_gb)
-        } else {
-            human_mem(umem + smem)
-        };
-        rows.push(Row::Totals(format!(
-            "\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
-            tr(lang, Msg::TotalLoad),
-            self.sys_cpu,
-            overall_mem,
-            ucount + scnt,
-            net_cell,
-            disk_cell
-        )));
-        // 卡顿分析小节：标题 + 2 个固定槽位，多余槽位用 setHidden 隐藏（行数与下标不变）
-        rows.push(Row::Sep);
-        rows.push(Row::LagHeading(tr(lang, Msg::SuspectHeading).to_string()));
-        for slot in 0..2 {
-            let (hidden, text, tooltip) = match self.suspects.get(slot) {
-                Some(s) => (
-                    false,
-                    format!("{} — {}  ⓘ", truncate(&s.display, 40), s.reason_text(lang)),
-                    s.tooltip_text(lang),
-                ),
-                None if slot == 0 => (false, tr(lang, Msg::SuspectNone).to_string(), String::new()),
-                None => (true, String::new(), String::new()),
-            };
-            rows.push(Row::SuspectSlot {
-                hidden: hidden || !self.settings.show_lag_analysis,
-                text,
-                tooltip,
-            });
-        }
-        rows.push(Row::Sep);
-        // 内存详情看板（对应活动监视器内存面板）
-        rows.push(Row::Text(tr(lang, Msg::MemorySection).to_string()));
-        for line in self.mem.render_lines(lang) {
-            rows.push(Row::Mem(line));
-        }
-        if self.settings.show_battery {
-            rows.push(Row::Sep);
-            rows.push(Row::Text(tr(lang, Msg::BatterySection).to_string()));
-            for line in self.batt.render_lines(lang) {
-                rows.push(Row::Mem(line));
-            }
-        }
-        if self.settings.show_storage {
-            rows.push(Row::Sep);
-            rows.push(Row::Text(tr(lang, Msg::StorageSection).to_string()));
-            for line in self.storage.render_lines(lang) {
-                rows.push(Row::Mem(line));
-            }
-        }
-        rows.push(Row::Sep);
-        rows.push(Row::Settings(tr(lang, Msg::Settings)));
-        rows.push(Row::Action {
-            text: tr(lang, Msg::OpenActivity).to_string(),
-            action: RowAction::OpenActivity,
-        });
-        rows.push(Row::Action {
-            // 版本号由 ACTION_TABS[1] 的左对齐 tab 定位到 610pt，便于一眼确认当前运行版本
-            text: format!(
-                "{}\tv{}",
-                tr(lang, Msg::QuitSelf),
-                env!("CARGO_PKG_VERSION")
-            ),
-            action: RowAction::QuitSelf,
-        });
-        rows
-    }
-}
-
-const NAME_W: usize = 21; // 名称列（193pt）扣除图标与间距（24pt）后的显示宽度
-
-fn char_width(c: char) -> usize {
-    let u = c as u32;
-    // 东亚宽字符 + 全角 + emoji 按 2 格算
-    if (0x1100..=0x115F).contains(&u)
-        || (0x2E80..=0xA4CF).contains(&u)
-        || (0xAC00..=0xD7A3).contains(&u)
-        || (0xF900..=0xFAFF).contains(&u)
-        || (0xFE10..=0xFE6F).contains(&u)
-        || (0xFF00..=0xFF60).contains(&u)
-        || (0xFFE0..=0xFFE6).contains(&u)
-        || (0x1F300..=0x1FAFF).contains(&u)
-        // 几何图形块（▰ █ ░ 等）：等宽字体下渲染为 2 格
-        || (0x2500..=0x25FF).contains(&u)
-    {
-        2
-    } else {
-        1
-    }
-}
-
-fn truncate(s: &str, max_width: usize) -> String {
-    let mut out = String::new();
-    let mut w = 0;
-    for c in s.chars() {
-        let cw = char_width(c);
-        if w + cw > max_width {
-            break;
-        }
-        out.push(c);
-        w += cw;
-    }
-    out
 }
 
 // 优先 phys_footprint（与活动监视器同口径），拿不到时回退 resident_size
@@ -1692,51 +1498,6 @@ fn memory_kb(footprint_bytes: u64, resident_kb: u64) -> u64 {
     } else {
         resident_kb
     }
-}
-
-pub fn human_mem(kb: u64) -> String {
-    if kb >= 1024 * 1024 {
-        format!("{:.2}G", kb as f64 / 1024.0 / 1024.0)
-    } else if kb >= 1024 {
-        format!("{}M", kb / 1024)
-    } else {
-        format!("{}K", kb)
-    }
-}
-
-// 速率单元格：≥1 B/s 用 human_rate，否则显示 "-"（无活动）
-pub fn rate_cell(bytes_per_sec: f64) -> String {
-    if bytes_per_sec >= 1.0 {
-        human_rate(bytes_per_sec)
-    } else {
-        "-".to_string()
-    }
-}
-
-pub fn human_rate(bytes_per_sec: f64) -> String {
-    if bytes_per_sec >= 1024.0 * 1024.0 * 1024.0 {
-        format!("{:.1}G", bytes_per_sec / 1024.0 / 1024.0 / 1024.0)
-    } else if bytes_per_sec >= 1024.0 * 1024.0 {
-        format!("{:.1}M", bytes_per_sec / 1024.0 / 1024.0)
-    } else if bytes_per_sec >= 1024.0 {
-        format!("{:.0}K", bytes_per_sec / 1024.0)
-    } else if bytes_per_sec > 0.1 {
-        format!("{:.0}B", bytes_per_sec)
-    } else {
-        "·".to_string()
-    }
-}
-
-fn mini_bar(fraction: f64) -> String {
-    const W: usize = 5;
-    // 平方根刻度：低占用也有区分度，同时保持相对关系直观
-    let whole = if fraction <= 0.001 {
-        0
-    } else {
-        ((fraction.sqrt() * W as f64) as usize).clamp(1, W)
-    };
-    // 固定 5 字符宽度：实心 ▰ / 空心 ▱ 协调配色
-    format!("{}{}", "▰".repeat(whole), "▱".repeat(W - whole))
 }
 
 #[cfg(test)]
@@ -1788,12 +1549,12 @@ mod tests {
 
     #[test]
     fn truncate_respects_display_width() {
-        assert_eq!(truncate("abcdefghij", 4), "abcd");
+        assert_eq!(crate::render::truncate("abcdefghij", 4), "abcd");
         // 中文按 2 格算：3 个中文宽 6，上限 5 只能放 2 个
-        assert_eq!(truncate("中文测试", 5), "中文");
+        assert_eq!(crate::render::truncate("中文测试", 5), "中文");
         // 中文按 2 格算："ab"(2) + "中"(2) 正好 4
-        assert_eq!(truncate("ab中文", 4), "ab中");
-        assert_eq!(truncate("ab中文", 3), "ab");
+        assert_eq!(crate::render::truncate("ab中文", 4), "ab中");
+        assert_eq!(crate::render::truncate("ab中文", 3), "ab");
     }
 
     #[test]
@@ -1870,9 +1631,9 @@ mod tests {
             mem_kb: 512,
             io_read: 4096,
             io_write: 8192,
-            pageins: 10,
-            csw: 100,
-            threadnum: 20,
+            pageins: Some(10),
+            csw: Some(100),
+            threadnum: Some(20),
             at: Instant::now(),
             start_abstime: 12345,
         };
@@ -1907,9 +1668,9 @@ mod tests {
 
     #[test]
     fn mini_bar_range() {
-        assert_eq!(mini_bar(0.0), "▱▱▱▱▱");
-        assert_eq!(mini_bar(1.0), "▰▰▰▰▰");
-        assert_eq!(mini_bar(0.01).chars().count(), 5);
+        assert_eq!(crate::render::mini_bar(0.0), "▱▱▱▱▱");
+        assert_eq!(crate::render::mini_bar(1.0), "▰▰▰▰▰");
+        assert_eq!(crate::render::mini_bar(0.01).chars().count(), 5);
     }
 
     fn sample_app(
@@ -1929,10 +1690,8 @@ mod tests {
             count,
             main_pid: 0,
             tops: vec![],
-            io_read: disk_rate,
-            io_write: 0.0,
-            net_in: net_rate,
-            net_out: 0.0,
+            io_rate: disk_rate,
+            net_rate,
             pageins_delta: 0,
             csw_delta: 0,
             threadnum_delta: 0,
@@ -2051,7 +1810,7 @@ mod tests {
         let app = sample_app("A", 10.0, 1024, 1, 2048.0, 1_572_864.0);
         let mut snap = sample_snap(vec![app]);
         snap.system = Some(sample_app("系统/后台", 1.0, 0, 2, 1024.0, 512.0));
-        let rows = snap.render_rows();
+        let rows = crate::render::render_rows(&snap);
         let find = |label: &str| {
             rows.iter()
                 .find_map(|r| match r {
@@ -2070,7 +1829,7 @@ mod tests {
     #[test]
     fn render_rows_keeps_fixed_shape() {
         let snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
-        let rows = snap.render_rows();
+        let rows = crate::render::render_rows(&snap);
         assert_eq!(rows.iter().filter(|r| !matches!(r, Row::Sep)).count(), 35);
         assert_eq!(
             rows.iter().filter(|r| matches!(r, Row::Header(_))).count(),
@@ -2133,7 +1892,7 @@ mod tests {
     fn render_rows_shows_overall_system_metrics() {
         let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         snap.sys_cpu = 43.7;
-        let rows = snap.render_rows();
+        let rows = crate::render::render_rows(&snap);
         let row = rows
             .iter()
             .find_map(|r| match r {
@@ -2146,7 +1905,7 @@ mod tests {
         assert!(row.contains("2p"));
         assert_eq!(row.matches('\t').count(), 6); // 与表格其余行同样 7 列
         snap.settings.lang = Lang::En;
-        let rows = snap.render_rows();
+        let rows = crate::render::render_rows(&snap);
         assert!(rows.iter().any(
             |r| matches!(r, Row::Totals(t) if t.contains("Overall Load") && t.contains("43.7%"))
         ));
@@ -2155,13 +1914,12 @@ mod tests {
     #[test]
     fn hiding_panels_removes_their_rows() {
         let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
-        let full = snap
-            .render_rows()
+        let full = crate::render::render_rows(&snap)
             .iter()
             .filter(|r| !matches!(r, Row::Sep))
             .count();
         snap.settings.show_battery = false;
-        let no_batt = snap.render_rows();
+        let no_batt = crate::render::render_rows(&snap);
         let no_batt_count = no_batt.iter().filter(|r| !matches!(r, Row::Sep)).count();
         assert_eq!(no_batt_count, full - 3); // 标题 + 2 行数据
         assert!(!no_batt
@@ -2169,7 +1927,7 @@ mod tests {
             .any(|r| matches!(r, Row::Text(t) if t == "电池状态")));
 
         snap.settings.show_storage = false;
-        let no_storage = snap.render_rows();
+        let no_storage = crate::render::render_rows(&snap);
         assert_eq!(
             no_storage.iter().filter(|r| !matches!(r, Row::Sep)).count(),
             no_batt_count - 3 // 标题 + 2 行数据（容量 + 健康）
@@ -2192,7 +1950,7 @@ mod tests {
     fn english_settings_render_english_rows() {
         let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         snap.settings.lang = Lang::En;
-        let rows = snap.render_rows();
+        let rows = crate::render::render_rows(&snap);
         assert!(rows
             .iter()
             .any(|r| matches!(r, Row::Text(t) if t == "Memory")));
@@ -2502,7 +2260,7 @@ mod tests {
                 (SuspectReason::PeakCpu, "227".to_string()),
             ],
         }];
-        let rows = snap.render_rows();
+        let rows = crate::render::render_rows(&snap);
         assert!(rows
             .iter()
             .any(|r| matches!(r, Row::LagHeading(t) if t == "卡顿分析")));
@@ -2523,7 +2281,7 @@ mod tests {
     fn suspect_slots_hide_empty_and_show_up_to_two() {
         let mut snap = sample_snap(vec![sample_app("A", 10.0, 0, 1, 0.0, 0.0)]);
         let slots = |s: &Snapshot| {
-            s.render_rows()
+            crate::render::render_rows(s)
                 .into_iter()
                 .filter_map(|r| match r {
                     Row::SuspectSlot { hidden, text, .. } => Some((hidden, text)),
@@ -2572,7 +2330,7 @@ mod tests {
                 (SuspectReason::Throttled, String::new()),
             ],
         };
-        let tip = app.tooltip_text(Lang::Zh);
+        let tip = crate::render::suspect_texts(&app, Lang::Zh).1;
         for phrase in [
             "CPU 持续高",
             "1 分钟峰值",
@@ -2585,7 +2343,9 @@ mod tests {
             assert!(tip.contains(phrase), "缺少 {} 说明: {}", phrase, tip);
         }
         assert_eq!(tip.lines().count(), 7);
-        assert!(app.tooltip_text(Lang::En).contains("Sustained CPU"));
+        assert!(crate::render::suspect_texts(&app, Lang::En)
+            .1
+            .contains("Sustained CPU"));
     }
 
     #[test]
@@ -2942,7 +2702,7 @@ mod tests {
             icon_path: String::new(),
             cpu: 92.4,
         });
-        let rows = snap.render_rows();
+        let rows = crate::render::render_rows(&snap);
         assert!(rows.iter().all(|r| {
             !matches!(r, Row::Text(t) if t.contains("1 分钟峰值") || t.contains("1m Peak"))
         }));
@@ -2961,7 +2721,7 @@ mod tests {
         snap.settings.status_mode = config::StatusMode::Cpu;
         let (text, size) = snap.title_size();
         assert_eq!(text, "CPU 44%");
-        assert_eq!(size, objc::fit_font_size("CPU 44%"));
+        assert_eq!(size, objc::fit_font_size("CPU 44%", layout::STATUS_METRICS));
 
         // 内存模式：内核档位 1=正常
         snap.settings.status_mode = config::StatusMode::Memory;
