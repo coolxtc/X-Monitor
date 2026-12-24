@@ -391,19 +391,42 @@ fn cpu_count() -> f64 {
     })
 }
 
+// 归因使用的只读系统信号：内存压力、1 分钟负载与整机（含系统/后台）磁盘速率
+struct SysSignal<'a> {
+    mem: &'a MemInfo,
+    load5: Option<f64>,
+    disk_rate: f64,
+}
+
+impl SysSignal<'_> {
+    // 系统压力态：内存紧张或负载达到逻辑核数的 80%
+    fn pressured(&self) -> bool {
+        self.mem.pressure_state >= 2 || self.load5.is_some_and(|l| l >= cpu_count() * 0.8)
+    }
+
+    // 换页加剧阈值：严重内存压力时放宽，并按采样间隔线性归一化
+    fn page_floor(&self, dt: f64) -> f64 {
+        (if self.mem.pressure_state >= 2 {
+            100
+        } else {
+            SUSPECT_PAGE_FLOOR
+        } as f64)
+            * (dt / 5.0)
+    }
+}
+
 // 纯归因：三态 + 迟滞 + 多窗口 EMA + 系统压力门控；冷却不再隐藏持续中的嫌疑应用
 fn evaluate_suspects(
     apps: &[AppStat],
     peak: Option<&PeakInfo>,
-    mem: &MemInfo,
-    load5: Option<f64>,
+    sys: &SysSignal<'_>,
     dt: f64,
     now: Instant,
     tracks: &mut HashMap<String, SuspectTrack>,
 ) -> Vec<SuspectApp> {
-    let ncpu = cpu_count();
-    let sys_pressure = mem.pressure_state >= 2 || load5.is_some_and(|l| l >= ncpu * 0.8);
-    let total_disk = apps.iter().map(|a| a.disk_rate()).sum::<f64>();
+    let sys_pressure = sys.pressured();
+    // 整机 I/O 佐证含系统/后台；max_disk 仍只取应用侧，避免高系统 I/O 压低应用判定
+    let total_disk = apps.iter().map(|a| a.disk_rate()).sum::<f64>() + sys.disk_rate;
     let max_disk = apps.iter().map(|a| a.disk_rate()).fold(0.0, f64::max);
     // 调用方保证 has_cpu 时 0.5 <= dt <= 120；归一化与 EMA 都按真实间隔，
     // 上限放到 120s 与 has_cpu 窗口一致，避免 30~120s 帧阈值被低估成过敏感
@@ -442,12 +465,7 @@ fn evaluate_suspects(
         // 阈值按 5s 标定，按实际采样间隔线性归一化，避免降频到 10s 后灵敏度翻倍
         if sys_pressure {
             let scale = dt / 5.0;
-            let page_floor = (if mem.pressure_state >= 2 {
-                100
-            } else {
-                SUSPECT_PAGE_FLOOR
-            } as f64)
-                * scale;
+            let page_floor = sys.page_floor(dt);
             if a.pageins_delta as f64 >= page_floor {
                 primary.push((2.0, SuspectReason::PageThrash, a.pageins_delta.to_string()));
             }
@@ -826,6 +844,7 @@ struct ProcSample {
     task: Option<crate::procinfo::TaskInfo>,
     bsd: Option<crate::procinfo::ProcBsdInfo>,
     start_abstime: u64,
+    task_collected: bool, // 本轮是否已尝试采集 taskinfo，与 meta 解析/bsd 读取解耦
 }
 
 // rusage 失败时的兜底样本：沿用上一轮 CPU/内存/IO 基线（差分为 0）。
@@ -839,6 +858,29 @@ fn carry_over(prev: &Prev) -> ProcSample {
         task: None,
         bsd: None,
         start_abstime: prev.start_abstime,
+        task_collected: false,
+    }
+}
+
+// 本轮是否应为该 pid 采集 taskinfo：只由本轮是否已采与 rusage 是否成功决定，
+// 不耦合 meta 解析（未解析 meta 时 bsd 已被填充，不能因此跳过首份 taskinfo 基线）
+fn should_collect_task(pid: i32, sample: &ProcSample, carried: &HashSet<i32>, app: &str) -> bool {
+    !sample.task_collected && !carried.contains(&pid) && is_suspect_eligible(app)
+}
+
+// 更新 Prev 的 taskinfo 基线：本轮采过但读取失败时保留旧基线，避免误清；
+// show_lag_analysis 关闭期间（未采集）清空基线，重开首帧只重建、不求差分
+fn prev_task_baselines(
+    task: Option<crate::procinfo::TaskInfo>,
+    collected: bool,
+    prev: Option<&Prev>,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    match task {
+        Some(t) => (Some(t.pageins), Some(t.csw), Some(t.threadnum)),
+        None if collected => prev
+            .map(|p| (p.pageins, p.csw, p.threadnum))
+            .unwrap_or((None, None, None)),
+        None => (None, None, None),
     }
 }
 
@@ -921,6 +963,7 @@ impl Aggregator {
             task: None,
             bsd: None,
             start_abstime: info.ri_proc_start_abstime,
+            task_collected: false,
         })
     }
 
@@ -1001,7 +1044,6 @@ impl Aggregator {
             if prev_start.is_some_and(|s| s != sample.start_abstime) {
                 self.prev.remove(&pid);
                 self.meta.remove(&pid);
-                carried.remove(&pid);
             }
             // 首次解析或此前解析失败（ppid 获取失败/刚 fork-exec 路径为空）时本轮重试；
             // 单次 SHORTBSDINFO 同时取 ppid 与节流标志，避免与 is_throttled 重复 syscall
@@ -1025,12 +1067,12 @@ impl Aggregator {
             let eligible: Vec<i32> = samples
                 .iter()
                 .filter(|(&pid, s)| {
-                    s.bsd.is_none()
-                        && is_suspect_eligible(Self::resolve_app_with(
-                            &self.meta,
-                            pid,
-                            &mut scratch,
-                        ))
+                    should_collect_task(
+                        pid,
+                        s,
+                        &carried,
+                        Self::resolve_app_with(&self.meta, pid, &mut scratch),
+                    )
                 })
                 .map(|(&pid, _)| pid)
                 .collect();
@@ -1038,6 +1080,7 @@ impl Aggregator {
                 if let Some(s) = samples.get_mut(&pid) {
                     s.task = crate::procinfo::read_task_info(pid);
                     s.bsd = crate::procinfo::read_bsd_info(pid);
+                    s.task_collected = true;
                 }
             }
         }
@@ -1086,6 +1129,7 @@ impl Aggregator {
                 io_write,
                 task,
                 bsd,
+                task_collected,
                 ..
                 // start_abstime 仅用于上一轮基线比较，聚合阶段不使用
             } = *sample;
@@ -1188,10 +1232,8 @@ impl Aggregator {
             }
             // 沿用旧基线的 pid 保留原 Prev（含旧 at），正常样本才刷新基线
             if !carried.contains(&pid) {
-                let (pageins, csw, threadnum) = match task {
-                    Some(t) => (Some(t.pageins), Some(t.csw), Some(t.threadnum)),
-                    None => (None, None, None),
-                };
+                let (pageins, csw, threadnum) =
+                    prev_task_baselines(task, task_collected, self.prev.get(&pid));
                 self.prev.insert(
                     pid,
                     Prev {
@@ -1278,11 +1320,15 @@ impl Aggregator {
         // 整机 CPU 使用率（决定状态栏指示点闪烁频率）
         let sys_cpu = self.host_cpu.usage();
         let suspects = if has_cpu && cfg.show_lag_analysis {
+            let sys = SysSignal {
+                mem: &mem,
+                load5: crate::procinfo::load_avg().map(|(_, l5, _)| l5),
+                disk_rate: system.as_ref().map_or(0.0, AppStat::disk_rate),
+            };
             evaluate_suspects(
                 &ranked,
                 peak.as_ref(),
-                &mem,
-                crate::procinfo::load_avg().map(|(_, l5, _)| l5),
+                &sys,
                 dt,
                 now,
                 &mut self.suspect_tracks,
@@ -1327,6 +1373,11 @@ impl Aggregator {
             settings: config::settings(),
         }
     }
+
+    // 卡顿分析开关变化时清空归因状态机，避免重开后继承旧 EMA / 冷却 / 嫌疑
+    pub fn clear_suspect_tracks(&mut self) {
+        self.suspect_tracks.clear();
+    }
 }
 
 // 按展开菜单时记录的应用名顺序重排 apps，使行下标与已展开的子菜单保持对应；
@@ -1351,6 +1402,33 @@ impl Snapshot {
             a.display_name = crate::appmeta::display_name(&a.icon_path, lang, &a.name);
         }
         localize_system(&mut self.system, lang);
+        // rotation / suspects 缓存了显示名，切语言时同步重算，避免 1s 补采前出现混语言
+        let resolve = |key: &str, current: &str, apps: &[AppStat], system: &Option<AppStat>| {
+            if let Some(a) = apps.iter().find(|a| a.name == key) {
+                return crate::appmeta::display_name(&a.icon_path, lang, &a.name);
+            }
+            if let Some(s) = system.as_ref().filter(|s| s.name == key) {
+                return s.display_or_name().to_string();
+            }
+            current.to_string()
+        };
+        if let Some(cur) = self.rotation.current.as_mut() {
+            let display = resolve(&cur.key, &cur.display, &self.apps, &self.system);
+            cur.display = display;
+        }
+        // 当前项字号同样按新显示名测定，与 Rotator::view 口径一致
+        if let Some(cur) = self.rotation.current.as_ref() {
+            self.rotation.font_size =
+                objc::fit_rotation_font_size(&[cur.display.as_str()], layout::STATUS_METRICS);
+        }
+        for c in &mut self.rotation.candidates {
+            let display = resolve(&c.key, &c.display, &self.apps, &self.system);
+            c.display = display;
+        }
+        for s in &mut self.suspects {
+            let display = resolve(&s.name, &s.display, &self.apps, &self.system);
+            s.display = display;
+        }
     }
 
     // 状态栏文本与选定字号（不含圆点；● 由 objc::setup_status_dot 创建的独立 CALayer 绘制）
@@ -2138,7 +2216,7 @@ mod tests {
                     peak: Option<&PeakInfo>,
                     tracks: &mut HashMap<String, SuspectTrack>,
                     at: Instant| {
-            evaluate_suspects(apps, peak, &mem, None, 5.0, at, tracks)
+            evaluate_suspects(apps, peak, &sys_signal(&mem), 5.0, at, tracks)
         };
         // 第 1 帧仅 pending，不报
         assert!(eval(&apps, peak.as_ref(), &mut tracks, t0).is_empty());
@@ -2172,12 +2250,14 @@ mod tests {
         let mut paged = vec![sample_app("C", 5.0, 0, 1, 0.0, 0.0)];
         paged[0].pageins_delta = 100;
         let t3 = t2 + Duration::from_secs(20);
-        assert!(evaluate_suspects(&paged, None, &pressured, None, 5.0, t3, &mut tracks).is_empty());
+        assert!(
+            evaluate_suspects(&paged, None, &sys_signal(&pressured), 5.0, t3, &mut tracks)
+                .is_empty()
+        );
         let s3 = evaluate_suspects(
             &paged,
             None,
-            &pressured,
-            None,
+            &sys_signal(&pressured),
             5.0,
             t3 + Duration::from_secs(5),
             &mut tracks,
@@ -2201,6 +2281,11 @@ mod tests {
             compressed_gb: 1.0,
         };
         let load5 = Some(16.0); // 触发系统压力门控
+        let sys = SysSignal {
+            mem: &mem,
+            load5,
+            disk_rate: 0.0,
+        };
         let mk = |cpu: f64| {
             let mut a = sample_app("Contexts", cpu, 0, 1, 0.0, 0.0);
             a.csw_delta = 6000;
@@ -2214,8 +2299,7 @@ mod tests {
             assert!(evaluate_suspects(
                 &apps,
                 None,
-                &mem,
-                load5,
+                &sys,
                 5.0,
                 t0 + Duration::from_secs(5 * i),
                 &mut tracks,
@@ -2229,8 +2313,7 @@ mod tests {
             s = evaluate_suspects(
                 &busy_apps,
                 None,
-                &mem,
-                load5,
+                &sys,
                 5.0,
                 t0 + Duration::from_secs(5 * i),
                 &mut tracks,
@@ -2611,7 +2694,7 @@ mod tests {
                 cpu: 2.0
             })
         );
-        assert!(evaluate_suspects(&apps, None, &mem, None, 5.0, t0, &mut tracks).is_empty());
+        assert!(evaluate_suspects(&apps, None, &sys_signal(&mem), 5.0, t0, &mut tracks).is_empty());
         // 峰值达 85% 且显示名 ≠ 内部名：连续 2 帧确认后应触发 PeakCpu
         let mut busy = sample_app("WeComMac", 3.0, 0, 1, 0.0, 0.0);
         busy.display_name = "企业微信".to_string();
@@ -2620,8 +2703,7 @@ mod tests {
         assert!(evaluate_suspects(
             std::slice::from_ref(&busy),
             peak.as_ref(),
-            &mem,
-            None,
+            &sys_signal(&mem),
             5.0,
             t0,
             &mut tracks
@@ -2630,8 +2712,7 @@ mod tests {
         let s = evaluate_suspects(
             std::slice::from_ref(&busy),
             peak.as_ref(),
-            &mem,
-            None,
+            &sys_signal(&mem),
             5.0,
             t0 + Duration::from_secs(5),
             &mut tracks,
@@ -2659,6 +2740,11 @@ mod tests {
             compressed_gb: 1.0,
         };
         let load5 = Some(16.0); // 满足系统压力门控
+        let sys = SysSignal {
+            mem: &mem,
+            load5,
+            disk_rate: 0.0,
+        };
         let t0 = Instant::now();
         let mk = |pageins: u64, csw: u64, threads: i64| {
             let mut a = sample_app("A", 0.0, 0, 1, 0.0, 0.0);
@@ -2668,7 +2754,7 @@ mod tests {
             a
         };
         let eval = |apps: &[AppStat], dt: f64, tracks: &mut HashMap<String, SuspectTrack>| {
-            evaluate_suspects(apps, None, &mem, load5, dt, t0, tracks)
+            evaluate_suspects(apps, None, &sys, dt, t0, tracks)
         };
         // dt=5s 的基线：400 / 5000 / 100 恰好触发；dt=10s 的等价判据为 800 / 10000 / 200
         let mut t5 = HashMap::new();
@@ -2853,5 +2939,267 @@ mod tests {
         snap.settings.lang = Lang::En;
         assert!(snap.tooltip_text().contains("1m Peak: TestApp 42.0%"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn calm_mem() -> MemInfo {
+        MemInfo {
+            pressure_free: 68,
+            pressure_state: 1,
+            physical_gb: 16.0,
+            used_gb: 12.0,
+            cached_gb: 4.0,
+            swap_used_gb: 0.0,
+            app_gb: 6.0,
+            wired_gb: 3.0,
+            compressed_gb: 1.0,
+        }
+    }
+
+    fn sys_signal(mem: &MemInfo) -> SysSignal<'_> {
+        SysSignal {
+            mem,
+            load5: None,
+            disk_rate: 0.0,
+        }
+    }
+
+    #[test]
+    fn clear_suspect_tracks_resets_state_machine() {
+        let mut agg = Aggregator::new();
+        let mem = calm_mem();
+        let t0 = Instant::now();
+        let apps = vec![sample_app("A", 90.0, 0, 1, 0.0, 0.0)];
+        let peak = Some(PeakInfo {
+            key: "A".to_string(),
+            icon_path: String::new(),
+            cpu: 95.0,
+        });
+        let sys = sys_signal(&mem);
+        // 连续 2 帧确认 firing
+        assert!(
+            evaluate_suspects(&apps, peak.as_ref(), &sys, 5.0, t0, &mut agg.suspect_tracks,)
+                .is_empty()
+        );
+        assert_eq!(
+            evaluate_suspects(
+                &apps,
+                peak.as_ref(),
+                &sys,
+                5.0,
+                t0 + Duration::from_secs(5),
+                &mut agg.suspect_tracks,
+            )
+            .len(),
+            1
+        );
+        assert!(agg.suspect_tracks.contains_key("A"));
+        agg.clear_suspect_tracks();
+        assert!(agg.suspect_tracks.is_empty());
+        // 清空后重新命中须再经 2 帧确认，不继承旧 EMA 与 firing 状态
+        let t2 = t0 + Duration::from_secs(10);
+        assert!(
+            evaluate_suspects(&apps, peak.as_ref(), &sys, 5.0, t2, &mut agg.suspect_tracks,)
+                .is_empty()
+        );
+        assert_eq!(
+            evaluate_suspects(
+                &apps,
+                peak.as_ref(),
+                &sys,
+                5.0,
+                t2 + Duration::from_secs(5),
+                &mut agg.suspect_tracks,
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn relocalize_updates_rotation_and_suspects_display() {
+        let root = std::env::temp_dir().join(format!("xmon-reloc-lang-{}", std::process::id()));
+        for (lproj, name) in [("zh-Hans", "测试应用"), ("en", "TestApp")] {
+            let dir = root
+                .join("Contents/Resources")
+                .join(format!("{lproj}.lproj"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("InfoPlist.strings"),
+                format!("{{\n  CFBundleDisplayName = \"{name}\";\n}}\n"),
+            )
+            .unwrap();
+        }
+        let mut app = sample_app("TestApp", 60.0, 0, 1, 0.0, 0.0);
+        app.icon_path = root.to_string_lossy().to_string();
+        app.display_name = "测试应用".to_string();
+        let mut snap = sample_snap(vec![app]);
+        let mut system = sample_app(SYSTEM_APP, 20.0, 0, 1, 0.0, 0.0);
+        system.display_name = "系统/后台".to_string();
+        snap.system = Some(system);
+        // 无对应 app 的候选/嫌疑行：切语言时退回现有 display
+        snap.rotation.candidates.push(RotateCandidate {
+            key: "Ghost".to_string(),
+            display: "旧语言名".to_string(),
+            cpu: 10.0,
+        });
+        snap.rotation.candidates.push(RotateCandidate {
+            key: SYSTEM_APP.to_string(),
+            display: "系统/后台".to_string(),
+            cpu: 20.0,
+        });
+        snap.suspects = vec![
+            SuspectApp {
+                name: "TestApp".to_string(),
+                display: "测试应用".to_string(),
+                reasons: vec![],
+            },
+            SuspectApp {
+                name: "Ghost".to_string(),
+                display: "旧语言名".to_string(),
+                reasons: vec![],
+            },
+        ];
+        let mut en = snap.settings;
+        en.lang = Lang::En;
+        snap.relocalize(en);
+        assert_eq!(snap.apps[0].display_name, "TestApp");
+        assert_eq!(snap.rotation.current.as_ref().unwrap().display, "TestApp");
+        assert_eq!(snap.rotation.candidates[0].display, "TestApp");
+        assert_eq!(snap.rotation.candidates[1].display, "旧语言名");
+        assert_eq!(snap.rotation.candidates[2].display, "System/Background");
+        assert_eq!(snap.suspects[0].display, "TestApp");
+        assert_eq!(snap.suspects[1].display, "旧语言名");
+        // 状态栏、tooltip 与嫌疑槽位立即一致，无需等待补采
+        assert!(snap.title_size().0.starts_with("TestApp"));
+        assert!(snap.tooltip_text().contains("[TestApp 60%]"));
+        assert!(crate::render::render_rows(&snap)
+            .iter()
+            .any(|r| matches!(r, Row::SuspectSlot { text, .. } if text.contains("TestApp"))));
+        let mut zh = snap.settings;
+        zh.lang = Lang::Zh;
+        snap.relocalize(zh);
+        assert_eq!(snap.rotation.current.as_ref().unwrap().display, "测试应用");
+        assert_eq!(snap.rotation.candidates[2].display, "系统/后台");
+        assert_eq!(snap.suspects[0].display, "测试应用");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disk_io_gate_counts_system_disk_rate() {
+        let mem = calm_mem();
+        let t0 = Instant::now();
+        let apps = vec![sample_app("A", 2.0, 0, 1, 60.0 * 1024.0 * 1024.0, 0.0)];
+        // 仅应用 60MB/s 且无系统压力：整机佐证不足 100MB/s，不报 DiskIo
+        let mut tracks = HashMap::new();
+        assert!(evaluate_suspects(&apps, None, &sys_signal(&mem), 5.0, t0, &mut tracks).is_empty());
+        assert!(evaluate_suspects(
+            &apps,
+            None,
+            &sys_signal(&mem),
+            5.0,
+            t0 + Duration::from_secs(5),
+            &mut tracks,
+        )
+        .is_empty());
+        // 计入系统/后台 200MB/s 后佐证达标；max_disk 仍只取应用侧，不压低应用判定
+        let mut tracks = HashMap::new();
+        let sys_disk = 200.0 * 1024.0 * 1024.0;
+        let sys_with_disk = SysSignal {
+            mem: &mem,
+            load5: None,
+            disk_rate: sys_disk,
+        };
+        assert!(evaluate_suspects(&apps, None, &sys_with_disk, 5.0, t0, &mut tracks).is_empty());
+        let s2 = evaluate_suspects(
+            &apps,
+            None,
+            &sys_with_disk,
+            5.0,
+            t0 + Duration::from_secs(5),
+            &mut tracks,
+        );
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].reasons[0].0, SuspectReason::DiskIo);
+        // 系统 I/O 更高也不改变 max_disk 口径
+        let mut tracks = HashMap::new();
+        let huge_sys = SysSignal {
+            mem: &mem,
+            load5: None,
+            disk_rate: 800.0 * 1024.0 * 1024.0,
+        };
+        assert!(evaluate_suspects(&apps, None, &huge_sys, 5.0, t0, &mut tracks).is_empty());
+        let s3 = evaluate_suspects(
+            &apps,
+            None,
+            &huge_sys,
+            5.0,
+            t0 + Duration::from_secs(5),
+            &mut tracks,
+        );
+        assert!(s3[0]
+            .reasons
+            .iter()
+            .any(|(r, _)| *r == SuspectReason::DiskIo));
+    }
+
+    #[test]
+    fn collect_task_decouples_meta_resolution_from_taskinfo() {
+        let mut carried = HashSet::new();
+        // 未解析 meta 的 PID 已读 bsd（sample.bsd = Some），仍须本轮读 taskinfo
+        let mut s = ProcSample {
+            cpu_ns: 0,
+            mem_kb: 0,
+            io_read: 0,
+            io_write: 0,
+            task: None,
+            bsd: Some(crate::procinfo::ProcBsdInfo {
+                ppid: 1,
+                throttled: false,
+            }),
+            start_abstime: 42,
+            task_collected: false,
+        };
+        assert!(should_collect_task(100, &s, &carried, "Safari"));
+        // 采集后即使 bsd 读取失败为 None，也不会重复读 taskinfo
+        s.task_collected = true;
+        s.bsd = None;
+        assert!(!should_collect_task(100, &s, &carried, "Safari"));
+        // rusage 失败沿用基线的 pid 不采 taskinfo
+        s.task_collected = false;
+        carried.insert(100);
+        assert!(!should_collect_task(100, &s, &carried, "Safari"));
+        carried.clear();
+        assert!(!should_collect_task(100, &s, &carried, SYSTEM_APP));
+        assert!(!should_collect_task(100, &s, &carried, "X-Monitor"));
+        // taskinfo 读取失败时保留旧基线；关闭卡顿分析期间仍清空基线
+        let prev = Prev {
+            cpu_ns: 0,
+            mem_kb: 0,
+            io_read: 0,
+            io_write: 0,
+            pageins: Some(10),
+            csw: Some(100),
+            threadnum: Some(20),
+            at: Instant::now(),
+            start_abstime: 42,
+        };
+        assert_eq!(
+            prev_task_baselines(None, true, Some(&prev)),
+            (Some(10), Some(100), Some(20))
+        );
+        assert_eq!(
+            prev_task_baselines(None, false, Some(&prev)),
+            (None, None, None)
+        );
+        let t = crate::procinfo::TaskInfo {
+            pageins: 11,
+            csw: 101,
+            threadnum: 21,
+            numrunning: 1,
+        };
+        assert_eq!(
+            prev_task_baselines(Some(t), true, Some(&prev)),
+            (Some(11), Some(101), Some(21))
+        );
     }
 }

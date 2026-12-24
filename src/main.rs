@@ -51,6 +51,7 @@ extern "C" {
         context: *mut c_void,
     ) -> CFRunLoopTimerRef;
     fn CFRunLoopAddTimer(rl: CFRunLoopRef, timer: CFRunLoopTimerRef, mode: CFStringRef);
+    fn CFRunLoopWakeUp(rl: CFRunLoopRef);
     fn CFRunLoopTimerSetNextFireDate(timer: CFRunLoopTimerRef, date: CFAbsoluteTime);
     fn CFRunLoopTimerSetTolerance(timer: CFRunLoopTimerRef, tolerance: CFTimeInterval);
     fn CFAbsoluteTimeGetCurrent() -> CFAbsoluteTime;
@@ -73,7 +74,10 @@ unsafe fn schedule_once_timer(callback: TimerCallback, mode: CFStringRef) -> boo
     if timer.is_null() {
         return false;
     }
-    CFRunLoopAddTimer(CFRunLoopGetMain(), timer, mode);
+    let rl = CFRunLoopGetMain();
+    CFRunLoopAddTimer(rl, timer, mode);
+    // 后台线程排入 timer 后唤醒主线程，避免休眠等待下一次定时采样才处理
+    CFRunLoopWakeUp(rl);
     true
 }
 
@@ -363,6 +367,14 @@ fn apply_settings() {
                 config::alert_config_from(old_snap.settings),
                 config::alert_config_from(settings),
             );
+        }
+        // 卡顿分析开关双向切换时清空 suspect_tracks，消除旧 EMA/告警状态
+        if state
+            .last_snap
+            .as_ref()
+            .is_some_and(|s| s.settings.show_lag_analysis != settings.show_lag_analysis)
+        {
+            state.agg.clear_suspect_tracks();
         }
         // 菜单保持展开时切换「显示电池」也要立即同步采集状态
         battery::set_active(state.menu_open && settings.show_battery);

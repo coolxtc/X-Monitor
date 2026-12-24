@@ -425,14 +425,17 @@ extern "C" fn settings_action(_this: Id, _cmd: *const c_void, sender: Id) {
     }
 }
 
-// 打开活动监视器：不等子进程退出，避免阻塞主线程
+// 打开活动监视器：在一次性后台线程 spawn 并 wait，既不阻塞主线程又回收子进程
 extern "C" fn open_activity(_this: Id, _cmd: *const c_void, _sender: Id) {
-    let _ = std::process::Command::new("/usr/bin/open")
-        .args(["-a", "Activity Monitor"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("/usr/bin/open")
+            .args(["-a", "Activity Monitor"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .and_then(|mut child| child.wait());
+    });
 }
 
 // NSMenuDelegate 回调：只写原子事件，状态更新由主 runloop 延迟处理

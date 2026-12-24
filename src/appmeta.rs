@@ -6,6 +6,7 @@ use crate::objc::{self, call0, call1, class, sel, AutoreleasePool, Id};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 // 按中文/英文优先级查找 InfoPlist.strings 所在的 lproj 目录
 const ZH_LPROJS: &[&str] = &[
@@ -66,10 +67,121 @@ impl IconSlots {
             IconStyle::Mono => self.mono = Some(ptr),
         }
     }
+
+    // 释放缓存持有的 +1 NSImage（彩色/黑白两个槽位）
+    fn release(&self) {
+        if let Some(p) = self.color {
+            objc::release(p as Id);
+        }
+        if let Some(p) = self.mono {
+            objc::release(p as Id);
+        }
+    }
 }
 
-static NAME_CACHE: OnceLock<Mutex<HashMap<String, NameSlots>>> = OnceLock::new();
-static ICON_CACHE: OnceLock<Mutex<HashMap<String, IconSlots>>> = OnceLock::new();
+// 名称与图标共用一条按 bundle 路径索引的记录，便于统一 LRU 淘汰与 mtime 失效
+struct BundleEntry {
+    names: NameSlots,
+    icons: IconSlots,
+    mtime: Option<SystemTime>,
+    last_checked: Instant,
+    last_used: Instant,
+}
+
+// 缓存容量上限（bundle 路径数）与按条目 mtime 校验节流：
+// 只在访问已缓存条目时 stat，绝不做每帧全量扫描
+const MAX_CACHE_BUNDLES: usize = 512;
+const MTIME_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+static CACHE: OnceLock<Mutex<HashMap<String, BundleEntry>>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<HashMap<String, BundleEntry>> {
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// 取 Info.plist 与 bundle 目录中较新的修改时间作为条目指纹
+fn bundle_mtime(bundle_path: &str) -> Option<SystemTime> {
+    let dir = std::path::Path::new(bundle_path);
+    let info = std::fs::metadata(dir.join("Contents/Info.plist"))
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let dir = std::fs::metadata(dir).ok().and_then(|m| m.modified().ok());
+    match (info, dir) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn new_entry(bundle_path: &str, now: Instant) -> BundleEntry {
+    BundleEntry {
+        names: NameSlots { zh: None, en: None },
+        icons: IconSlots {
+            color: None,
+            mono: None,
+        },
+        mtime: bundle_mtime(bundle_path),
+        last_checked: now,
+        last_used: now,
+    }
+}
+
+// 插入新条目；超出容量时淘汰最久未使用的条目并释放其持有的 +1 NSImage
+fn insert_entry<'a>(
+    entries: &'a mut HashMap<String, BundleEntry>,
+    bundle_path: &str,
+    now: Instant,
+) -> &'a mut BundleEntry {
+    if !entries.contains_key(bundle_path) {
+        while entries.len() >= MAX_CACHE_BUNDLES {
+            let Some(lru) = entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(old) = entries.remove(&lru) {
+                old.icons.release();
+            }
+        }
+    }
+    let entry = entries
+        .entry(bundle_path.to_string())
+        .or_insert_with(|| new_entry(bundle_path, now));
+    entry.last_used = now;
+    entry
+}
+
+// 按条目节流校验 mtime：返回 true 表示 bundle 已变化，需清除该路径的名称/图标缓存
+fn refresh_if_stale(bundle_path: &str, entry: &mut BundleEntry, now: Instant) -> bool {
+    if now.saturating_duration_since(entry.last_checked) < MTIME_CHECK_INTERVAL {
+        return false;
+    }
+    entry.last_checked = now;
+    let current = bundle_mtime(bundle_path);
+    if current == entry.mtime {
+        return false;
+    }
+    entry.mtime = current;
+    true
+}
+
+fn check_entry_freshness(
+    entries: &mut HashMap<String, BundleEntry>,
+    bundle_path: &str,
+    now: Instant,
+) {
+    let stale = entries
+        .get_mut(bundle_path)
+        .is_some_and(|e| refresh_if_stale(bundle_path, e, now));
+    let removed = if stale {
+        entries.remove(bundle_path)
+    } else {
+        None
+    };
+    if let Some(old) = removed {
+        old.icons.release();
+    }
+}
 
 // 主线程每轮最多同步解析的冷名称/冷图标数，避免冷启动或切换语言/色调时在主线程连续读盘
 const MAX_SYNC_COLD: usize = 6;
@@ -175,25 +287,24 @@ fn cached_display_name(bundle_path: &str, lang: Lang) -> Option<String> {
     if bundle_path.is_empty() {
         return None;
     }
-    NAME_CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(bundle_path)
-        .and_then(|slots| slots.get(lang))
-        .cloned()
+    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    check_entry_freshness(&mut guard, bundle_path, now);
+    let entry = guard.get_mut(bundle_path)?;
+    entry.last_used = now;
+    entry.names.get(lang).cloned()
 }
 
 fn cached_icon(bundle_path: &str, style: IconStyle) -> Option<usize> {
     if bundle_path.is_empty() {
         return None;
     }
-    ICON_CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(bundle_path)
-        .and_then(|slots| slots.get(style))
+    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    check_entry_freshness(&mut guard, bundle_path, now);
+    let entry = guard.get_mut(bundle_path)?;
+    entry.last_used = now;
+    entry.icons.get(style)
 }
 
 // 中文模式优先返回 InfoPlist.strings 的本地化名；无本地化时回退英文名/bundle 名
@@ -212,14 +323,16 @@ fn display_name_uncapped(bundle_path: &str, lang: Lang, fallback: &str) -> Strin
     if bundle_path.is_empty() {
         return fallback.to_string();
     }
-    let cache = NAME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(name) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(bundle_path)
-        .and_then(|slots| slots.get(lang))
+    let now = Instant::now();
     {
-        return name.clone();
+        let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        check_entry_freshness(&mut guard, bundle_path, now);
+        if let Some(name) = guard.get_mut(bundle_path).and_then(|e| {
+            e.last_used = now;
+            e.names.get(lang)
+        }) {
+            return name.clone();
+        }
     }
     let name = localized_name(bundle_path, lang).unwrap_or_else(|| bundle_stem(bundle_path));
     let name = if name.is_empty() {
@@ -227,12 +340,13 @@ fn display_name_uncapped(bundle_path: &str, lang: Lang, fallback: &str) -> Strin
     } else {
         name
     };
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(bundle_path.to_string())
-        .or_insert_with(|| NameSlots { zh: None, en: None })
-        .set(lang, name.clone());
+    insert_entry(
+        &mut cache().lock().unwrap_or_else(|e| e.into_inner()),
+        bundle_path,
+        Instant::now(),
+    )
+    .names
+    .set(lang, name.clone());
     name
 }
 
@@ -252,14 +366,16 @@ fn icon_for_bundle_uncapped(bundle_path: &str, style: IconStyle) -> Option<Id> {
     if bundle_path.is_empty() {
         return None;
     }
-    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(p) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(bundle_path)
-        .and_then(|slots| slots.get(style))
+    let now = Instant::now();
     {
-        return Some(p as Id);
+        let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+        check_entry_freshness(&mut guard, bundle_path, now);
+        if let Some(p) = guard.get_mut(bundle_path).and_then(|e| {
+            e.last_used = now;
+            e.icons.get(style)
+        }) {
+            return Some(p as Id);
+        }
     }
     let _pool = AutoreleasePool::new();
     let ws = call0(class("NSWorkspace"), sel("sharedWorkspace"));
@@ -276,20 +392,15 @@ fn icon_for_bundle_uncapped(bundle_path: &str, style: IconStyle) -> Option<Id> {
         crate::layout::APP_ICON_SIZE,
         style == IconStyle::Mono,
     )?;
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    let slots = guard
-        .entry(bundle_path.to_string())
-        .or_insert_with(|| IconSlots {
-            color: None,
-            mono: None,
-        });
-    if let Some(existing) = slots.get(style) {
+    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = insert_entry(&mut guard, bundle_path, Instant::now());
+    if let Some(existing) = entry.icons.get(style) {
         // 后台预热与主线程并发解析同一 bundle：释放本次新建的 +1 图像，避免覆盖泄漏
         drop(guard);
         objc::release(image);
         return Some(existing as Id);
     }
-    slots.set(style, image as usize);
+    entry.icons.set(style, image as usize);
     drop(guard);
     Some(image)
 }
@@ -446,5 +557,81 @@ mod tests {
         assert!(!is_helper_bundle("/Applications/Google Chrome.app"));
         assert!(!is_helper_bundle("/usr/sbin/syslogd"));
         assert!(!is_helper_bundle(""));
+    }
+
+    #[test]
+    fn cache_evicts_lru_at_capacity() {
+        let mut entries = HashMap::new();
+        let start = Instant::now();
+        // 逐条递增 last_used 使淘汰顺序确定；测试条目不持有 NSImage，不触碰 AppKit
+        for i in 0..MAX_CACHE_BUNDLES + 8 {
+            let path = format!("/Applications/App{i}.app");
+            let entry = insert_entry(&mut entries, &path, start + Duration::from_millis(i as u64));
+            entry.names.set(Lang::En, format!("App{i}"));
+        }
+        assert_eq!(entries.len(), MAX_CACHE_BUNDLES);
+        assert!(!entries.contains_key("/Applications/App0.app"));
+        assert!(entries.contains_key("/Applications/App8.app"));
+        assert!(entries.contains_key(&format!("/Applications/App{}.app", MAX_CACHE_BUNDLES + 7)));
+
+        // 命中刷新 LRU 时间后，再插入新条目应淘汰当前最旧的条目
+        let keep = "/Applications/App8.app";
+        let now = start + Duration::from_secs(2);
+        insert_entry(&mut entries, keep, now);
+        insert_entry(
+            &mut entries,
+            "/Applications/Newer.app",
+            now + Duration::from_secs(1),
+        );
+        assert_eq!(entries.len(), MAX_CACHE_BUNDLES);
+        assert!(entries.contains_key(keep));
+        assert!(!entries.contains_key("/Applications/App9.app"));
+    }
+
+    #[test]
+    fn cache_invalidates_entry_when_bundle_mtime_changes() {
+        let root = std::env::temp_dir().join(format!("xmon-mtime-test-{}", std::process::id()));
+        let info = root.join("Contents/Info.plist");
+        std::fs::create_dir_all(info.parent().unwrap()).unwrap();
+        std::fs::write(&info, "old").unwrap();
+        let bundle = root.to_string_lossy().to_string();
+
+        let mut entries = HashMap::new();
+        let t0 = Instant::now();
+        let entry = insert_entry(&mut entries, &bundle, t0);
+        entry.names.set(Lang::En, "旧名称".to_string());
+        let old_mtime = entry.mtime;
+        assert!(old_mtime.is_some());
+
+        // 节流窗口内即使 mtime 变化也不做失效
+        let newer = std::fs::metadata(&info).unwrap().modified().unwrap() + Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&info)
+            .unwrap()
+            .set_modified(newer)
+            .unwrap();
+        check_entry_freshness(&mut entries, &bundle, t0 + Duration::from_secs(10));
+        assert_eq!(
+            entries[&bundle].names.get(Lang::En).map(String::as_str),
+            Some("旧名称")
+        );
+
+        // 超出节流间隔后检测到变化，清除该路径的名称/图标条目
+        let t1 = t0 + MTIME_CHECK_INTERVAL + Duration::from_secs(1);
+        check_entry_freshness(&mut entries, &bundle, t1);
+        assert!(!entries.contains_key(&bundle));
+
+        // 重建后记录新 mtime，60s 内不再重复 stat
+        let entry = insert_entry(&mut entries, &bundle, t1);
+        entry.names.set(Lang::En, "新名称".to_string());
+        assert_ne!(entry.mtime, old_mtime);
+        check_entry_freshness(&mut entries, &bundle, t1 + Duration::from_secs(5));
+        assert_eq!(
+            entries[&bundle].names.get(Lang::En).map(String::as_str),
+            Some("新名称")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

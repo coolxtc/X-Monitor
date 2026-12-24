@@ -49,8 +49,13 @@ typedef struct {
     uint64_t tx;
 } XmNetEntry;
 
+// 按 source 指针分桶的锁内哈希表：桶数组 + 链地址法，复用 XmSource.next 作桶内链，
+// 使 find/insert/remove 均摊 O(1)，避免每秒全量回调触发 O(S²) 线性扫描。
+#define XM_SOURCE_INIT_BUCKETS 64
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static XmSource *g_sources;
+static XmSource **g_sources;   // 桶数组，每个桶是一条 XmSource 单链
+static size_t g_sources_cap;   // 桶数量（2 的幂）
+static size_t g_sources_count; // 活跃 source 数
 static dispatch_queue_t g_queue;
 static bool g_started; // 启动中或已启动；失败时回滚为 false（但调用方不会重试）
 static bool g_active; // 仅菜单展开时驱动 source 更新，避免常驻唤醒
@@ -82,18 +87,25 @@ static void cleanup_failed_start(NStatManagerRef manager) {
         p_manager_destroy(manager);
     }
     pthread_mutex_lock(&g_lock);
-    XmSource *dead = g_sources;
+    XmSource **dead = g_sources;
+    size_t dead_cap = g_sources_cap;
     g_sources = NULL;
+    g_sources_cap = 0;
+    g_sources_count = 0;
     g_timer = NULL;
     g_timer_resumed = false;
     dispatch_queue_t queue = g_queue;
     g_queue = NULL;
     pthread_mutex_unlock(&g_lock);
-    while (dead) {
-        XmSource *next = dead->next;
-        free(dead);
-        dead = next;
+    for (size_t i = 0; i < dead_cap; i++) {
+        XmSource *s = dead[i];
+        while (s) {
+            XmSource *next = s->next;
+            free(s);
+            s = next;
+        }
     }
+    free(dead);
     if (queue) {
         dispatch_release(queue);
     }
@@ -124,8 +136,50 @@ static int32_t dict_pid(CFDictionaryRef dict, CFStringRef key) {
     return n;
 }
 
+// 指针哈希：丢弃对齐低位后用 64 位混合打散，取桶数组低位掩码
+static size_t ref_bucket(void *ref, size_t mask) {
+    uint64_t h = (uint64_t)(uintptr_t)ref >> 3;
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ull;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebull;
+    h ^= h >> 31;
+    return (size_t)h & mask;
+}
+
+// 首次分配桶数组，负载因子达 3/4 时 2 倍扩容并重哈希；失败时保持原表可用
+static bool ensure_buckets_locked(void) {
+    size_t cap = g_sources_cap ? g_sources_cap : XM_SOURCE_INIT_BUCKETS;
+    if (g_sources) {
+        if (g_sources_count * 4 < cap * 3) return true;
+        if (cap > SIZE_MAX / 2) return false;
+    }
+    size_t next_cap = g_sources ? cap * 2 : cap;
+    XmSource **next = (XmSource **)calloc(next_cap, sizeof(XmSource *));
+    if (!next) return false;
+    if (g_sources) {
+        size_t mask = next_cap - 1;
+        for (size_t i = 0; i < cap; i++) {
+            XmSource *s = g_sources[i];
+            while (s) {
+                XmSource *next_node = s->next;
+                size_t b = ref_bucket(s->ref, mask);
+                s->next = next[b];
+                next[b] = s;
+                s = next_node;
+            }
+        }
+    }
+    free(g_sources);
+    g_sources = next;
+    g_sources_cap = next_cap;
+    return true;
+}
+
 static XmSource *find_locked(void *ref) {
-    for (XmSource *s = g_sources; s; s = s->next) {
+    if (!g_sources) return NULL;
+    size_t b = ref_bucket(ref, g_sources_cap - 1);
+    for (XmSource *s = g_sources[b]; s; s = s->next) {
         if (s->ref == ref) return s;
     }
     return NULL;
@@ -134,12 +188,32 @@ static XmSource *find_locked(void *ref) {
 static XmSource *get_or_add_locked(void *ref) {
     XmSource *s = find_locked(ref);
     if (s) return s;
+    if (!ensure_buckets_locked()) return NULL;
     s = (XmSource *)calloc(1, sizeof(XmSource));
     if (!s) return NULL;
     s->ref = ref;
-    s->next = g_sources;
-    g_sources = s;
+    size_t b = ref_bucket(ref, g_sources_cap - 1);
+    s->next = g_sources[b];
+    g_sources[b] = s;
+    g_sources_count++;
     return s;
+}
+
+// 按 ref 摘除节点并释放；对应 removed block 的原链表删除语义
+static void remove_locked(void *ref) {
+    if (!g_sources) return;
+    size_t b = ref_bucket(ref, g_sources_cap - 1);
+    XmSource **link = &g_sources[b];
+    while (*link) {
+        if ((*link)->ref == ref) {
+            XmSource *dead = *link;
+            *link = dead->next;
+            free(dead);
+            g_sources_count--;
+            return;
+        }
+        link = &(*link)->next;
+    }
 }
 
 static void on_source_added(NStatSourceRef source) {
@@ -168,16 +242,7 @@ static void on_source_added(NStatSourceRef source) {
     });
     p_source_set_removed_block(source, ^(NStatSourceRef removed) {
         pthread_mutex_lock(&g_lock);
-        XmSource **link = &g_sources;
-        while (*link) {
-            if ((*link)->ref == (void *)removed) {
-                XmSource *dead = *link;
-                *link = dead->next;
-                free(dead);
-                break;
-            }
-            link = &(*link)->next;
-        }
+        remove_locked((void *)removed);
         pthread_mutex_unlock(&g_lock);
     });
     p_source_query_description(source);
@@ -295,7 +360,7 @@ void xm_netstat_set_active(bool active) {
 }
 
 // 当前所有活跃 source 按 pid 汇总后的累计字节；返回条目数。
-// 锁内仅线性拷贝各 source 的 (pid, rx, tx) 快照，锁外以开放寻址哈希按 pid 聚合，
+// 锁内仅遍历哈希表各桶拷贝 (pid, rx, tx) 快照，锁外以开放寻址哈希按 pid 聚合，
 // 消除锁内 O(S²) 线性扫描；保持「先到先得、max 上限」的返回条目语义不变。
 #define XM_SNAPSHOT_STACK 512
 int xm_netstat_snapshot(XmNetEntry *out, int max) {
@@ -304,22 +369,28 @@ int xm_netstat_snapshot(XmNetEntry *out, int max) {
     XmNetEntry *buf = stack_buf;
     size_t cap = XM_SNAPSHOT_STACK;
     size_t count = 0;
+    bool truncated = false;
     pthread_mutex_lock(&g_lock);
-    for (XmSource *s = g_sources; s; s = s->next) {
-        if (s->pid <= 0 || (s->rx == 0 && s->tx == 0)) continue;
-        if (count == cap) {
-            size_t next_cap = cap * 2;
-            XmNetEntry *grown = (XmNetEntry *)malloc(next_cap * sizeof(XmNetEntry));
-            if (!grown) break;
-            memcpy(grown, buf, count * sizeof(XmNetEntry));
-            if (buf != stack_buf) free(buf);
-            buf = grown;
-            cap = next_cap;
+    for (size_t b = 0; b < g_sources_cap && !truncated; b++) {
+        for (XmSource *s = g_sources[b]; s; s = s->next) {
+            if (s->pid <= 0 || (s->rx == 0 && s->tx == 0)) continue;
+            if (count == cap) {
+                size_t next_cap = cap * 2;
+                XmNetEntry *grown = (XmNetEntry *)malloc(next_cap * sizeof(XmNetEntry));
+                if (!grown) {
+                    truncated = true;
+                    break;
+                }
+                memcpy(grown, buf, count * sizeof(XmNetEntry));
+                if (buf != stack_buf) free(buf);
+                buf = grown;
+                cap = next_cap;
+            }
+            buf[count].pid = s->pid;
+            buf[count].rx = s->rx;
+            buf[count].tx = s->tx;
+            count++;
         }
-        buf[count].pid = s->pid;
-        buf[count].rx = s->rx;
-        buf[count].tx = s->tx;
-        count++;
     }
     pthread_mutex_unlock(&g_lock);
 
