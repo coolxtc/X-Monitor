@@ -23,6 +23,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-apple-darwin, aarch64-apple-darwin
+          components: clippy, rustfmt
+      - name: Checks
+        run: |
+          cargo fmt --check
+          cargo test
+          cargo clippy --all-targets -- -D warnings
+          cargo run --quiet -- --selftest
+          cargo run --quiet -- --dump > /dev/null
       - name: Build universal app and dmg
         run: ./build.sh --universal --dmg
       - name: Upload dmg to release
