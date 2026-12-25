@@ -2,7 +2,7 @@
 // 持久化到 NSUserDefaults。设置菜单内切换即时生效；外部 `defaults write` 需重启应用。
 
 use crate::i18n::Lang;
-use crate::layout::{SortDir, SortKey};
+use crate::layout::{SortDir, SortKey, ALL_DATA_COLUMNS};
 use crate::objc;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -88,9 +88,12 @@ pub struct Settings {
     pub alert_cooldown_min: u64, // 同类通知冷却分钟数（1..=1440，默认 15）
     pub alert_repeat_min: u64,   // 持续告警重发间隔分钟数（5..=1440，默认 30）
     pub leak_alert: bool,        // 内存泄漏观察哨（默认关闭）
+    pub hidden_columns: u8, // 隐藏列位掩码（5 位），bit i 对应 ALL_DATA_COLUMNS[i]，0 表示全部显示
 }
 
 static SETTINGS: OnceLock<Mutex<Settings>> = OnceLock::new();
+// --bench-ctl 仅覆盖进程内圆点呼吸开关，不写 NSUserDefaults，避免基准跑完改掉用户配置
+static BENCH_DOT_BREATH: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
 
 // 轮播间隔的解析边界、默认与钳制策略共用同一组常量，防止外部配置与菜单勾选脱节
 const ROTATE_SECS_MIN: u8 = 5;
@@ -122,6 +125,97 @@ fn parse_range<T: PartialOrd + std::str::FromStr>(
         },
         None => default,
     }
+}
+
+// 隐藏列位掩码（5 位）：至少保留 1 列可见；全隐藏的非法持久化值回退为 0
+const ALL_HIDDEN_MASK: u8 = (1u8 << ALL_DATA_COLUMNS.len()) - 1;
+
+fn column_bit(key: SortKey) -> Option<u8> {
+    ALL_DATA_COLUMNS
+        .iter()
+        .position(|&k| k == key)
+        .map(|i| 1u8 << i)
+}
+
+fn parse_hidden_columns(raw: Option<&str>) -> u8 {
+    let mut mask = 0u8;
+    if let Some(s) = raw {
+        for name in s.split(',') {
+            if let Some(bit) = SortKey::from_name(name.trim()).and_then(column_bit) {
+                mask |= bit;
+            }
+        }
+    }
+    if mask == ALL_HIDDEN_MASK {
+        0
+    } else {
+        mask
+    }
+}
+
+fn hidden_columns_string(mask: u8) -> String {
+    ALL_DATA_COLUMNS
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| mask & (1u8 << *i) != 0)
+        .map(|(_, &k)| k.as_name())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+// 纯切换：至少保留 1 列可见，若切换后全隐藏则拒绝该次切换
+fn toggle_hidden_bits(mask: u8, key: SortKey) -> u8 {
+    match column_bit(key) {
+        Some(bit) => {
+            let next = mask ^ bit;
+            if next == ALL_HIDDEN_MASK {
+                mask
+            } else {
+                next
+            }
+        }
+        None => mask,
+    }
+}
+
+pub fn hidden_column_keys(s: Settings) -> Vec<SortKey> {
+    ALL_DATA_COLUMNS
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| s.hidden_columns & (1u8 << *i) != 0)
+        .map(|(_, &k)| k)
+        .collect()
+}
+
+pub fn is_column_hidden(s: Settings, key: SortKey) -> bool {
+    column_bit(key).is_some_and(|bit| s.hidden_columns & bit != 0)
+}
+
+// 纯推导：当前排序列被隐藏时切到首个可见列（新列默认降序），否则保持原排序偏好
+fn sort_pref_for_visible_columns(cur: SortPref, s: Settings) -> SortPref {
+    if is_column_hidden(s, cur.key) {
+        match ALL_DATA_COLUMNS
+            .iter()
+            .copied()
+            .find(|&k| !is_column_hidden(s, k))
+        {
+            Some(first) => next_sort_pref(cur, first),
+            None => cur,
+        }
+    } else {
+        cur
+    }
+}
+
+pub fn toggle_hidden_column(key: SortKey) -> Settings {
+    let s = update(|s| s.hidden_columns = toggle_hidden_bits(s.hidden_columns, key));
+    let cur = sort_pref();
+    let next = sort_pref_for_visible_columns(cur, s);
+    // 排序键被隐藏时同步切换并持久化，避免列表仍按不可见列排序、表头却无箭头
+    if next.key != cur.key {
+        click_header(next.key);
+    }
+    s
 }
 
 // 纯解析：缺省显示全部看板、界面英文（可在设置中切换为简体中文）、
@@ -182,6 +276,7 @@ fn parse_settings(get: &dyn Fn(&str) -> Option<String>) -> Settings {
         ),
         leak_alert: parse_bool(get("XMonLeakAlert").as_deref(), false),
         dot_breath: parse_bool(get("XMonDotBreath").as_deref(), true),
+        hidden_columns: parse_hidden_columns(get("XMonHiddenColumns").as_deref()),
     }
 }
 
@@ -190,7 +285,24 @@ fn load() -> Settings {
 }
 
 pub fn settings() -> Settings {
-    *SETTINGS.get_or_init(|| Mutex::new(load())).lock().unwrap()
+    let mut s = *SETTINGS.get_or_init(|| Mutex::new(load())).lock().unwrap();
+    if let Some(v) = *BENCH_DOT_BREATH
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap()
+    {
+        s.dot_breath = v;
+    }
+    s
+}
+
+// 仅 --bench 模式调用；返回上一次覆盖值，不触碰 NSUserDefaults
+pub(crate) fn set_bench_dot_breath(v: Option<bool>) -> Option<bool> {
+    let cell = BENCH_DOT_BREATH.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap();
+    let prev = *guard;
+    *guard = v;
+    prev
 }
 
 fn update(f: impl FnOnce(&mut Settings)) -> Settings {
@@ -254,6 +366,12 @@ fn update(f: impl FnOnce(&mut Settings)) -> Settings {
     }
     if s.dot_breath != before.dot_breath {
         objc::defaults_set_string("XMonDotBreath", if s.dot_breath { "1" } else { "0" });
+    }
+    if s.hidden_columns != before.hidden_columns {
+        objc::defaults_set_string(
+            "XMonHiddenColumns",
+            &hidden_columns_string(s.hidden_columns),
+        );
     }
     s
 }
@@ -457,6 +575,8 @@ mod tests {
         assert_eq!(s.alert_for_secs, 10);
         assert_eq!(s.alert_cooldown_min, 15);
         assert_eq!(s.alert_repeat_min, 30);
+        assert_eq!(s.hidden_columns, 0);
+        assert!(hidden_column_keys(s).is_empty());
     }
 
     #[test]
@@ -478,6 +598,7 @@ mod tests {
             ("XMonAlertForSecs", "20"),
             ("XMonAlertCooldownMin", "30"),
             ("XMonAlertRepeatMin", "45"),
+            ("XMonHiddenColumns", "mem,net"),
         ]);
         assert!(!s.show_battery);
         assert!(!s.show_storage);
@@ -495,6 +616,11 @@ mod tests {
         assert_eq!(s.alert_for_secs, 20);
         assert_eq!(s.alert_cooldown_min, 30);
         assert_eq!(s.alert_repeat_min, 45);
+        assert_eq!(s.hidden_columns, (1 << 1) | (1 << 3));
+        assert_eq!(hidden_column_keys(s), vec![SortKey::Mem, SortKey::Net]);
+        assert!(is_column_hidden(s, SortKey::Mem));
+        assert!(is_column_hidden(s, SortKey::Net));
+        assert!(!is_column_hidden(s, SortKey::Cpu));
     }
 
     #[test]
@@ -511,6 +637,7 @@ mod tests {
             ("XMonAlertForSecs", "1"),
             ("XMonAlertCooldownMin", "0"),
             ("XMonAlertRepeatMin", "9999"),
+            ("XMonHiddenColumns", "unknown,999,"),
         ]);
         assert!(s.show_battery);
         assert!(s.show_storage);
@@ -527,6 +654,7 @@ mod tests {
         assert_eq!(s.alert_for_secs, 10);
         assert_eq!(s.alert_cooldown_min, 15);
         assert_eq!(s.alert_repeat_min, 30);
+        assert_eq!(s.hidden_columns, 0);
     }
 
     #[test]
@@ -736,5 +864,100 @@ mod tests {
         assert_eq!(bounds.for_duration, Duration::from_secs(300));
         assert_eq!(bounds.cooldown, Duration::from_secs(1440 * 60));
         assert_eq!(bounds.repeat, Duration::from_secs(1440 * 60));
+    }
+
+    #[test]
+    fn hidden_columns_parse_ignores_unknown_and_keeps_one_visible() {
+        assert_eq!(parse_hidden_columns(None), 0);
+        assert_eq!(parse_hidden_columns(Some("")), 0);
+        assert_eq!(parse_hidden_columns(Some(" , , ")), 0);
+        // 旧配置残留的已废弃列名应被忽略（bit0=Cpu, bit3=Net）
+        assert_eq!(parse_hidden_columns(Some("gpu")), 0, "旧 gpu 列忽略");
+        assert_eq!(
+            parse_hidden_columns(Some("cpu, gpu ,bogus,net")),
+            0b01001,
+            "旧配置残留的已废弃列名应被忽略"
+        );
+        assert_eq!(parse_hidden_columns(Some("disk,cpu,cpu")), 0b10001);
+        // 5 位掩码下隐藏 4 列仍保留 1 列可见
+        assert_eq!(parse_hidden_columns(Some("cpu,mem,count,net")), 0b01111);
+        let keep_one = parse(&[("XMonHiddenColumns", "cpu,mem,count,net")]);
+        assert_eq!(
+            crate::layout::visible_data_columns(&hidden_column_keys(keep_one)),
+            vec![SortKey::Disk],
+            "至少保留 1 列可见"
+        );
+        // 全隐藏的非法持久化值回退为全部显示
+        assert_eq!(parse_hidden_columns(Some("cpu,mem,count,net,disk")), 0);
+    }
+
+    #[test]
+    fn hidden_columns_mask_roundtrip_for_persistence() {
+        for mask in 0..ALL_HIDDEN_MASK {
+            let s = parse(&[("XMonHiddenColumns", &hidden_columns_string(mask))]);
+            assert_eq!(s.hidden_columns, mask, "mask {mask}");
+            let expected: Vec<SortKey> = ALL_DATA_COLUMNS
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1u8 << *i) != 0)
+                .map(|(_, &k)| k)
+                .collect();
+            assert_eq!(hidden_column_keys(s), expected);
+            for (i, &key) in ALL_DATA_COLUMNS.iter().enumerate() {
+                assert_eq!(is_column_hidden(s, key), mask & (1u8 << i) != 0);
+            }
+        }
+    }
+
+    #[test]
+    fn toggle_hidden_bits_keeps_at_least_one_visible() {
+        let mut mask = 0u8;
+        for &key in &ALL_DATA_COLUMNS[..ALL_DATA_COLUMNS.len() - 1] {
+            mask = toggle_hidden_bits(mask, key);
+            let s = Settings {
+                hidden_columns: mask,
+                ..parse(&[])
+            };
+            assert!(is_column_hidden(s, key));
+        }
+        // 再隐藏最后一列会被拒绝并保持原掩码
+        let last = ALL_DATA_COLUMNS[ALL_DATA_COLUMNS.len() - 1];
+        assert_eq!(toggle_hidden_bits(mask, last), mask);
+        // 再次切换可取消隐藏（bit1=Mem）
+        assert_eq!(toggle_hidden_bits(mask, SortKey::Mem), mask ^ (1 << 1));
+    }
+
+    #[test]
+    fn hiding_current_sort_key_switches_to_first_visible_column() {
+        // 纯函数推导，不触碰全局 SORT 与 NSUserDefaults
+        let cur = SortPref {
+            key: SortKey::Cpu,
+            dir: SortDir::Asc,
+        };
+        let s = parse(&[("XMonHiddenColumns", "cpu")]);
+        let next = sort_pref_for_visible_columns(cur, s);
+        assert_eq!((next.key, next.dir), (SortKey::Mem, SortDir::Desc));
+        let s = parse(&[("XMonHiddenColumns", "cpu,mem,count")]);
+        let next = sort_pref_for_visible_columns(cur, s);
+        assert_eq!((next.key, next.dir), (SortKey::Net, SortDir::Desc));
+        // 隐藏当前磁盘排序列时回退到首个可见列 Cpu
+        let cur = SortPref {
+            key: SortKey::Disk,
+            dir: SortDir::Desc,
+        };
+        let s = parse(&[("XMonHiddenColumns", "disk")]);
+        let next = sort_pref_for_visible_columns(cur, s);
+        assert_eq!((next.key, next.dir), (SortKey::Cpu, SortDir::Desc));
+    }
+
+    #[test]
+    fn hiding_other_column_keeps_sort_pref_unchanged() {
+        let cur = SortPref {
+            key: SortKey::Cpu,
+            dir: SortDir::Asc,
+        };
+        let s = parse(&[("XMonHiddenColumns", "net,disk")]);
+        let next = sort_pref_for_visible_columns(cur, s);
+        assert_eq!((next.key, next.dir), (cur.key, cur.dir));
     }
 }

@@ -32,7 +32,7 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=CoreGraphics");
 
     // 编译 NetworkStatistics / UserNotifications（C + blocks）与图标预处理（ObjC）shim，
-    // 打进同一个静态库链接进二进制（链接行保持不变）
+    // 打进同一个静态库链接进二进制（链接行其余部分保持不变）
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR missing");
     let netstat_obj = compile_shim(&out_dir, "netstat_shim", "c");
     let notify_obj = compile_shim(&out_dir, "notify_shim", "c");

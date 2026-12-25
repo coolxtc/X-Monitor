@@ -28,8 +28,189 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::os::raw::c_ulong;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+// 自身开销基准（--bench）：getrusage(RUSAGE_SELF) 取进程自身 CPU 时间，
+// 不含 WindowServer 等外部进程；配对实验采集 WindowServer 由 scripts/bench.py 完成。
+extern "C" {
+    fn getrusage(who: i32, rusage: *mut c_void) -> i32;
+    fn getpid() -> i32;
+}
+
+const RUSAGE_SELF: i32 = 0;
+
+// macOS LP64 下 struct rusage 为 144B；分配 256B 缓冲避免 C 写入越界，
+// 只解析开头的 ru_utime / ru_stime 两个 timeval（各 tv_sec + tv_usec，i64）。
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct BenchTimeVal {
+    tv_sec: i64,
+    tv_usec: i64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct BenchRusageHead {
+    utime: BenchTimeVal,
+    stime: BenchTimeVal,
+}
+
+fn self_cpu_ns() -> u64 {
+    let mut buf = [0u64; 32];
+    let ret = unsafe { getrusage(RUSAGE_SELF, buf.as_mut_ptr() as *mut c_void) };
+    if ret != 0 {
+        return 0;
+    }
+    // SAFETY: buf 256B ≥ sizeof(struct rusage)，前 32B 为两个 timeval
+    let head = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const BenchRusageHead) };
+    let tv =
+        |t: BenchTimeVal| t.tv_sec.max(0) as u64 * 1_000_000_000 + t.tv_usec.max(0) as u64 * 1_000;
+    tv(head.utime) + tv(head.stime)
+}
+
+fn self_footprint_bytes() -> u64 {
+    let mut info = sampler::RusageInfoV3::default();
+    let ret = unsafe {
+        sampler::proc_pid_rusage(
+            getpid(),
+            sampler::RUSAGE_INFO_V3,
+            &mut info as *mut _ as *mut c_void,
+        )
+    };
+    if ret == 0 {
+        info.ri_phys_footprint
+    } else {
+        0
+    }
+}
+
+// 三段互斥计时（sample / menu / status），正常模式仅一次 relaxed 分支
+static BENCH_ENABLED: AtomicBool = AtomicBool::new(false);
+static BENCH_CTL_PATH: OnceLock<String> = OnceLock::new();
+static BENCH_CTL_LAST: AtomicI32 = AtomicI32::new(-1);
+static BENCH_APPLIED: AtomicI32 = AtomicI32::new(-1);
+static BENCH_CTL_TIMEOUT: AtomicBool = AtomicBool::new(false);
+static BENCH_CTL_SEQ: AtomicU64 = AtomicU64::new(0);
+static BENCH_SECS: OnceLock<f64> = OnceLock::new();
+
+#[derive(Default)]
+struct BenchCounters {
+    sample_ns: u64,
+    menu_ns: u64,
+    status_ns: u64,
+    ticks: u64,
+    menu_ticks: u64,
+    status_ticks: u64,
+    max_sample_ns: u64,
+    footprint_sum: u64,
+    footprint_max: u64,
+    footprint_samples: u64,
+    seg_prev_wall: Option<Instant>,
+    seg_prev_cpu_ns: u64,
+    seg_prev_sample_ns: u64,
+    seg_prev_menu_ns: u64,
+    seg_prev_status_ns: u64,
+}
+
+// 每个定时 tick 输出一行增量，供 scripts/bench.py 在同一进程内做 A/B 交替配对。
+// flag 为本区间生效的 ctl 状态，breath 为实际下发给圆点图层的状态，供交叉断言。
+fn emit_bench_tick(state: &mut AppState) {
+    let now = Instant::now();
+    let cpu_ns = self_cpu_ns();
+    let start = BENCH_START_WALL.get().copied().unwrap_or(now);
+    let t_s = now.duration_since(start).as_secs_f64();
+    let b = &mut state.bench;
+    let (seg_s, seg_cpu_pct) = match b.seg_prev_wall {
+        Some(prev) => {
+            let wall_ns = now.duration_since(prev).as_nanos().max(1) as f64;
+            let cpu = cpu_ns.saturating_sub(b.seg_prev_cpu_ns) as f64;
+            (wall_ns / 1e9, cpu / wall_ns * 100.0)
+        }
+        None => (t_s, 0.0),
+    };
+    let d = |cur: u64, prev: u64| cur.saturating_sub(prev);
+    let sample_ns = d(b.sample_ns, b.seg_prev_sample_ns);
+    let menu_ns = d(b.menu_ns, b.seg_prev_menu_ns);
+    let status_ns = d(b.status_ns, b.seg_prev_status_ns);
+    b.seg_prev_wall = Some(now);
+    b.seg_prev_cpu_ns = cpu_ns;
+    b.seg_prev_sample_ns = b.sample_ns;
+    b.seg_prev_menu_ns = b.menu_ns;
+    b.seg_prev_status_ns = b.status_ns;
+    println!(
+        "BENCH_TICK_JSON {{\"t_s\":{:.6},\"seg_s\":{:.6},\"seg_cpu_core_pct\":{:.6},\"flag\":{},\"breath\":{},\"ctl_timeout\":{},\"sample_ns\":{},\"menu_ns\":{},\"status_ns\":{},\"ticks\":{}}}",
+        t_s,
+        seg_s,
+        seg_cpu_pct,
+        BENCH_CTL_LAST.load(Ordering::Relaxed),
+        BENCH_APPLIED.load(Ordering::Relaxed),
+        BENCH_CTL_TIMEOUT.load(Ordering::Relaxed) as u8,
+        sample_ns,
+        menu_ns,
+        status_ns,
+        b.ticks,
+    );
+}
+
+// 每 tick 末尾读一次控制文件（首行递增序号、次行 0/1），按序号握手等待 Python 写完，
+// 再立即按当前 period 调 update_breath，使 c_k 在 t_k 生效并作用于区间 I_{k+1}=(t_k,t_{k+1}]。
+// tick() 末尾先 emit（刚结束区间 I_k 的 flag=breath=c_{k-1}），再 apply_bench_ctl，
+// 因此行 k+1 打印的 flag 与 I_{k+1} 实际动画状态严格一致。不写 NSUserDefaults。
+fn apply_bench_ctl(period: f64) {
+    BENCH_CTL_TIMEOUT.store(false, Ordering::Release);
+    let Some(path) = BENCH_CTL_PATH.get() else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let mut lines = text.lines();
+            let seq = lines
+                .next()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if seq > BENCH_CTL_SEQ.load(Ordering::Acquire) {
+                let flag = lines.next().and_then(|s| match s.trim() {
+                    "0" => Some(false),
+                    "1" => Some(true),
+                    _ => None,
+                });
+                if let Some(flag) = flag {
+                    BENCH_CTL_SEQ.store(seq, Ordering::Release);
+                    let want = if flag { 1 } else { 0 };
+                    if BENCH_CTL_LAST.swap(want, Ordering::AcqRel) != want {
+                        config::set_bench_dot_breath(Some(flag));
+                        objc::update_breath(period, flag);
+                    }
+                    // 每次握手都读回真实 CALayer 态，避免重复帧漏记外部改动后的 applied 值
+                    BENCH_APPLIED.store(
+                        if objc::breath_animation_active() {
+                            1
+                        } else {
+                            0
+                        },
+                        Ordering::Release,
+                    );
+                    BENCH_CTL_TIMEOUT.store(false, Ordering::Release);
+                    return;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            BENCH_CTL_TIMEOUT.store(true, Ordering::Release);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn bench_opt<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == key)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
 
 type CFRunLoopRef = *mut c_void;
 type CFRunLoopTimerRef = *mut c_void;
@@ -62,9 +243,19 @@ extern "C" {
 
 // 统一一次性 timer 创建/添加/失败回滚模板；调用方各自维护去重标志与 mode 语义
 unsafe fn schedule_once_timer(callback: TimerCallback, mode: CFStringRef) -> bool {
+    schedule_after_timer(callback, 0.0, mode)
+}
+
+// 带延时的单次 timer：fire_date = 当前 CFAbsoluteTime + delay_secs，
+// 沿用 schedule_once_timer 的 CFRelease 回收模式（由各自回调释放）
+pub(crate) unsafe fn schedule_after_timer(
+    callback: TimerCallback,
+    delay_secs: f64,
+    mode: CFStringRef,
+) -> bool {
     let timer = CFRunLoopTimerCreate(
         std::ptr::null(),
-        CFAbsoluteTimeGetCurrent(),
+        CFAbsoluteTimeGetCurrent() + delay_secs,
         0.0,
         0,
         0,
@@ -100,11 +291,108 @@ struct AppState {
     alert: alert::AlertState, // 高负载通知状态机（默认关闭，连续超限才通知）
     leak: leak::LeakWatch, // 内存泄漏观察哨（默认关闭，纯内存窗口）
     last_sample_at: Instant, // 上次采样时刻，用于点开菜单时判断是否需要补采
+    bench: BenchCounters,  // --bench 三段计时与内存足迹，正常模式零开销
+    burst_ticks_left: u8,  // 突发窗口剩余 1s 全量采样拍数
+    burst_cooldown_until: Instant, // 突发触发冷却
+    last_watch_cpu: f64,   // 上一监听拍的整机 CPU%
+    last_firing: bool,     // 上一拍是否已有 Firing 嫌疑
+    burst_window: Option<BurstWindow>, // 仅保留最近 1 个突发窗口（不落盘）
+}
+
+// 突发窗口内 CPU 峰值归属，窗口结束后 6s 内借 Row::LagVerdict 显示
+const BURST_TICKS: u8 = 6;
+const BURST_COOLDOWN_SECS: u64 = 60;
+const BURST_AFTERMATH_SECS: u64 = 6;
+
+struct BurstWindow {
+    started_at: Instant,
+    ended_at: Option<Instant>,
+    cpu_peak: Option<(String, f64)>,
+}
+
+impl BurstWindow {
+    fn new() -> Self {
+        Self {
+            started_at: Instant::now(),
+            ended_at: None,
+            cpu_peak: None,
+        }
+    }
+
+    fn record(&mut self, snap: &sampler::Snapshot) {
+        let cmp_f64 = |x: f64, y: f64| x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal);
+        if let Some(a) = snap.apps.iter().max_by(|x, y| cmp_f64(x.cpu, y.cpu)) {
+            record_peak(&mut self.cpu_peak, a.display_or_name(), a.cpu);
+        }
+    }
+
+    fn verdict(&self, now: Instant, lang: i18n::Lang) -> Option<(String, String)> {
+        let ended = self.ended_at?;
+        if now.saturating_duration_since(ended) >= Duration::from_secs(BURST_AFTERMATH_SECS) {
+            return None;
+        }
+        let (name, cpu) = self.cpu_peak.as_ref()?;
+        let secs = ended.duration_since(self.started_at).as_secs().max(1);
+        let budget = crate::layout::data_end();
+        let font = crate::menu::FONT_SIZE;
+        // 先填固定数值量出骨架宽度，余额全给应用名并按实测宽度截断，
+        // 保证尾部 CPU 峰值括号与进程身份都不丢
+        let fit = |template: &str, app: &str| {
+            let base = template
+                .replace("{s}", &secs.to_string())
+                .replace("{cpu}", &format!("{cpu:.0}"));
+            let skeleton = base.replace("{app}", "");
+            // 留 8pt 余量：AppKit 对长串混排的测量与逐段相加存在约 4pt 累积误差
+            let rem = (budget - crate::objc::menu_text_width(&skeleton, font) - 8.0).max(0.0);
+            base.replace("{app}", &crate::objc::truncate_menu_text(app, rem, font))
+        };
+        let text = fit(tr(lang, Msg::BurstVerdict), name);
+        let tooltip = tr(lang, Msg::BurstVerdictTooltip).replace("{s}", &secs.to_string());
+        Some((text, tooltip))
+    }
+}
+
+fn record_peak(peak: &mut Option<(String, f64)>, name: &str, value: f64) {
+    if value > peak.as_ref().map_or(0.0, |p| p.1) {
+        *peak = Some((name.to_string(), value));
+    }
+}
+
+// 突发触发判定输入（纯函数便于单测）
+struct BurstSignal {
+    u: f64,
+    prev: f64,
+    firing: bool,
+    last_firing: bool,
+    mem_pressure: u64,
+    now: Instant,
+    cooldown_until: Instant,
+    ticks_left: u8,
+}
+
+// 突发触发判定：整机 CPU 突增越阈，或新出现 Firing 且系统压力条件成立（CPU ≥35% 或内存压力 ≥2）
+fn should_start_burst(s: &BurstSignal) -> bool {
+    if s.ticks_left > 0 || s.now < s.cooldown_until {
+        return false;
+    }
+    let pressured = s.firing && (s.u >= 35.0 || s.mem_pressure >= 2);
+    (s.u >= 35.0 && s.u - s.prev >= 20.0) || (s.firing && !s.last_firing && pressured)
+}
+
+// 监听拍纯判定：卡顿分析关闭时仍返回本拍 CPU% 作为新基线，但不产生突发信号
+fn watch_burst_decision(show_lag_analysis: bool, s: &BurstSignal) -> (bool, f64) {
+    if !show_lag_analysis {
+        return (false, s.u);
+    }
+    (should_start_burst(s), s.u)
 }
 
 // 所有访问都发生在主线程（timer 回调、菜单点击/展开回调、main 初始化）
 thread_local! {
     static STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
+    // 1s 轻量监听 timer 专用 HostCpu：绝不能复用 Aggregator.host_cpu，
+    // 否则会改掉主采样 tick 的 prev，扭曲 sys_cpu
+    static WATCH_CPU: RefCell<sysload::HostCpu> = RefCell::new(sysload::HostCpu::new());
 }
 
 // 设置变更后的菜单重建是否已排队（主线程与后台回调共享，同一次 runloop 内多次触发只重建一次）
@@ -177,8 +465,11 @@ unsafe extern "C" fn apply_menu_events_callback(timer: CFRunLoopTimerRef, _info:
                 netinfo::set_active(true);
                 battery::set_active(config::settings().show_battery);
                 refresh_on_menu_open(state);
-                // 网络速率在展开约 1.2s 后出首帧，提前一次 tick 补齐菜单显示
-                schedule_next_fire(state, 1.2);
+                // 网络速率在展开约 1.2s 后出首帧，提前一次 tick 补齐菜单显示；
+                // 突发窗口期间不得覆盖 1s 节奏
+                if state.burst_ticks_left == 0 {
+                    schedule_next_fire(state, 1.2);
+                }
             }
         }
     });
@@ -224,6 +515,7 @@ fn refresh_on_menu_open(state: &mut AppState) {
 // 执行一轮采样，刷新状态栏标题与菜单（仅展开时），返回整机 CPU%（0..100）用于降频判断
 fn tick(state: &mut AppState) -> f64 {
     appmeta::begin_frame();
+    let bench = BENCH_ENABLED.load(Ordering::Relaxed);
     let now = Instant::now();
     state.last_sample_at = now;
     // 仅菜单未展开时推进轮播：读菜单时文字不再在余光里翻动；
@@ -235,7 +527,24 @@ fn tick(state: &mut AppState) -> f64 {
             .advance_rotation(now, Duration::from_secs(rotate_secs as u64));
     }
     let item = state.status_item as *mut c_void;
+    let sample_at = if bench { Some(Instant::now()) } else { None };
     let mut snap = state.agg.sample();
+    if let Some(t) = sample_at {
+        let ns = t.elapsed().as_nanos() as u64;
+        state.bench.sample_ns += ns;
+        state.bench.max_sample_ns = state.bench.max_sample_ns.max(ns);
+        state.bench.ticks += 1;
+    }
+    if state.burst_ticks_left > 0 {
+        if let Some(bw) = state.burst_window.as_mut() {
+            bw.record(&snap);
+        }
+    }
+    // 突发窗口结束后 6s 内借 Row::LagVerdict 显示事后归因，随后恢复实时结论
+    snap.verdict_override = state
+        .burst_window
+        .as_ref()
+        .and_then(|bw| bw.verdict(Instant::now(), snap.settings.lang));
     // 仅在详情子菜单展开时冻结行序；无子菜单时按当前排序实时同步
     if state.submenu_open > 0 {
         if let Some(order) = &state.frozen_order {
@@ -245,11 +554,15 @@ fn tick(state: &mut AppState) -> f64 {
     let (title, font_size) = snap.title_size();
     let width = snap.status_width();
     let tooltip = snap.tooltip_text();
+    let menu_at = if bench { Some(Instant::now()) } else { None };
     if !state.menu_builder.has_menu() {
         let menu = state.menu_builder.build(&snap);
         call1(item, sel("setMenu:"), menu);
         objc::release(menu);
         state.menu_has_data = snap.has_cpu;
+        if bench {
+            state.bench.menu_ticks += 1;
+        }
     } else if state.menu_open || !state.menu_has_data {
         // 菜单关闭时跳过重建：省掉每轮约 40 个富文本标题与子菜单同步；
         // 例外：首轮基线无 CPU 数据（全 0、无序），有数据的首轮补刷新一次
@@ -257,6 +570,12 @@ fn tick(state: &mut AppState) -> f64 {
         let allow_rebuild = state.submenu_open == 0;
         state.menu_builder.update(&snap, allow_rebuild);
         state.menu_has_data = snap.has_cpu;
+        if bench {
+            state.bench.menu_ticks += 1;
+        }
+    }
+    if let Some(t) = menu_at {
+        state.bench.menu_ns += t.elapsed().as_nanos() as u64;
     }
     let sys_cpu = snap.sys_cpu;
     let has_cpu = snap.has_cpu;
@@ -340,6 +659,7 @@ fn tick(state: &mut AppState) -> f64 {
     // 缓存本次采样：点击表头排序时用它立即重排刷新
     state.last_snap = Some(snap);
 
+    let status_at = if bench { Some(Instant::now()) } else { None };
     apply_status(
         state,
         &title,
@@ -349,6 +669,14 @@ fn tick(state: &mut AppState) -> f64 {
         sys_cpu,
         settings.dot_breath,
     );
+    if let Some(t) = status_at {
+        state.bench.status_ns += t.elapsed().as_nanos() as u64;
+        state.bench.status_ticks += 1;
+        let fp = self_footprint_bytes();
+        state.bench.footprint_sum += fp;
+        state.bench.footprint_max = state.bench.footprint_max.max(fp);
+        state.bench.footprint_samples += 1;
+    }
 
     for (kind, body) in alert_bodies {
         let _ = notify::send(kind.tag(), "X-Monitor", &body);
@@ -362,6 +690,11 @@ fn tick(state: &mut AppState) -> f64 {
             .replace("{to}", &sampler::human_mem(ev.to_kb))
             .replace("{app}", &ev.app);
         let _ = notify::send("leak", "X-Monitor", &body);
+    }
+    // --bench：先输出刚结束区间的 CPU% 与「该区间生效的 flag」，再为下一区间读控制文件
+    if bench {
+        emit_bench_tick(state);
+        apply_bench_ctl(sysload::breath_period(sys_cpu));
     }
     sys_cpu
 }
@@ -462,8 +795,11 @@ fn apply_settings() {
             settings.dot_breath,
         );
         state.menu_has_data = has_cpu;
-        // 设置变更后短延迟补采一帧，让新增/切换的数据源（合计、卡顿、语言等）尽快对齐
-        schedule_next_fire(state, 1.0);
+        // 设置变更后短延迟补采一帧，让新增/切换的数据源（合计、卡顿、语言等）尽快对齐；
+        // 突发窗口期间不得覆盖 1s 节奏
+        if state.burst_ticks_left == 0 {
+            schedule_next_fire(state, 1.0);
+        }
         if state.menu_lang != settings.lang {
             state.menu_lang = settings.lang;
             objc::setup_main_menu(tr(settings.lang, Msg::QuitSelf));
@@ -576,6 +912,21 @@ pub(crate) fn verify_quit_target(pid: i32, expected_name: &str) -> bool {
     })
 }
 
+// 实时路径核对：用可执行文件路径所属 .app bundle 名验证目标身份，避免 PID 复用误杀
+fn quit_path_matches(path: &str, expected_name: &str) -> bool {
+    if path.is_empty() || expected_name.is_empty() {
+        return false;
+    }
+    Aggregator::bundle_from_path(path)
+        .is_some_and(|bundle| crate::appmeta::bundle_stem(bundle) == expected_name)
+}
+
+// 缓存快照 + 实时路径双重核对，供发信号前使用
+fn verify_quit_target_live(pid: i32, expected_name: &str) -> bool {
+    verify_quit_target(pid, expected_name)
+        && quit_path_matches(&crate::procinfo::read_path(pid), expected_name)
+}
+
 struct QuitRequest {
     id: u64,
     pid: i32,
@@ -609,7 +960,7 @@ fn schedule_quit_timer() -> bool {
 
 // 退出/强制退出：先核对身份并入队，再延迟到菜单 tracking 结束后按序发信号。
 pub fn schedule_quit(pid: i32, expected_name: String, sig: i32) {
-    if !verify_quit_target(pid, &expected_name) {
+    if !verify_quit_target_live(pid, &expected_name) {
         return;
     }
     let id = NEXT_QUIT_ID.fetch_add(1, Ordering::Relaxed);
@@ -637,7 +988,7 @@ unsafe extern "C" fn quit_callback(timer: CFRunLoopTimerRef, _info: *mut c_void)
     };
     // 菜单关闭到 timer 触发之间可能 PID 复用，发信号前再核对一次
     if let Some(req) = req {
-        if verify_quit_target(req.pid, &req.expected_name) {
+        if verify_quit_target_live(req.pid, &req.expected_name) {
             kill(req.pid, req.sig);
         }
     }
@@ -670,7 +1021,27 @@ fn idle_interval_secs(idle_ticks: u32) -> f64 {
     }
 }
 
+// 突发窗口结束后 6s 内需至少有一拍重算 verdict_override 以恢复实时主嫌疑人；
+// 若此时已进入 10s 空闲档，把下次触发钳到事后结论剩余时长
+fn next_burst_interval(interval: f64, ended_at: Option<Instant>, now: Instant) -> f64 {
+    let Some(ended) = ended_at else {
+        return interval;
+    };
+    let rem = (ended + Duration::from_secs(BURST_AFTERMATH_SECS))
+        .saturating_duration_since(now)
+        .as_secs_f64();
+    if rem > 0.0 {
+        interval.min(rem)
+    } else {
+        interval
+    }
+}
+
 fn schedule_next_fire(state: &AppState, interval: f64) {
+    // --bench 固定 5s 节奏，任何补采/突发路径都不得改下次触发时间
+    if BENCH_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
     if state.timer != 0 {
         unsafe {
             CFRunLoopTimerSetNextFireDate(
@@ -718,8 +1089,80 @@ unsafe extern "C" fn timer_callback(_timer: CFRunLoopTimerRef, _info: *mut c_voi
         let sys_cpu = tick(state);
 
         // 自适应降频：整机 CPU%（0..100）连续 3 次 <5% → 10s；有负载 → 5s
+        // --bench 固定 5s 节奏且完全禁用突发升级，避免配对区间长度与状态错位
         state.idle_ticks = next_idle_ticks(state.idle_ticks, sys_cpu);
-        schedule_next_fire(state, idle_interval_secs(state.idle_ticks));
+        let now = Instant::now();
+        let interval = if BENCH_ENABLED.load(Ordering::Relaxed) {
+            ACTIVE_INTERVAL
+        } else {
+            let base = if state.burst_ticks_left > 0 {
+                state.burst_ticks_left -= 1;
+                if state.burst_ticks_left == 0 {
+                    if let Some(bw) = state.burst_window.as_mut() {
+                        bw.ended_at = Some(now);
+                    }
+                }
+                1.0
+            } else {
+                idle_interval_secs(state.idle_ticks)
+            };
+            let ended_at = state.burst_window.as_ref().and_then(|bw| bw.ended_at);
+            next_burst_interval(base, ended_at, now)
+        };
+        schedule_next_fire(state, interval);
+    });
+}
+
+// 1s 轻量监听 timer：仅一次 host_statistics(HOST_CPU_LOAD_INFO) 差分（微秒级），
+// 不碰进程表/NSMenu；使用独立 HostCpu，绝不改主采样 sys_cpu
+unsafe extern "C" fn watch_callback(_timer: CFRunLoopTimerRef, _info: *mut c_void) {
+    // --bench 与 1s 突发窗口互斥：配对实验要求恒定 5s 区间，不受尖峰干扰
+    if BENCH_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let state = match guard.as_mut() {
+            Some(s) => s,
+            None => return,
+        };
+        if state.status_item == 0 {
+            return;
+        }
+        let u = WATCH_CPU.with(|c| c.borrow_mut().usage());
+        let prev = state.last_watch_cpu;
+        let now = Instant::now();
+        let firing = state
+            .last_snap
+            .as_ref()
+            .is_some_and(|s| !s.suspects.is_empty());
+        let mem_pressure = state.last_snap.as_ref().map_or(0, |s| s.mem.pressure_state);
+        let show_lag = config::settings().show_lag_analysis;
+        let (spike, last_watch_cpu) = watch_burst_decision(
+            show_lag,
+            &BurstSignal {
+                u,
+                prev,
+                firing,
+                last_firing: state.last_firing,
+                mem_pressure,
+                now,
+                cooldown_until: state.burst_cooldown_until,
+                ticks_left: state.burst_ticks_left,
+            },
+        );
+        state.last_watch_cpu = last_watch_cpu;
+        // 关闭卡顿分析期间只维持上一拍 CPU 基线，不触发 burst / 不重排采样 timer
+        if !show_lag {
+            return;
+        }
+        state.last_firing = firing;
+        if spike {
+            state.burst_ticks_left = BURST_TICKS;
+            state.burst_cooldown_until = now + Duration::from_secs(BURST_COOLDOWN_SECS);
+            state.burst_window = Some(BurstWindow::new());
+            schedule_next_fire(state, 1.0);
+        }
     });
 }
 
@@ -758,7 +1201,82 @@ fn apply_status(
     }
 }
 
+static BENCH_START_CPU: AtomicU64 = AtomicU64::new(0);
+static BENCH_START_WALL: OnceLock<Instant> = OnceLock::new();
+
+fn print_bench_summary(b: Option<&BenchCounters>, start_cpu_ns: u64, start_wall: Instant) -> ! {
+    let wall_ns = start_wall.elapsed().as_nanos().max(1);
+    let wall_s = wall_ns as f64 / 1e9;
+    let cpu_ns = self_cpu_ns().saturating_sub(start_cpu_ns) as f64;
+    let core_pct = cpu_ns / wall_ns as f64 * 100.0;
+    let ncores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1) as f64;
+    let machine_pct = core_pct / ncores;
+    let empty = BenchCounters::default();
+    let b = b.unwrap_or(&empty);
+    let accounted_ns = b.sample_ns + b.menu_ns + b.status_ns;
+    let fp_avg_mb = if b.footprint_samples > 0 {
+        b.footprint_sum as f64 / b.footprint_samples as f64 / 1024.0 / 1024.0
+    } else {
+        0.0
+    };
+    let fp_max_mb = b.footprint_max as f64 / 1024.0 / 1024.0;
+    eprintln!(
+        "[bench] wall={:.3}s core={:.3}% machine={:.3}% ticks={} sample={:.3}ms menu={:.3}ms status={:.3}ms accounted={:.1}% footprint={:.1}/{:.1}MB",
+        wall_s,
+        core_pct,
+        machine_pct,
+        b.ticks,
+        b.sample_ns as f64 / 1e6,
+        b.menu_ns as f64 / 1e6,
+        b.status_ns as f64 / 1e6,
+        accounted_ns as f64 / wall_ns as f64 * 100.0,
+        fp_avg_mb,
+        fp_max_mb,
+    );
+    println!(
+        "BENCH_JSON {{\"wall_s\":{:.6},\"cpu_core_pct\":{:.6},\"cpu_machine_pct\":{:.6},\"sample_ns\":{},\"menu_ns\":{},\"status_ns\":{},\"ticks\":{},\"menu_ticks\":{},\"status_ticks\":{},\"max_sample_ns\":{},\"footprint_avg_mb\":{:.3},\"footprint_max_mb\":{:.3},\"ctl_last\":{}}}",
+        wall_s,
+        core_pct,
+        machine_pct,
+        b.sample_ns,
+        b.menu_ns,
+        b.status_ns,
+        b.ticks,
+        b.menu_ticks,
+        b.status_ticks,
+        b.max_sample_ns,
+        fp_avg_mb,
+        fp_max_mb,
+        BENCH_CTL_LAST.load(Ordering::Relaxed),
+    );
+    std::process::exit(0);
+}
+
+unsafe extern "C" fn bench_exit_callback(_timer: CFRunLoopTimerRef, _info: *mut c_void) {
+    let start_wall = BENCH_START_WALL.get().copied().unwrap_or_else(Instant::now);
+    let start_cpu = BENCH_START_CPU.load(Ordering::Relaxed);
+    STATE.with(|cell| {
+        let guard = cell.borrow();
+        print_bench_summary(guard.as_ref().map(|s| &s.bench), start_cpu, start_wall);
+    });
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(secs) = bench_opt(&args, "--bench")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| *v > 0.0)
+    {
+        BENCH_SECS.set(secs).ok();
+        BENCH_ENABLED.store(true, Ordering::Release);
+    }
+    if let Some(path) = bench_opt(&args, "--bench-ctl") {
+        BENCH_CTL_PATH.set(path.to_string()).ok();
+    }
+    BENCH_START_CPU.store(self_cpu_ns(), Ordering::Relaxed);
+    let _ = BENCH_START_WALL.set(Instant::now());
     unsafe {
         // Rust 二进制链接 framework 不会注册 ObjC 类，需 dlopen 触发加载
         objc::dlopen_framework("/System/Library/Frameworks/AppKit.framework/AppKit");
@@ -865,6 +1383,12 @@ fn main() {
                 alert: alert::AlertState::new(),
                 leak: leak::LeakWatch::new(),
                 last_sample_at: Instant::now(),
+                bench: BenchCounters::default(),
+                burst_ticks_left: 0,
+                burst_cooldown_until: Instant::now(),
+                last_watch_cpu: 0.0,
+                last_firing: false,
+                burst_window: None,
             });
         });
 
@@ -887,8 +1411,47 @@ fn main() {
         // 0.5s 容差允许系统合并唤醒；CPU 差分使用真实 dt，读数不受影响
         CFRunLoopTimerSetTolerance(timer, 0.5);
 
+        // 1s 轻量监听 timer：CommonModes，tolerance 0.2s，仅 host_statistics 差分
+        // --bench 模式不创建，避免突发升级打乱恒定 5s 配对区间
+        // 关闭卡顿分析时仍每秒唤醒一次、回调立即 return，成本可忽略
+        if !BENCH_ENABLED.load(Ordering::Relaxed) {
+            let watch = CFRunLoopTimerCreate(
+                std::ptr::null(),
+                CFAbsoluteTimeGetCurrent() + 1.0,
+                1.0,
+                0,
+                0,
+                watch_callback,
+                std::ptr::null_mut(),
+            );
+            if !watch.is_null() {
+                CFRunLoopAddTimer(CFRunLoopGetMain(), watch, kCFRunLoopCommonModes);
+                CFRunLoopTimerSetTolerance(watch, 0.2);
+            }
+        }
+
+        // --bench：到点打印汇总并退出，走与正常运行完全相同的 AppKit + CFRunLoopTimer 路径
+        if let Some(&secs) = BENCH_SECS.get() {
+            let exit_timer = CFRunLoopTimerCreate(
+                std::ptr::null(),
+                CFAbsoluteTimeGetCurrent() + secs,
+                0.0,
+                0,
+                0,
+                bench_exit_callback,
+                std::ptr::null_mut(),
+            );
+            if !exit_timer.is_null() {
+                CFRunLoopAddTimer(CFRunLoopGetMain(), exit_timer, kCFRunLoopCommonModes);
+            }
+        }
+
         // 启动即做一次基线采样并建好菜单（避免启动后数秒只显示「采集中…」），
         // 定时器在 +1s 做第二次差分得到真实 CPU 后回到 5s 节奏。
+        // --bench 先读一次初始控制文件，使首个区间就处于明确的 A/B 状态
+        if BENCH_ENABLED.load(Ordering::Relaxed) {
+            apply_bench_ctl(sysload::breath_period(0.0));
+        }
         STATE.with(|cell| {
             if let Some(s) = cell.borrow_mut().as_mut() {
                 if s.status_item != 0 {
@@ -954,5 +1517,271 @@ mod tests {
         assert_eq!(idle_interval_secs(0), 5.0);
         assert_eq!(idle_interval_secs(2), 5.0);
         assert_eq!(idle_interval_secs(3), 10.0);
+    }
+
+    #[test]
+    fn aftermath_deadline_clamps_next_burst_interval() {
+        let now = Instant::now();
+        // 无事后窗口或事后 6s 已过：按原排程，不缩短
+        assert_eq!(next_burst_interval(10.0, None, now), 10.0);
+        assert_eq!(
+            next_burst_interval(10.0, Some(now - Duration::from_secs(10)), now),
+            10.0
+        );
+        assert_eq!(
+            next_burst_interval(5.0, Some(now - Duration::from_secs(7)), now),
+            5.0
+        );
+        // 结束当拍进入空闲档 10s：钳到剩余 6s，保证 6s 到期拍清除 verdict_override
+        assert_eq!(
+            next_burst_interval(10.0, Some(now), now),
+            BURST_AFTERMATH_SECS as f64
+        );
+        // 已过 4s、当前 5s 档：钳到剩余 2s
+        assert_eq!(
+            next_burst_interval(5.0, Some(now - Duration::from_secs(4)), now),
+            2.0
+        );
+        // 原间隔已短于剩余时长：保持原间隔
+        assert_eq!(next_burst_interval(1.0, Some(now), now), 1.0);
+    }
+
+    #[test]
+    fn quit_path_matches_bundle_and_helper_but_rejects_other_app() {
+        assert!(quit_path_matches(
+            "/Applications/Safari.app/Contents/MacOS/Safari",
+            "Safari"
+        ));
+        assert!(quit_path_matches(
+            "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)",
+            "Google Chrome"
+        ));
+        assert!(!quit_path_matches(
+            "/Applications/Safari.app/Contents/MacOS/Safari",
+            "Chrome"
+        ));
+        assert!(!quit_path_matches("", "Safari"));
+        assert!(!quit_path_matches("/usr/sbin/syslogd", "syslogd"));
+    }
+
+    #[test]
+    fn burst_triggers_on_cpu_jump_or_new_firing_with_cooldown() {
+        let now = Instant::now();
+        let cd = now - Duration::from_secs(1);
+        let sig = |u, prev, firing, last_firing, mem, cooldown: Instant, ticks| BurstSignal {
+            u,
+            prev,
+            firing,
+            last_firing,
+            mem_pressure: mem,
+            now,
+            cooldown_until: cooldown,
+            ticks_left: ticks,
+        };
+        assert!(should_start_burst(&sig(40.0, 10.0, false, false, 0, cd, 0)));
+        assert!(!should_start_burst(&sig(
+            34.9, 10.0, false, false, 0, cd, 0
+        )));
+        assert!(!should_start_burst(&sig(
+            40.0, 25.0, false, false, 0, cd, 0
+        )));
+        assert!(should_start_burst(&sig(20.0, 15.0, true, false, 2, cd, 0)));
+        // mem_pressure 阈值为 >=2：1 不触发，4（Critical）触发
+        assert!(!should_start_burst(&sig(20.0, 15.0, true, false, 1, cd, 0)));
+        assert!(should_start_burst(&sig(20.0, 15.0, true, false, 4, cd, 0)));
+        // 新 Firing 且 u≥35（即便 CPU 增幅不足 20pp）也触发
+        assert!(should_start_burst(&sig(40.0, 35.0, true, false, 0, cd, 0)));
+        assert!(!should_start_burst(&sig(20.0, 15.0, true, true, 2, cd, 0)));
+        assert!(!should_start_burst(&sig(
+            40.0, 10.0, false, false, 0, cd, 3
+        )));
+        assert!(!should_start_burst(&sig(
+            40.0,
+            10.0,
+            false,
+            false,
+            0,
+            now + Duration::from_secs(10),
+            0
+        )));
+    }
+
+    #[test]
+    fn watch_baseline_updates_while_lag_analysis_disabled() {
+        let now = Instant::now();
+        let cd = now - Duration::from_secs(1);
+        let sig = |u, prev, firing, last_firing, mem| BurstSignal {
+            u,
+            prev,
+            firing,
+            last_firing,
+            mem_pressure: mem,
+            now,
+            cooldown_until: cd,
+            ticks_left: 0,
+        };
+        // 关闭期间即使 CPU 突增也不触发 burst，但逐拍推进基线
+        let (spike, baseline) = watch_burst_decision(false, &sig(80.0, 10.0, true, false, 4));
+        assert!(!spike);
+        assert_eq!(baseline, 80.0);
+        // 重开首拍以关闭期间的最后一拍为 prev，不会看到累计 10→80 的差值
+        let (spike, baseline) = watch_burst_decision(true, &sig(40.0, 80.0, false, false, 0));
+        assert!(!spike);
+        assert_eq!(baseline, 40.0);
+        // 开启状态下正常触发并返回本拍基线
+        let (spike, baseline) = watch_burst_decision(true, &sig(80.0, 10.0, false, false, 0));
+        assert!(spike);
+        assert_eq!(baseline, 80.0);
+    }
+
+    #[test]
+    fn burst_window_verdict_shows_peak_and_expires() {
+        let now = Instant::now();
+        let mut peak = None;
+        record_peak(&mut peak, "Chrome", 95.3);
+        record_peak(&mut peak, "Safari", 10.0);
+        assert_eq!(
+            peak.as_ref().map(|p| (p.0.as_str(), p.1)),
+            Some(("Chrome", 95.3))
+        );
+
+        let bw = BurstWindow {
+            started_at: now,
+            ended_at: Some(now + Duration::from_secs(6)),
+            cpu_peak: Some(("Chrome".to_string(), 95.3)),
+        };
+        // verdict 以 {:.0} 格式化 CPU 峰值：95.3% → CPU 95%
+        assert_eq!(
+            bw.verdict(now + Duration::from_secs(6), i18n::Lang::Zh)
+                .unwrap()
+                .0,
+            "刚才 6 秒峰值：Chrome（CPU 95%）"
+        );
+        assert_eq!(
+            bw.verdict(now + Duration::from_secs(6), i18n::Lang::En)
+                .unwrap()
+                .0,
+            "Peak in last 6s: Chrome (CPU 95%)"
+        );
+        assert!(bw
+            .verdict(now + Duration::from_secs(12), i18n::Lang::Zh)
+            .is_none());
+    }
+
+    #[test]
+    fn burst_verdict_truncates_long_app_name_within_budget() {
+        let _g = crate::layout::test_layout_lock();
+        // 极端长名 / 七位数 CPU 峰值：走 verdict → render_rows 实测宽度，
+        // 保证 CPU 尾括号不丢、应用名按实测宽度截断且不超预算
+        let now = Instant::now();
+        let budget = crate::layout::data_end();
+        let font = crate::menu::FONT_SIZE;
+        let long_en = "VeryLongApplicationName".repeat(4);
+        let long_cjk = "图形渲染辅助进程".repeat(12);
+        let cases: &[(&str, f64, bool)] = &[
+            (&long_en, 1234.0, true),
+            ("Chrome", 1234567.0, false),
+            ("超级浏览器", 1234567.0, false),
+            ("Microsoft Visual Studio Code", 1234567.0, false),
+            (&long_cjk, 1234567.0, true),
+        ];
+        for &(app, cpu, truncated) in cases {
+            let bw = BurstWindow {
+                started_at: now,
+                ended_at: Some(now + Duration::from_secs(6)),
+                cpu_peak: Some((app.to_string(), cpu)),
+            };
+            for lang in [i18n::Lang::Zh, i18n::Lang::En] {
+                let tail = if lang == i18n::Lang::Zh {
+                    format!("（CPU {cpu:.0}%）")
+                } else {
+                    format!(" (CPU {cpu:.0}%)")
+                };
+                let (text, _) = bw.verdict(now + Duration::from_secs(6), lang).unwrap();
+                assert!(text.ends_with(&tail), "{lang:?} {text}");
+                assert_eq!(text.contains('…'), truncated, "{lang:?} {text}");
+                assert!(
+                    crate::objc::menu_text_width(&text, font) <= budget,
+                    "{lang:?} {text}"
+                );
+
+                let mut snap = sampler::Aggregator::new().sample();
+                snap.verdict_override = Some((text, String::new()));
+                snap.settings = config::settings();
+                snap.settings.show_lag_analysis = true;
+                snap.settings.lang = lang;
+                let rendered = crate::render::render_rows(&snap)
+                    .into_iter()
+                    .find_map(|r| match r {
+                        sampler::Row::LagVerdict {
+                            text,
+                            hidden: false,
+                            ..
+                        } => Some(text),
+                        _ => None,
+                    })
+                    .expect("LagVerdict 行应可见");
+                assert!(rendered.ends_with(&tail), "{lang:?} {rendered}");
+                assert!(
+                    crate::objc::menu_text_width(&rendered, font) <= budget,
+                    "{lang:?} {rendered}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn burst_window_record_feeds_verdict_and_render_rows() {
+        let _g = crate::layout::test_layout_lock();
+        // 覆盖 BurstWindow::record → verdict → verdict_override → render_rows 完整链路
+        let budget = crate::layout::data_end();
+        let font = crate::menu::FONT_SIZE;
+        let mut snap = Aggregator::new().sample();
+        for app in &mut snap.apps {
+            app.cpu = 0.0;
+        }
+        let target = snap.apps.first_mut().expect("样本应含应用");
+        target.name = "BurstProbeApp".to_string();
+        target.display_name = "BurstProbeApp".to_string();
+        target.cpu = 88.0;
+
+        let mut bw = BurstWindow::new();
+        bw.record(&snap);
+        assert_eq!(
+            bw.cpu_peak.as_ref().map(|p| (p.0.as_str(), p.1)),
+            Some(("BurstProbeApp", 88.0))
+        );
+
+        let now = Instant::now();
+        bw.ended_at = Some(now);
+        for lang in [i18n::Lang::Zh, i18n::Lang::En] {
+            let (text, _) = bw.verdict(now, lang).unwrap();
+            let expected = if lang == i18n::Lang::Zh {
+                "刚才 1 秒峰值：BurstProbeApp（CPU 88%）"
+            } else {
+                "Peak in last 1s: BurstProbeApp (CPU 88%)"
+            };
+            assert_eq!(text, expected, "{lang:?}");
+            snap.verdict_override = Some((text, String::new()));
+            snap.settings = config::settings();
+            snap.settings.show_lag_analysis = true;
+            snap.settings.lang = lang;
+            let rendered = crate::render::render_rows(&snap)
+                .into_iter()
+                .find_map(|r| match r {
+                    sampler::Row::LagVerdict {
+                        text,
+                        hidden: false,
+                        ..
+                    } => Some(text),
+                    _ => None,
+                })
+                .expect("LagVerdict 行应可见");
+            assert_eq!(rendered, expected, "{lang:?}");
+            assert!(
+                crate::objc::menu_text_width(&rendered, font) <= budget,
+                "{lang:?} {rendered}"
+            );
+        }
     }
 }

@@ -599,6 +599,16 @@ pub fn update_breath(period: f64, enabled: bool) {
     call0(class("CATransaction"), sel("flush"));
 }
 
+// 读回 DOT_LAYER 上 "breath" 动画的真实图层态，供 bench 交叉断言使用（避免与 flag 同源）
+pub fn breath_animation_active() -> bool {
+    let Some(dot) = DOT_LAYER.get() else {
+        return false;
+    };
+    let _pool = AutoreleasePool::new();
+    let key = str_to_ns("breath");
+    !call1(*dot as Id, sel("animationForKey:"), key).is_null()
+}
+
 // 状态栏文字（不含圆点）：沿用 button 系统居中标题（高亮自动反色、无裁剪），
 // 量出文本排版宽后把 ● 圆点 layer 摆到文字左侧并整体居中。
 // font_size 由调用方（fit_font_size 或候选集统一字号）选定，这里不再重复测量选字号。
@@ -742,6 +752,15 @@ pub fn set_sub_title(item: Id, text: &str, size: f64, tabs: MenuTabs) {
     set_title_with_attrs(item, text, attrs);
 }
 
+// 按菜单等宽字体实测文本宽度（pt），与 truncate_menu_text 同字体口径
+pub fn menu_text_width(text: &str, size: f64) -> f64 {
+    let _pool = AutoreleasePool::new();
+    let attrs = status_attrs(mono_font(size)); // +1
+    let w = status_measure(text, attrs);
+    release(attrs);
+    w
+}
+
 // 按菜单等宽字体实测宽度截断文本（超长进程名用省略号），保证不会冲破列 tabStop
 fn truncate_menu_text_uncached(text: &str, max_width: f64, size: f64) -> String {
     let _pool = AutoreleasePool::new();
@@ -770,24 +789,74 @@ fn truncate_menu_text_uncached(text: &str, max_width: f64, size: f64) -> String 
 // 按 (文本, max_width, size) 缓存截断结果，避免菜单展开时逐行重复建池与约 6 次 sizeWithAttributes:
 // 桶键含最大宽度与字号位，字号变化自动隔离；语言差异体现为文本内容不同。单桶条目有界。
 const TRUNC_CACHE_MAX: usize = 512;
+const TRUNC_BUCKET_MAX: usize = 64;
 type TruncBucket = HashMap<Box<str>, String>;
-type TruncCache = HashMap<(u64, u64), TruncBucket>;
-static TRUNC_CACHE: OnceLock<Mutex<TruncCache>> = OnceLock::new();
+type TruncCacheKey = (u64, u64);
+struct TruncCacheState {
+    buckets: HashMap<TruncCacheKey, TruncBucket>,
+    hits: HashMap<TruncCacheKey, u64>, // 命中次数：固定热桶命中高，突发临时桶命中低
+    seq: HashMap<TruncCacheKey, u64>,  // 创建序号，同命中次数时淘汰较旧的桶
+    next_seq: u64,
+}
+static TRUNC_CACHE: OnceLock<Mutex<TruncCacheState>> = OnceLock::new();
 
 pub fn truncate_menu_text(text: &str, max_width: f64, size: f64) -> String {
-    let bucket = (max_width.to_bits(), size.to_bits());
-    let cache = TRUNC_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(res) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&bucket)
-        .and_then(|m| m.get(text))
+    // 宽度量化到 1pt 向上取整（调用方已预留 8pt 误差余量）：突发按比例分配产生的浮点宽度只落进有限桶
+    let width = max_width.ceil().max(0.0);
+    let bucket = (width.to_bits(), size.to_bits());
+    let cache = TRUNC_CACHE.get_or_init(|| {
+        Mutex::new(TruncCacheState {
+            buckets: HashMap::new(),
+            hits: HashMap::new(),
+            seq: HashMap::new(),
+            next_seq: 0,
+        })
+    });
     {
-        return res.clone();
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = guard
+            .buckets
+            .get(&bucket)
+            .and_then(|m| m.get(text))
+            .cloned();
+        if let Some(res) = hit {
+            *guard.hits.entry(bucket).or_default() += 1;
+            return res;
+        }
+        // 桶已存在但文本未命中：同样算一次桶使用
+        if guard.buckets.contains_key(&bucket) {
+            *guard.hits.entry(bucket).or_default() += 1;
+        }
     }
-    let out = truncate_menu_text_uncached(text, max_width, size);
+    let out = truncate_menu_text_uncached(text, width, size);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.entry(bucket).or_default();
+    if !guard.buckets.contains_key(&bucket) {
+        while guard.buckets.len() >= TRUNC_BUCKET_MAX {
+            let victim = guard
+                .buckets
+                .keys()
+                .min_by_key(|k| {
+                    (
+                        guard.hits.get(k).copied().unwrap_or(0),
+                        guard.seq.get(k).copied().unwrap_or(0),
+                    )
+                })
+                .copied();
+            match victim {
+                Some(k) => {
+                    guard.buckets.remove(&k);
+                    guard.hits.remove(&k);
+                    guard.seq.remove(&k);
+                }
+                None => break,
+            }
+        }
+        let seq = guard.next_seq;
+        guard.seq.insert(bucket, seq);
+        guard.next_seq = seq + 1;
+        *guard.hits.entry(bucket).or_default() += 1;
+    }
+    let map = guard.buckets.entry(bucket).or_default();
     if map.len() >= TRUNC_CACHE_MAX {
         map.clear();
     }
@@ -895,6 +964,21 @@ fn cached_attrs(which: &OnceLock<Mutex<HashMap<u64, usize>>>, locations: &[f64],
         release(attrs);
     }
     p as Id
+}
+
+// 隐藏列切换后数据列/看板三栏/底部动作行 tabStops 均会改变，
+// 清空三张属性缓存并逐个 release 旧字典，避免 cached_attrs 仅按字号命中时复用旧 tabStops
+pub fn clear_table_attrs_cache() {
+    let _pool = AutoreleasePool::new();
+    for cell in [&TABLE_ATTRS, &BOARD_ATTRS, &ACTION_ATTRS] {
+        let Some(cell) = cell.get() else {
+            continue;
+        };
+        let old = std::mem::take(&mut *cell.lock().unwrap_or_else(|e| e.into_inner()));
+        for (_, p) in old {
+            release(p as Id);
+        }
+    }
 }
 
 // 复用缓存的属性字典：每次只新建 NSString 与 NSAttributedString
@@ -1278,6 +1362,7 @@ mod tests {
 
     #[test]
     fn set_app_title_embeds_attachment() {
+        let _g = crate::layout::test_layout_lock();
         let _app = call0(class("NSApplication"), sel("sharedApplication"));
         let text = "▰▰▰▰▰\tActivity Monitor\t12.3%\t100M\t2p\t-\t-";
         let item = new_menu_item(text);
@@ -1285,7 +1370,7 @@ mod tests {
             "/System/Applications/Utilities/Activity Monitor.app",
             crate::config::IconStyle::Color,
         );
-        set_app_title(item, text, 13.0, icon, false, crate::layout::MENU_TABS);
+        set_app_title(item, text, 13.0, icon, false, crate::layout::menu_tabs());
         let att = call0(item, sel("attributedTitle"));
         assert!(!att.is_null());
         let s = ns_to_string(call0(att, sel("string"))).unwrap_or_default();
@@ -1392,7 +1477,10 @@ mod tests {
 
     #[test]
     fn truncate_menu_text_cache_is_bounded_and_consistent() {
-        let bucket = (crate::layout::SUB_NAME_MAX_W.to_bits(), 13.0f64.to_bits());
+        let bucket = (
+            crate::layout::SUB_NAME_MAX_W.ceil().to_bits(),
+            13.0f64.to_bits(),
+        );
         for i in 0..(TRUNC_CACHE_MAX + 40) {
             let name = format!("ProcessName{i}VeryLongSuffix");
             assert_eq!(
@@ -1400,10 +1488,16 @@ mod tests {
                 truncate_menu_text_uncached(&name, crate::layout::SUB_NAME_MAX_W, 13.0)
             );
         }
+        // 大量不同宽度桶只淘汰最旧桶，固定热桶（子菜单名宽）保留
+        for w in 100..180 {
+            truncate_menu_text("EvictProbeVeryLongProcessName", w as f64, 13.0);
+        }
         let guard = TRUNC_CACHE.get().unwrap().lock().unwrap();
-        assert!(guard
-            .get(&bucket)
-            .is_some_and(|m| m.len() <= TRUNC_CACHE_MAX));
+        assert!(guard.buckets.len() <= TRUNC_BUCKET_MAX);
+        assert!(guard.hits.len() == guard.buckets.len());
+        assert!(guard.seq.len() == guard.buckets.len());
+        assert!(guard.buckets.contains_key(&bucket), "热桶应保留");
+        assert!(guard.buckets[&bucket].len() <= TRUNC_CACHE_MAX);
     }
 
     #[test]

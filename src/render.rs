@@ -2,21 +2,38 @@
 
 use crate::config;
 use crate::i18n::{tr, Lang, Msg};
-use crate::layout;
+use crate::layout::{self, SortKey};
 use crate::sampler::{Row, RowAction, Snapshot, SuspectApp, SuspectReason};
 
 const NAME_W: usize = 21; // 名称列（193pt）扣除图标与间距（24pt）后的显示宽度
+
+// 数据列规范顺序（Cpu / Mem / Count / Net / Disk），与 layout::ALL_DATA_COLUMNS 一致
+const DATA_COLUMNS: [SortKey; 5] = [
+    SortKey::Cpu,
+    SortKey::Mem,
+    SortKey::Count,
+    SortKey::Net,
+    SortKey::Disk,
+];
 
 // 表头各列的显示文本（供自定义 view 的独立 label 更新，与数据列像素对齐）
 // 排序列在文案后加空格 + 方向箭头（macOS Finder 风格），不贴着文字
 pub fn header_labels(lang: Lang) -> Vec<String> {
     let pref = config::sort_pref();
-    layout::COLUMNS
+    layout::columns()
         .iter()
         .map(|col| match col.sort {
             Some(key) if key == pref.key => format!("{} {}", tr(lang, col.title), pref.dir.arrow()),
             _ => tr(lang, col.title).to_string(),
         })
+        .collect()
+}
+
+fn visible_data_columns(hidden: &[SortKey]) -> Vec<SortKey> {
+    DATA_COLUMNS
+        .iter()
+        .copied()
+        .filter(|key| !hidden.contains(key))
         .collect()
 }
 
@@ -148,10 +165,67 @@ pub(crate) fn suspect_texts(s: &SuspectApp, lang: Lang) -> (String, String) {
     (reason, tooltip)
 }
 
+// 按主因给出通用建议动作（不硬编码任何进程/bundle 名）
+fn verdict_advice(reason: SuspectReason, lang: Lang) -> &'static str {
+    match reason {
+        SuspectReason::SustainedCpu | SuspectReason::PeakCpu => tr(lang, Msg::AdviceCpu),
+        SuspectReason::PageThrash => tr(lang, Msg::AdviceMem),
+        SuspectReason::DiskIo => tr(lang, Msg::AdviceDisk),
+        SuspectReason::ThreadStorm | SuspectReason::Blocked | SuspectReason::Throttled => {
+            tr(lang, Msg::AdviceBackground)
+        }
+    }
+}
+
+// 为尾部标记（如 "  ⓘ"）预留实测宽度后截断正文，保证拼接不超预算且不丢失标记
+fn truncate_with_mark(body_src: &str, mark: &str, budget: f64) -> String {
+    let font = crate::menu::FONT_SIZE;
+    let mark_w = crate::objc::menu_text_width(mark, font);
+    let body_budget = (budget - mark_w).max(0.0);
+    let body = crate::objc::truncate_menu_text(body_src, body_budget, font);
+    let text = format!("{body}{mark}");
+    // 拼接后若仍有测量累积误差，只收紧 body，绝不吃掉尾部标记
+    let overflow = crate::objc::menu_text_width(&text, font) - budget;
+    if overflow > 0.0 {
+        let body = crate::objc::truncate_menu_text(
+            body_src,
+            (body_budget - overflow - 2.0).max(0.0),
+            font,
+        );
+        return format!("{body}{mark}");
+    }
+    text
+}
+
+// 看板行按实际段数逐段实测截断：非末段占 [tabs[i], tabs[i+1])，
+// 末段（2 段行同样适用）占 [tabs[tabs.len()-1], data_end())
+fn truncate_board_line(line: &str) -> String {
+    let tabs = layout::board_tabs();
+    let data_end = layout::data_end();
+    let segs: Vec<&str> = line.split('\t').collect();
+    let last = segs.len().saturating_sub(1);
+    segs.iter()
+        .enumerate()
+        .map(|(i, seg)| {
+            let col_w = if i == last {
+                data_end - tabs[tabs.len() - 1]
+            } else {
+                tabs[i + 1] - tabs[i]
+            };
+            crate::objc::truncate_menu_text(seg, (col_w - 8.0).max(0.0), crate::menu::FONT_SIZE)
+        })
+        .collect::<Vec<_>>()
+        .join("\t")
+}
+
 // 生成菜单行模型：行数恒定（表头/应用段固定 APP_ROWS 行/看板无效也占位），
 // 菜单 build/update 据此按固定下标更新，不依赖字符串匹配。
 pub fn render_rows(snap: &Snapshot) -> Vec<Row> {
     let lang = snap.settings.lang;
+    let hidden = config::hidden_column_keys(snap.settings);
+    // 表头与数据行共享同一份动态布局，避免外部直接调 render_rows 时表头停留在旧列集合
+    layout::sync_table_tabs(&hidden);
+    let cols = visible_data_columns(&hidden);
     let mut rows = Vec::new();
     rows.push(Row::Header(header_labels(lang).join("\t")));
     rows.push(Row::Sep);
@@ -160,20 +234,23 @@ pub fn render_rows(snap: &Snapshot) -> Vec<Row> {
     for i in 0..layout::APP_ROWS {
         match snap.apps.get(i) {
             Some(a) => {
-                // 实时速率（B/s），无流量显示 "-"
-                let net = rate_cell(a.net_rate());
-                let disk = rate_cell(a.disk_rate());
-                let text = format!(
-                    "{}\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
+                let mut parts = vec![
                     mini_bar(a.cpu / scale),
                     truncate(a.display_or_name(), NAME_W),
-                    a.cpu,
-                    human_mem(a.mem_kb),
-                    a.count,
-                    net,
-                    disk,
-                );
-                rows.push(Row::App { idx: i, text });
+                ];
+                for &key in &cols {
+                    parts.push(match key {
+                        SortKey::Cpu => format!("{:.1}%", a.cpu),
+                        SortKey::Mem => human_mem(a.mem_kb),
+                        SortKey::Count => format!("{}p", a.count),
+                        SortKey::Net => rate_cell(a.net_rate()),
+                        SortKey::Disk => rate_cell(a.disk_rate()),
+                    });
+                }
+                rows.push(Row::App {
+                    idx: i,
+                    text: parts.join("\t"),
+                });
             }
             None => rows.push(Row::Text(String::new())), // 空占位行，保持行数恒定
         }
@@ -184,28 +261,41 @@ pub fn render_rows(snap: &Snapshot) -> Vec<Row> {
     let ucount: usize = snap.apps.iter().map(|a| a.count).sum();
     let unet: f64 = snap.apps.iter().map(|a| a.net_rate()).sum();
     let udisk: f64 = snap.apps.iter().map(|a| a.disk_rate()).sum();
-    rows.push(Row::Sep);
-    rows.push(Row::Totals(format!(
-        "\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
-        tr(lang, Msg::UserAppsTotal),
-        ucpu,
-        human_mem(umem),
-        ucount,
-        rate_cell(unet),
-        rate_cell(udisk)
-    )));
     let (scpu, smem, scnt, snet, sdisk) = match &snap.system {
         Some(s) => (s.cpu, s.mem_kb, s.count, s.net_rate(), s.disk_rate()),
         None => (0.0, 0, 0, 0.0, 0.0),
     };
-    rows.push(Row::SystemSummary(format!(
-        "\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
-        tr(lang, Msg::SystemBackground),
+    // 汇总行按当前可见列拼装：第一列固定为名称，后续与表头数据列一一对应
+    let summary_row =
+        |label: String, cpu: f64, mem: String, count: usize, net: f64, disk: f64| -> String {
+            let mut parts = vec![String::new(), label];
+            for &key in &cols {
+                parts.push(match key {
+                    SortKey::Cpu => format!("{:.1}%", cpu),
+                    SortKey::Mem => mem.clone(),
+                    SortKey::Count => format!("{}p", count),
+                    SortKey::Net => rate_cell(net),
+                    SortKey::Disk => rate_cell(disk),
+                });
+            }
+            parts.join("\t")
+        };
+    rows.push(Row::Sep);
+    rows.push(Row::Totals(summary_row(
+        tr(lang, Msg::UserAppsTotal).to_string(),
+        ucpu,
+        human_mem(umem),
+        ucount,
+        unet,
+        udisk,
+    )));
+    rows.push(Row::SystemSummary(summary_row(
+        tr(lang, Msg::SystemBackground).to_string(),
         scpu,
         human_mem(smem),
         scnt,
-        rate_cell(snet),
-        rate_cell(sdisk)
+        snet,
+        sdisk,
     )));
     // 整机负载行：CPU 为 host_statistics 整机口径（0~100%，与呼吸圆点同源）；
     // 内存取整机「已使用内存」（物理口径，≤ 物理内存），不能对上方各行
@@ -213,36 +303,50 @@ pub fn render_rows(snap: &Snapshot) -> Vec<Row> {
     // 进程数/网络/磁盘仍是上方所有行的合计（网络/磁盘为实时速率之和）
     let net_sum = unet + snet;
     let disk_sum = udisk + sdisk;
-    let net_cell = rate_cell(net_sum);
-    let disk_cell = rate_cell(disk_sum);
     let overall_mem = if snap.mem.used_gb > 0.0 {
         format!("{:.2}G", snap.mem.used_gb)
     } else {
         human_mem(umem + smem)
     };
-    rows.push(Row::Totals(format!(
-        "\t{}\t{:.1}%\t{}\t{}p\t{}\t{}",
-        tr(lang, Msg::TotalLoad),
+    rows.push(Row::Totals(summary_row(
+        tr(lang, Msg::TotalLoad).to_string(),
         snap.sys_cpu,
         overall_mem,
         ucount + scnt,
-        net_cell,
-        disk_cell
+        net_sum,
+        disk_sum,
     )));
     // 卡顿分析小节：标题 + 2 个固定槽位，多余槽位用 setHidden 隐藏（行数与下标不变）
     rows.push(Row::Sep);
     rows.push(Row::LagHeading(tr(lang, Msg::SuspectHeading).to_string()));
+    let has_verdict_override = snap.verdict_override.is_some();
+    let slot_budget = crate::layout::data_end() - 8.0;
+    let mark = "  ⓘ";
     for slot in 0..2 {
         let (hidden, text, tooltip) = match snap.suspects.get(slot) {
             Some(s) => {
                 let (reason, tooltip) = suspect_texts(s, lang);
                 (
-                    false,
-                    format!("{} — {}  ⓘ", truncate(&s.display, 40), reason),
+                    // 主嫌疑人由一句话结论行统一呈现（理由 + 建议 + ⓘ），避免两行重复；
+                    // 突发事后结论存在时恢复显示实时主嫌疑人，两者内容不同
+                    slot == 0 && !has_verdict_override,
+                    truncate_with_mark(
+                        &format!("{} — {}", truncate(&s.display, 40), reason),
+                        mark,
+                        slot_budget,
+                    ),
                     tooltip,
                 )
             }
-            None if slot == 0 => (false, tr(lang, Msg::SuspectNone).to_string(), String::new()),
+            None if slot == 0 => (
+                false,
+                crate::objc::truncate_menu_text(
+                    tr(lang, Msg::SuspectNone),
+                    slot_budget,
+                    crate::menu::FONT_SIZE,
+                ),
+                String::new(),
+            ),
             None => (true, String::new(), String::new()),
         };
         rows.push(Row::SuspectSlot {
@@ -251,24 +355,56 @@ pub fn render_rows(snap: &Snapshot) -> Vec<Row> {
             tooltip,
         });
     }
+    // 一句话卡顿结论：直接派生自 suspects[0]，复用既有 2 帧确认 + 3 帧清除迟滞，
+    // 不额外叠加拍数保持；恒定存在、无结论时隐藏，保持非 Sep 行数恒定
+    let budget = crate::layout::data_end();
+    let (verdict_hidden, verdict_text, verdict_tooltip) = match &snap.verdict_override {
+        Some((text, tooltip)) if snap.settings.show_lag_analysis => (
+            false,
+            crate::objc::truncate_menu_text(text, budget - 8.0, crate::menu::FONT_SIZE),
+            tooltip.clone(),
+        ),
+        _ => match snap.suspects.first() {
+            Some(s) if snap.settings.show_lag_analysis => {
+                let (reason, tooltip) = suspect_texts(s, lang);
+                let advice = s
+                    .reasons
+                    .first()
+                    .map(|(r, _)| verdict_advice(*r, lang))
+                    .unwrap_or("");
+                let body = truncate_with_mark(
+                    &format!("{} — {} · {}", truncate(&s.display, 40), reason, advice),
+                    mark,
+                    budget - 8.0,
+                );
+                (false, body, tooltip)
+            }
+            _ => (true, String::new(), String::new()),
+        },
+    };
+    rows.push(Row::LagVerdict {
+        hidden: verdict_hidden,
+        text: verdict_text,
+        tooltip: verdict_tooltip,
+    });
     rows.push(Row::Sep);
     // 内存详情看板（对应活动监视器内存面板）
     rows.push(Row::Text(tr(lang, Msg::MemorySection).to_string()));
     for line in snap.mem.render_lines(lang) {
-        rows.push(Row::Mem(line));
+        rows.push(Row::Mem(truncate_board_line(&line)));
     }
     if snap.settings.show_battery {
         rows.push(Row::Sep);
         rows.push(Row::Text(tr(lang, Msg::BatterySection).to_string()));
         for line in snap.batt.render_lines(lang) {
-            rows.push(Row::Mem(line));
+            rows.push(Row::Mem(truncate_board_line(&line)));
         }
     }
     if snap.settings.show_storage {
         rows.push(Row::Sep);
         rows.push(Row::Text(tr(lang, Msg::StorageSection).to_string()));
         for line in snap.storage.render_lines(lang) {
-            rows.push(Row::Mem(line));
+            rows.push(Row::Mem(truncate_board_line(&line)));
         }
     }
     rows.push(Row::Sep);
@@ -278,7 +414,7 @@ pub fn render_rows(snap: &Snapshot) -> Vec<Row> {
         action: RowAction::OpenActivity,
     });
     rows.push(Row::Action {
-        // 版本号由 ACTION_TABS[1] 的左对齐 tab 定位到 610pt，便于一眼确认当前运行版本
+        // 版本号由 ACTION_TABS[1] 动态定位到面板右缘附近，便于一眼确认当前运行版本
         text: format!(
             "{}\tv{}",
             tr(lang, Msg::QuitSelf),
@@ -287,4 +423,444 @@ pub fn render_rows(snap: &Snapshot) -> Vec<Row> {
         action: RowAction::QuitSelf,
     });
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Settings;
+    use crate::meminfo::MemInfo;
+    use crate::sampler::{AppStat, RotationView, SuspectApp, SuspectReason};
+
+    fn test_guard() -> crate::layout::TestLayoutGuard {
+        crate::layout::test_layout_lock()
+    }
+
+    fn test_app(name: &str, cpu: f64, net_rate: f64) -> AppStat {
+        AppStat {
+            name: name.to_string(),
+            display_name: name.to_string(),
+            icon_path: String::new(),
+            cpu,
+            mem_kb: 1024 * 1024,
+            count: 3,
+            main_pid: 0,
+            tops: Vec::new(),
+            io_rate: 0.0,
+            net_rate,
+            pageins_delta: 0,
+            csw_delta: 0,
+            threadnum_delta: 0,
+            numrunning: 0,
+            throttled_procs: 0,
+        }
+    }
+
+    fn test_snap(settings: Settings, apps: Vec<AppStat>) -> Snapshot {
+        Snapshot {
+            apps,
+            system: None,
+            peak: None,
+            total_procs: 0,
+            has_cpu: true,
+            mem: MemInfo {
+                pressure_free: 0,
+                pressure_state: 0,
+                physical_gb: 0.0,
+                used_gb: 0.0,
+                cached_gb: 0.0,
+                swap_used_gb: 0.0,
+                app_gb: 0.0,
+                wired_gb: 0.0,
+                compressed_gb: 0.0,
+            },
+            batt: Default::default(),
+            storage: Default::default(),
+            sys_cpu: 12.0,
+            rotation: RotationView {
+                current: None,
+                candidates: Vec::new(),
+                font_size: crate::menu::FONT_SIZE,
+            },
+            system_procs: Vec::new(),
+            system_proc_count: 0,
+            suspects: Vec::new(),
+            verdict_override: None,
+            settings,
+        }
+    }
+
+    fn settings_with_hidden(hidden: &[SortKey]) -> Settings {
+        let mut settings = config::settings();
+        settings.hidden_columns = 0;
+        for &key in hidden {
+            let bit = layout::ALL_DATA_COLUMNS
+                .iter()
+                .position(|&k| k == key)
+                .unwrap();
+            settings.hidden_columns |= 1u8 << bit;
+        }
+        settings
+    }
+
+    fn first_row(rows: &[Row], pred: impl Fn(&Row) -> bool) -> &str {
+        match rows.iter().find(|r| pred(r)) {
+            Some(
+                Row::Header(t) | Row::App { text: t, .. } | Row::Totals(t) | Row::SystemSummary(t),
+            ) => t,
+            _ => panic!("expected row not found"),
+        }
+    }
+
+    fn summary_rows(rows: &[Row]) -> Vec<&str> {
+        rows.iter()
+            .filter_map(|r| match r {
+                Row::Totals(t) | Row::SystemSummary(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn render_rows_full_columns_align_header_and_data() {
+        let _g = test_guard();
+        let settings = settings_with_hidden(&[]);
+        layout::sync_table_tabs(&config::hidden_column_keys(settings));
+        let snap = test_snap(settings, vec![test_app("Chrome", 25.0, 2048.0)]);
+        let rows = render_rows(&snap);
+        let header = first_row(&rows, |r| matches!(r, Row::Header(_)));
+        let app = first_row(&rows, |r| matches!(r, Row::App { .. }));
+        let labels = header_labels(snap.settings.lang);
+
+        assert_eq!(labels.len(), 1 + layout::ALL_DATA_COLUMNS.len());
+        assert_eq!(labels.len(), layout::columns().len());
+        assert_eq!(header.matches('\t').count() + 1, labels.len());
+        // 表头 App 一列对应数据行 bar + name 两段，故数据行比表头多一段
+        assert_eq!(
+            app.matches('\t').count() + 1,
+            header.matches('\t').count() + 2
+        );
+        assert_eq!(
+            app.matches('\t').count() + 1,
+            2 + layout::ALL_DATA_COLUMNS.len()
+        );
+        let app_cells: Vec<&str> = app.split('\t').collect();
+        assert_eq!(&app_cells[2..], &["25.0%", "1.00G", "3p", "2K", "-"]);
+        for text in summary_rows(&rows) {
+            assert_eq!(text.matches('\t').count() + 1, app_cells.len());
+        }
+    }
+
+    #[test]
+    fn render_rows_hidden_columns_keep_header_and_data_aligned() {
+        let _g = test_guard();
+        let hidden = [SortKey::Cpu, SortKey::Net];
+        let settings = settings_with_hidden(&hidden);
+        layout::sync_table_tabs(&config::hidden_column_keys(settings));
+        let snap = test_snap(settings, vec![test_app("Chrome", 25.0, 2048.0)]);
+        let rows = render_rows(&snap);
+        let header = first_row(&rows, |r| matches!(r, Row::Header(_)));
+        let app = first_row(&rows, |r| matches!(r, Row::App { .. }));
+        let header_cells: Vec<&str> = header.split('\t').collect();
+        let app_cells: Vec<&str> = app.split('\t').collect();
+
+        assert_eq!(header_cells.len(), 1 + 3);
+        assert_eq!(app_cells.len(), 2 + 3);
+        assert_eq!(header_labels(snap.settings.lang).len(), header_cells.len());
+        assert_eq!(app_cells.len(), header_cells.len() + 1);
+        assert!(!header_cells.iter().any(|c| c.contains("CPU")));
+        assert!(!header_cells
+            .iter()
+            .any(|c| c.contains("Net") || c.contains("网络")));
+        // 剩余可见列顺序为 Mem / Count / Disk
+        assert_eq!(&app_cells[2..], &["1.00G", "3p", "-"]);
+        for text in summary_rows(&rows) {
+            assert_eq!(text.matches('\t').count() + 1, app_cells.len());
+        }
+    }
+
+    #[test]
+    fn render_rows_totals_match_visible_columns() {
+        let _g = test_guard();
+        let settings = settings_with_hidden(&[]);
+        layout::sync_table_tabs(&config::hidden_column_keys(settings));
+        let snap = test_snap(settings, vec![test_app("Chrome", 25.0, 2048.0)]);
+        let rows = render_rows(&snap);
+        let totals = summary_rows(&rows);
+        assert_eq!(totals.len(), 3);
+        let data: Vec<Vec<&str>> = totals
+            .iter()
+            .map(|t| t.split('\t').skip(2).collect())
+            .collect();
+        assert_eq!(data[0], vec!["25.0%", "1.00G", "3p", "2K", "-"]);
+        assert_eq!(data[1], vec!["0.0%", "0K", "0p", "-", "-"]);
+        assert_eq!(data[2], vec!["12.0%", "1.00G", "3p", "2K", "-"]);
+    }
+
+    // 看板行按实际段数计算各段允许的栏宽：非末段取相邻 board_tabs 差值，末段到 data_end()
+    fn board_col_widths(segs: usize) -> Vec<f64> {
+        let tabs = layout::board_tabs();
+        let data_end = layout::data_end();
+        (0..segs)
+            .map(|i| {
+                if i + 1 < segs {
+                    tabs[i + 1] - tabs[i]
+                } else {
+                    data_end - tabs[tabs.len() - 1]
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn render_rows_board_lines_fit_dynamic_board_tabs() {
+        let _g = test_guard();
+        let combos: [(Lang, &[SortKey]); 3] = [
+            (
+                Lang::En,
+                &[SortKey::Cpu, SortKey::Mem, SortKey::Net, SortKey::Disk],
+            ),
+            (Lang::Zh, &[SortKey::Cpu, SortKey::Net]),
+            (Lang::En, &[]),
+        ];
+        for (lang, hidden) in combos {
+            let mut settings = settings_with_hidden(hidden);
+            settings.lang = lang;
+            settings.show_battery = false;
+            settings.show_storage = false;
+            settings.show_lag_analysis = true;
+            let mut snap = test_snap(settings, Vec::new());
+            // 超长数值 + 中英混合标签，确保各栏都能触发截断
+            snap.mem = MemInfo {
+                pressure_free: 0,
+                pressure_state: 0,
+                physical_gb: 1e12,
+                used_gb: 1e12,
+                cached_gb: 1e12,
+                swap_used_gb: 1e12,
+                app_gb: 1e12,
+                wired_gb: 1e12,
+                compressed_gb: 1e12,
+            };
+            let rows = render_rows(&snap);
+            let board: Vec<&str> = rows
+                .iter()
+                .filter_map(|r| match r {
+                    Row::Mem(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(board.len(), 4);
+            let mut truncated = false;
+            for line in board {
+                let segs: Vec<&str> = line.split('\t').collect();
+                assert!((2..=3).contains(&segs.len()), "栏结构应保持不变：{line}");
+                let widths = board_col_widths(segs.len());
+                for (i, seg) in segs.iter().enumerate() {
+                    let w = crate::objc::menu_text_width(seg, crate::menu::FONT_SIZE);
+                    assert!(
+                        w <= widths[i] - 4.0,
+                        "lang={lang:?} hidden={hidden:?} col={i} width={w} budget={} seg={seg}",
+                        widths[i]
+                    );
+                    truncated |= seg.ends_with('…');
+                }
+            }
+            assert!(truncated, "应至少有一栏被截断：lang={lang:?}");
+        }
+    }
+
+    #[test]
+    fn render_rows_full_columns_verdict_uses_data_end_budget() {
+        let _g = test_guard();
+        let mut settings = settings_with_hidden(&[]);
+        settings.lang = Lang::En;
+        settings.show_lag_analysis = true;
+        let mut snap = test_snap(settings, vec![test_app("Chrome", 25.0, 2048.0)]);
+        let suspect = SuspectApp {
+            name: "VeryLongProcessNameForVerdictBudget".to_string(),
+            display: "VeryLongProcessNameForVerdictBudget".to_string(),
+            reasons: vec![
+                (SuspectReason::SustainedCpu, "150".to_string()),
+                (SuspectReason::PageThrash, "80".to_string()),
+                (SuspectReason::DiskIo, "300".to_string()),
+            ],
+        };
+        snap.suspects.push(suspect);
+        let rows = render_rows(&snap);
+        let verdict = rows
+            .iter()
+            .find_map(|r| match r {
+                Row::LagVerdict {
+                    hidden: false,
+                    text,
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        let budget = layout::data_end();
+        assert_eq!(budget, layout::HEADER_WIDTH - layout::HEADER_RIGHT_PAD);
+        let mark = "  ⓘ";
+        let mark_w = crate::objc::menu_text_width(mark, crate::menu::FONT_SIZE);
+        let (reason, _) = suspect_texts(&snap.suspects[0], snap.settings.lang);
+        let advice = verdict_advice(SuspectReason::SustainedCpu, snap.settings.lang);
+        let body = crate::objc::truncate_menu_text(
+            &format!(
+                "{} — {} · {}",
+                truncate(&snap.suspects[0].display, 40),
+                reason,
+                advice
+            ),
+            (budget - mark_w - 8.0).max(0.0),
+            crate::menu::FONT_SIZE,
+        );
+        assert!(body.ends_with('…'), "长结论应已被截断：{body}");
+        let expected = format!("{body}{mark}");
+        assert_eq!(verdict, expected);
+        assert!(verdict.ends_with("  ⓘ"), "结论不应丢失提示标记：{verdict}");
+        assert!(
+            crate::objc::menu_text_width(verdict, crate::menu::FONT_SIZE) <= budget,
+            "卡顿结论超出 data_end：{verdict}"
+        );
+
+        // 隐藏列后，最终截断预算同样随 data_end() 收缩
+        let hidden = [SortKey::Cpu, SortKey::Mem, SortKey::Count, SortKey::Net];
+        let mut narrow = settings_with_hidden(&hidden);
+        narrow.lang = Lang::En;
+        narrow.show_lag_analysis = true;
+        let mut snap = test_snap(narrow, Vec::new());
+        snap.verdict_override = Some((
+            "An extremely long verdict sentence that must be truncated to the narrow panel"
+                .to_string(),
+            String::new(),
+        ));
+        let narrow_rows = render_rows(&snap);
+        let narrow_verdict = narrow_rows
+            .iter()
+            .find_map(|r| match r {
+                Row::LagVerdict {
+                    hidden: false,
+                    text,
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(narrow_verdict.ends_with('…'));
+        assert!(
+            crate::objc::menu_text_width(narrow_verdict, crate::menu::FONT_SIZE)
+                <= layout::data_end()
+        );
+        layout::sync_table_tabs(&[]);
+    }
+
+    // 窄面板下嫌疑人槽位按真实 AppKit 宽度截断，并保住尾部 ⓘ 标记
+    #[test]
+    fn render_rows_suspect_slots_fit_narrow_panel_and_keep_mark() {
+        let _g = test_guard();
+        let hidden = [SortKey::Cpu, SortKey::Mem, SortKey::Count, SortKey::Net];
+        let mut settings = settings_with_hidden(&hidden);
+        settings.lang = Lang::En;
+        settings.show_lag_analysis = true;
+        layout::sync_table_tabs(&config::hidden_column_keys(settings));
+        assert_eq!(layout::data_end(), 358.4);
+
+        let cases = [
+            (
+                "ExtremelyLongBackgroundProcessNameForNarrowPanel",
+                vec![
+                    (SuspectReason::SustainedCpu, "150".to_string()),
+                    (SuspectReason::PageThrash, "80".to_string()),
+                    (SuspectReason::DiskIo, "300".to_string()),
+                ],
+            ),
+            (
+                "一个非常非常长的中文应用显示名称用于窄面板宽度约束测试",
+                vec![
+                    (SuspectReason::SustainedCpu, "150".to_string()),
+                    (SuspectReason::PageThrash, "80".to_string()),
+                    (SuspectReason::DiskIo, "300".to_string()),
+                ],
+            ),
+        ];
+        for (display, reasons) in cases {
+            let mut snap = test_snap(settings, Vec::new());
+            snap.suspects.push(SuspectApp {
+                name: display.to_string(),
+                display: display.to_string(),
+                reasons,
+            });
+            let rows = render_rows(&snap);
+            let slot = rows
+                .iter()
+                .find_map(|r| match r {
+                    Row::SuspectSlot { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(slot.ends_with("  ⓘ"), "槽位丢失提示标记：{slot}");
+            assert!(
+                crate::objc::menu_text_width(slot, crate::menu::FONT_SIZE) <= layout::data_end(),
+                "槽位超出 data_end：{slot}"
+            );
+        }
+
+        // Msg::SuspectNone 占位槽也走同一宽度预算
+        let snap = test_snap(settings, Vec::new());
+        let rows = render_rows(&snap);
+        let slot = rows
+            .iter()
+            .find_map(|r| match r {
+                Row::SuspectSlot { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            crate::objc::menu_text_width(slot, crate::menu::FONT_SIZE) <= layout::data_end() - 8.0,
+            "占位槽超出预算：{slot}"
+        );
+        layout::sync_table_tabs(&[]);
+    }
+
+    // 窄面板下自动生成结论（非 verdict_override）保留 ⓘ 且不超 data_end()
+    #[test]
+    fn render_rows_narrow_auto_verdict_keeps_mark() {
+        let _g = test_guard();
+        let hidden = [SortKey::Cpu, SortKey::Mem, SortKey::Count, SortKey::Net];
+        let mut settings = settings_with_hidden(&hidden);
+        settings.lang = Lang::En;
+        settings.show_lag_analysis = true;
+        layout::sync_table_tabs(&config::hidden_column_keys(settings));
+        assert_eq!(layout::data_end(), 358.4);
+
+        let mut snap = test_snap(settings, Vec::new());
+        snap.suspects.push(SuspectApp {
+            name: "ExtremelyLongBackgroundProcessNameForNarrowPanel".to_string(),
+            display: "ExtremelyLongBackgroundProcessNameForNarrowPanel".to_string(),
+            reasons: vec![
+                (SuspectReason::SustainedCpu, "150".to_string()),
+                (SuspectReason::PageThrash, "80".to_string()),
+                (SuspectReason::DiskIo, "300".to_string()),
+            ],
+        });
+        let rows = render_rows(&snap);
+        let verdict = rows
+            .iter()
+            .find_map(|r| match r {
+                Row::LagVerdict {
+                    hidden: false,
+                    text,
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(verdict.ends_with("  ⓘ"), "自动结论丢失提示标记：{verdict}");
+        assert!(
+            crate::objc::menu_text_width(verdict, crate::menu::FONT_SIZE) <= layout::data_end(),
+            "自动结论超出 data_end：{verdict}"
+        );
+        layout::sync_table_tabs(&[]);
+    }
 }

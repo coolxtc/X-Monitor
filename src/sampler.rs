@@ -74,16 +74,16 @@ impl Snapshot {
 #[link(name = "proc")]
 extern "C" {
     fn proc_listallpids(buffer: *mut c_void, buffersize: i32) -> i32;
-    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut c_void) -> i32;
+    pub(crate) fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut c_void) -> i32;
 }
 
-const RUSAGE_INFO_V3: i32 = 3;
+pub(crate) const RUSAGE_INFO_V3: i32 = 3;
 
 // 字段仅为 C ABI 布局占位（部分未读取），不可增删或调整顺序
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 #[allow(dead_code)]
-struct RusageInfoV3 {
+pub(crate) struct RusageInfoV3 {
     ri_uuid: [u8; 16],
     ri_user_time: u64,
     ri_system_time: u64,
@@ -92,7 +92,7 @@ struct RusageInfoV3 {
     ri_pageins: u64,
     ri_wired_size: u64,
     ri_resident_size: u64,
-    ri_phys_footprint: u64,
+    pub(crate) ri_phys_footprint: u64,
     ri_proc_start_abstime: u64,
     ri_proc_exit_abstime: u64,
     ri_child_user_time: u64,
@@ -118,12 +118,13 @@ pub struct ProcMeta {
     ppid: i32,
     app: String,
     comm: String,
-    bundle: String, // 所属 .app bundle 完整路径；用于本地化名与图标
-    resolved: bool, // ppid 与可执行路径均已解析成功；false 时每轮采样重试
+    bundle: String,     // 所属 .app bundle 完整路径；用于本地化名与图标
+    resolved: bool,     // ppid 与可执行路径均已解析成功；false 时每轮采样重试
+    start_abstime: u64, // ri_proc_start_abstime；0 表示未知，无法用于复用校验
 }
 
 // 解析进程元数据：ppid 获取成功且路径非空才算解析成功（否则不参与 main_pids，下轮重试）
-fn parse_proc_meta(ppid: Option<i32>, path: &str) -> ProcMeta {
+fn parse_proc_meta(ppid: Option<i32>, path: &str, start_abstime: u64) -> ProcMeta {
     let comm = path.rsplit('/').next().unwrap_or("").to_string();
     let bundle = Aggregator::bundle_from_path(path)
         .unwrap_or_default()
@@ -139,7 +140,13 @@ fn parse_proc_meta(ppid: Option<i32>, path: &str) -> ProcMeta {
         comm,
         bundle,
         resolved: ppid.is_some() && !path.is_empty(),
+        start_abstime,
     }
+}
+
+// 纯函数：本轮样本是否相对 prev 或 meta 发生了 PID 复用
+fn pid_reused(prev_start: Option<u64>, meta_start: u64, sample_start: u64) -> bool {
+    prev_start.is_some_and(|s| s != sample_start) || (meta_start != 0 && meta_start != sample_start)
 }
 
 impl AppStat {
@@ -769,6 +776,7 @@ pub struct Snapshot {
     pub system_procs: Vec<ProcRow>, // 「系统/后台」明细进程（Top N，按 CPU 降序）
     pub system_proc_count: usize,   // 「系统/后台」进程总数（截断前）
     pub suspects: Vec<SuspectApp>,  // 卡顿嫌疑应用（Top N 归因）
+    pub verdict_override: Option<(String, String)>, // 突发窗口事后归因（复用 LagVerdict 行）
     pub settings: config::Settings, // 采样时的界面配置（看板开关、语言）
 }
 
@@ -795,6 +803,11 @@ pub enum Row {
         text: String,
         tooltip: String,
     }, // 卡顿分析槽位行（ⓘ + 悬停说明）
+    LagVerdict {
+        hidden: bool,
+        text: String,
+        tooltip: String,
+    }, // 一句话卡顿结论（App — 主因 · 建议动作），恒定存在、无结论时隐藏
     Text(String),          // 普通等宽行
     Settings(&'static str), // 设置子菜单入口（内容由 menu.rs 构建）
     Action {
@@ -813,6 +826,7 @@ impl Row {
             | Row::Totals(t)
             | Row::LagHeading(t)
             | Row::SuspectSlot { text: t, .. }
+            | Row::LagVerdict { text: t, .. }
             | Row::Text(t) => t,
             Row::Settings(t) => t,
             Row::Action { text, .. } => text.as_str(),
@@ -836,6 +850,7 @@ struct Prev {
 }
 
 // 单次 rusage 取回的基础进程样本，按需补充 taskinfo 与 bsd 信息
+#[derive(Default)]
 struct ProcSample {
     cpu_ns: u64,
     mem_kb: u64,
@@ -970,7 +985,7 @@ impl Aggregator {
     }
 
     // 返回可执行文件路径所属的 .app bundle 完整路径；末尾段是 .app 本身不算应用
-    fn bundle_from_path(path: &str) -> Option<&str> {
+    pub(crate) fn bundle_from_path(path: &str) -> Option<&str> {
         let mut end = path.len();
         let mut first = true;
         for part in path.split('/').filter(|p| !p.is_empty()).rev() {
@@ -1046,17 +1061,20 @@ impl Aggregator {
             // PID 复用：起始时间变化说明旧进程已退出，丢弃旧归属与 CPU/IO 基线，
             // 本轮按新进程重新解析元数据并计 0，避免继承旧进程名称与旧基线尖峰
             let prev_start = self.prev.get(&pid).map(|p| p.start_abstime);
-            if prev_start.is_some_and(|s| s != sample.start_abstime) {
+            let meta_start = self.meta.get(&pid).map_or(0, |m| m.start_abstime);
+            if pid_reused(prev_start, meta_start, sample.start_abstime) {
                 self.prev.remove(&pid);
                 self.meta.remove(&pid);
             }
-            // 首次解析或此前解析失败（ppid 获取失败/刚 fork-exec 路径为空）时本轮重试；
+            // 首次解析或此前解析失败时本轮强制重解析；
             // 单次 SHORTBSDINFO 同时取 ppid 与节流标志，避免与 is_throttled 重复 syscall
-            if !self.meta.get(&pid).is_some_and(|m| m.resolved) {
+            if self.meta.get(&pid).is_none_or(|m| !m.resolved) {
                 let bsd = crate::procinfo::read_bsd_info(pid);
                 let path = Self::get_path(pid);
-                self.meta
-                    .insert(pid, parse_proc_meta(bsd.map(|b| b.ppid), &path));
+                self.meta.insert(
+                    pid,
+                    parse_proc_meta(bsd.map(|b| b.ppid), &path, sample.start_abstime),
+                );
                 sample.bsd = bsd;
             }
             samples.insert(pid, sample);
@@ -1097,12 +1115,16 @@ impl Aggregator {
         let has_cpu = (0.5..=120.0).contains(&dt);
         self.last_sample = Some(now);
 
-        // 一次遍历建 app → 最小主进程 pid 映射（解析成功、ppid==1 且非 Helper bundle 中取最小），
-        // 避免每个新 app 分组时都全量扫一遍 meta
+        // 一次遍历建 app → 最小主进程 pid 映射（仅本轮存活且解析成功、
+        // ppid==1 且非 Helper bundle 进程中取最小），避免每个新 app 分组时都全量扫一遍 meta
         // value 为 (主进程 PID, bundle 路径)，图标取主进程所属 bundle
         let mut main_pids: HashMap<&str, (i32, &str)> = HashMap::new();
         for (&pid, m) in &self.meta {
-            if m.resolved && m.ppid == 1 && !crate::appmeta::is_helper_bundle(&m.bundle) {
+            if samples.contains_key(&pid)
+                && m.resolved
+                && m.ppid == 1
+                && !crate::appmeta::is_helper_bundle(&m.bundle)
+            {
                 main_pids
                     .entry(m.app.as_str())
                     .and_modify(|(p, b)| {
@@ -1389,11 +1411,12 @@ impl Aggregator {
             system_procs,
             system_proc_count,
             suspects,
+            verdict_override: None,
             settings: config::settings(),
         }
     }
 
-    // 卡顿分析开关变化时清空归因状态机，避免重开后继承旧 EMA / 冷却 / 嫌疑
+    // 卡顿分析开关变化时清空归因状态机，避免重开后继承旧 EMA
     pub fn clear_suspect_tracks(&mut self) {
         self.suspect_tracks.clear();
     }
@@ -1627,6 +1650,7 @@ mod tests {
             comm: String::new(),
             bundle: String::new(),
             resolved: true,
+            start_abstime: 0,
         };
         agg.meta.insert(200, meta(1, "WorkBuddy"));
         agg.meta.insert(300, meta(200, "WorkBuddy Computer Use"));
@@ -1674,14 +1698,24 @@ mod tests {
 
     #[test]
     fn header_labels_length_matches_columns() {
+        let _g = layout::test_layout_lock();
+        layout::sync_table_tabs(&[]);
         let labels = header_labels(Lang::Zh);
-        assert_eq!(labels.len(), layout::COLUMNS.len());
+        assert_eq!(labels.len(), layout::columns().len());
         assert_eq!(labels[0], "应用");
         let cpu = &labels[1];
         assert!(
             cpu == "CPU ↓" || cpu == "CPU ↑",
             "排序列应带方向箭头，实际: {}",
             cpu
+        );
+        assert_eq!(
+            labels[2].trim_end_matches(" ↓").trim_end_matches(" ↑"),
+            "内存"
+        );
+        assert_eq!(
+            labels[3].trim_end_matches(" ↓").trim_end_matches(" ↑"),
+            "进程"
         );
         assert_eq!(
             labels[4].trim_end_matches(" ↓").trim_end_matches(" ↑"),
@@ -1695,6 +1729,8 @@ mod tests {
         let en = header_labels(Lang::En);
         assert_eq!(en[0], "App");
         assert!(en[1].starts_with("CPU "));
+        assert_eq!(en[2].trim_end_matches(" ↓").trim_end_matches(" ↑"), "Mem");
+        assert_eq!(en[3].trim_end_matches(" ↓").trim_end_matches(" ↑"), "Proc");
         assert_eq!(en[4].trim_end_matches(" ↓").trim_end_matches(" ↑"), "Net");
         assert_eq!(en[5].trim_end_matches(" ↓").trim_end_matches(" ↑"), "Disk");
     }
@@ -1702,22 +1738,39 @@ mod tests {
     #[test]
     fn proc_meta_requires_ppid_and_path_to_resolve() {
         // ppid 获取失败不再伪造 1：ppid 记 0 且标记未解析（不参与 main_pids，下轮重试）
-        let m = parse_proc_meta(None, "/Applications/Safari.app/Contents/MacOS/Safari");
+        let m = parse_proc_meta(None, "/Applications/Safari.app/Contents/MacOS/Safari", 0);
         assert_eq!(m.ppid, 0);
         assert!(!m.resolved);
         assert_eq!(m.app, "Safari");
         // 路径为空（刚 fork/exec 的竞态）也算未解析
-        let m = parse_proc_meta(Some(1), "");
+        let m = parse_proc_meta(Some(1), "", 0);
         assert_eq!(m.ppid, 1);
         assert!(!m.resolved);
         assert_eq!(m.comm, "");
         assert_eq!(m.app, SYSTEM_APP);
         // ppid 与路径都拿到才算解析成功，comm 取路径末段
-        let m = parse_proc_meta(Some(1), "/Applications/Safari.app/Contents/MacOS/Safari");
+        let m = parse_proc_meta(
+            Some(1),
+            "/Applications/Safari.app/Contents/MacOS/Safari",
+            42,
+        );
+        assert_eq!(m.start_abstime, 42);
         assert!(m.resolved);
         assert_eq!(m.ppid, 1);
         assert_eq!(m.comm, "Safari");
         assert_eq!(m.app, "Safari");
+    }
+
+    #[test]
+    fn pid_reuse_detection_covers_prev_and_meta() {
+        // prev 起始时间变化：旧进程已退出
+        assert!(pid_reused(Some(42), 42, 43));
+        // 无 prev 基线时，仍需靠 meta.start_abstime 检出复用
+        assert!(pid_reused(None, 42, 43));
+        // 同一进程：两次起始时间一致
+        assert!(!pid_reused(Some(42), 42, 42));
+        // 完全未知起始时间时不误判
+        assert!(!pid_reused(None, 0, 43));
     }
 
     #[test]
@@ -1756,11 +1809,18 @@ mod tests {
 
     #[test]
     fn sort_key_from_index_follows_columns() {
-        assert!(SortKey::from_index(0).is_none());
-        assert_eq!(SortKey::from_index(1), Some(SortKey::Cpu));
-        assert_eq!(SortKey::from_index(4), Some(SortKey::Net));
-        assert_eq!(SortKey::from_index(5), Some(SortKey::Disk));
-        assert!(SortKey::from_index(6).is_none());
+        let _g = layout::test_layout_lock();
+        layout::sync_table_tabs(&[]);
+        assert!(layout::sort_key_at_header_index(0).is_none());
+        assert_eq!(layout::sort_key_at_header_index(1), Some(SortKey::Cpu));
+        assert_eq!(layout::sort_key_at_header_index(2), Some(SortKey::Mem));
+        assert_eq!(layout::sort_key_at_header_index(3), Some(SortKey::Count));
+        assert_eq!(layout::sort_key_at_header_index(4), Some(SortKey::Net));
+        assert_eq!(layout::sort_key_at_header_index(5), Some(SortKey::Disk));
+        assert!(layout::sort_key_at_header_index(6).is_none());
+        layout::sync_table_tabs(&[SortKey::Net]);
+        assert_eq!(layout::sort_key_at_header_index(4), Some(SortKey::Disk));
+        layout::sync_table_tabs(&[]);
     }
 
     #[test]
@@ -1834,6 +1894,7 @@ mod tests {
             system_procs: Vec::new(),
             system_proc_count: 0,
             suspects: Vec::new(),
+            verdict_override: None,
             settings: config::Settings {
                 show_battery: true,
                 show_storage: true,
@@ -1852,6 +1913,7 @@ mod tests {
                 alert_cooldown_min: 15,
                 alert_repeat_min: 30,
                 leak_alert: false,
+                hidden_columns: 0,
             },
         }
     }
@@ -1907,6 +1969,7 @@ mod tests {
 
     #[test]
     fn totals_rows_show_net_and_disk_rates() {
+        let _g = layout::test_layout_lock();
         let app = sample_app("A", 10.0, 1024, 1, 2048.0, 1_572_864.0);
         let mut snap = sample_snap(vec![app]);
         snap.system = Some(sample_app("系统/后台", 1.0, 0, 2, 1024.0, 512.0));
@@ -1928,9 +1991,10 @@ mod tests {
 
     #[test]
     fn render_rows_keeps_fixed_shape() {
+        let _g = layout::test_layout_lock();
         let snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         let rows = crate::render::render_rows(&snap);
-        assert_eq!(rows.iter().filter(|r| !matches!(r, Row::Sep)).count(), 35);
+        assert_eq!(rows.iter().filter(|r| !matches!(r, Row::Sep)).count(), 36);
         assert_eq!(
             rows.iter().filter(|r| matches!(r, Row::Header(_))).count(),
             1
@@ -1972,6 +2036,12 @@ mod tests {
         );
         assert_eq!(
             rows.iter()
+                .filter(|r| matches!(r, Row::LagVerdict { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
                 .filter(|r| matches!(r, Row::SystemSummary(_)))
                 .count(),
             1
@@ -1990,6 +2060,7 @@ mod tests {
 
     #[test]
     fn render_rows_shows_overall_system_metrics() {
+        let _g = layout::test_layout_lock();
         let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         snap.sys_cpu = 43.7;
         let rows = crate::render::render_rows(&snap);
@@ -2013,6 +2084,7 @@ mod tests {
 
     #[test]
     fn hiding_panels_removes_their_rows() {
+        let _g = layout::test_layout_lock();
         let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         let full = crate::render::render_rows(&snap)
             .iter()
@@ -2048,6 +2120,7 @@ mod tests {
 
     #[test]
     fn english_settings_render_english_rows() {
+        let _g = layout::test_layout_lock();
         let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         snap.settings.lang = Lang::En;
         let rows = crate::render::render_rows(&snap);
@@ -2353,6 +2426,7 @@ mod tests {
 
     #[test]
     fn suspect_section_renders_reasons_without_marker() {
+        let _g = layout::test_layout_lock();
         let mut snap = sample_snap(vec![
             sample_app("WorkBuddy", 140.0, 0, 1, 0.0, 0.0),
             sample_app("Finder", 5.0, 0, 1, 0.0, 0.0),
@@ -2371,8 +2445,10 @@ mod tests {
             .any(|r| matches!(r, Row::LagHeading(t) if t == "卡顿分析")));
         assert!(rows.iter().any(|r| matches!(
             r,
-            Row::SuspectSlot { text: t, tooltip, .. }
+            Row::LagVerdict { text: t, tooltip, .. }
                 if t.starts_with("WorkBuddy — CPU 持续 140% · 1 分钟峰值 227%")
+                    && t.contains("可尝试退出该应用")
+                    && t.ends_with("  ⓘ")
                     && tooltip.contains("CPU 持续高")
                     && tooltip.contains("1 分钟峰值")
         )));
@@ -2384,6 +2460,7 @@ mod tests {
 
     #[test]
     fn suspect_slots_hide_empty_and_show_up_to_two() {
+        let _g = layout::test_layout_lock();
         let mut snap = sample_snap(vec![sample_app("A", 10.0, 0, 1, 0.0, 0.0)]);
         let slots = |s: &Snapshot| {
             crate::render::render_rows(s)
@@ -2407,17 +2484,31 @@ mod tests {
             display: name.to_string(),
             reasons: vec![(SuspectReason::Blocked, "2744".to_string())],
         };
-        // 1 条：slot0 显示应用，slot1 隐藏
+        // 1 条：主嫌疑人由结论行呈现，两个槽位都隐藏，避免重复行
         snap.suspects = vec![mk("A")];
         let s = slots(&snap);
         assert_eq!(s.len(), 2);
-        assert_eq!(s[0], (false, "A — 等待阻塞 2744  ⓘ".to_string()));
+        assert_eq!(s[0], (true, "A — 等待阻塞 2744  ⓘ".to_string()));
         assert!(s[1].0);
-        // 2 条：两个槽位均显示
+        let visible = |s: &Snapshot| {
+            crate::render::render_rows(s)
+                .into_iter()
+                .filter(|r| match r {
+                    Row::SuspectSlot { hidden, .. } | Row::LagVerdict { hidden, .. } => !hidden,
+                    _ => false,
+                })
+                .count()
+        };
+        assert_eq!(visible(&snap), 1, "1 条嫌疑只应显示 1 行");
+        // 2 条：结论行 + 第二嫌疑人槽位，共 2 行无重复
         snap.suspects = vec![mk("A"), mk("B")];
         let s = slots(&snap);
-        assert!(!s[0].0);
+        assert!(s[0].0);
         assert_eq!(s[1], (false, "B — 等待阻塞 2744  ⓘ".to_string()));
+        assert_eq!(visible(&snap), 2);
+        // 突发事后结论占用结论行时，恢复显示实时主嫌疑人，两者内容不同
+        snap.verdict_override = Some(("刚才 6 秒峰值：X".to_string(), String::new()));
+        assert!(!slots(&snap)[0].0);
     }
 
     #[test]
@@ -2804,6 +2895,7 @@ mod tests {
 
     #[test]
     fn render_rows_omit_peak_line_but_keep_tooltip() {
+        let _g = layout::test_layout_lock();
         let mut snap = sample_snap(vec![sample_app("A", 12.0, 1024, 2, 0.0, 0.0)]);
         snap.peak = Some(PeakInfo {
             key: "Chrome".to_string(),
@@ -3039,6 +3131,7 @@ mod tests {
 
     #[test]
     fn relocalize_updates_rotation_and_suspects_display() {
+        let _g = layout::test_layout_lock();
         let root = std::env::temp_dir().join(format!("xmon-reloc-lang-{}", std::process::id()));
         for (lproj, name) in [("zh-Hans", "测试应用"), ("en", "TestApp")] {
             let dir = root
@@ -3223,5 +3316,96 @@ mod tests {
             prev_task_baselines(Some(t), true, Some(&prev)),
             (Some(11), Some(101), Some(21))
         );
+    }
+
+    #[test]
+    fn lag_verdict_derives_from_top_suspect_with_reason_advice() {
+        let _g = layout::test_layout_lock();
+        use crate::i18n::{tr, Lang, Msg};
+        let snap = sample_snap(vec![sample_app("Chrome", 80.0, 1024, 2, 0.0, 0.0)]);
+        let rows_without = crate::render::render_rows(&snap);
+        let verdict = |rows: &[Row]| {
+            rows.iter()
+                .find_map(|r| match r {
+                    Row::LagVerdict {
+                        hidden,
+                        text,
+                        tooltip,
+                    } => Some((*hidden, text.clone(), tooltip.clone())),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let (hidden, text, _) = verdict(&rows_without);
+        assert!(hidden);
+        assert!(text.is_empty());
+
+        let mut snap = snap;
+        snap.suspects.push(SuspectApp {
+            name: "Chrome".to_string(),
+            display: "Chrome".to_string(),
+            reasons: vec![(SuspectReason::SustainedCpu, "65".to_string())],
+        });
+        let rows = crate::render::render_rows(&snap);
+        assert_eq!(
+            rows.iter().filter(|r| !matches!(r, Row::Sep)).count(),
+            rows_without
+                .iter()
+                .filter(|r| !matches!(r, Row::Sep))
+                .count()
+        );
+        let (hidden, text, tooltip) = verdict(&rows);
+        assert!(!hidden);
+        assert_eq!(
+            text,
+            format!(
+                "Chrome — {} · {}  ⓘ",
+                tr(Lang::Zh, Msg::SuspectSustained).replace("{v}", "65"),
+                tr(Lang::Zh, Msg::AdviceCpu)
+            )
+        );
+        assert!(tooltip.contains("CPU 持续高"));
+    }
+
+    #[test]
+    fn lag_verdict_maps_every_reason_without_hardcoded_app_names() {
+        let _g = layout::test_layout_lock();
+        use crate::i18n::{tr, Lang, Msg};
+        let all = [
+            (SuspectReason::SustainedCpu, Msg::AdviceCpu),
+            (SuspectReason::PeakCpu, Msg::AdviceCpu),
+            (SuspectReason::PageThrash, Msg::AdviceMem),
+            (SuspectReason::DiskIo, Msg::AdviceDisk),
+            (SuspectReason::Blocked, Msg::AdviceBackground),
+            (SuspectReason::ThreadStorm, Msg::AdviceBackground),
+            (SuspectReason::Throttled, Msg::AdviceBackground),
+        ];
+        for (reason, advice) in all {
+            let mut snap = sample_snap(vec![sample_app("A", 10.0, 1, 1, 0.0, 0.0)]);
+            snap.settings.lang = Lang::En;
+            snap.suspects.push(SuspectApp {
+                name: "A".to_string(),
+                display: "A".to_string(),
+                reasons: vec![(reason, "100".to_string())],
+            });
+            let rows = crate::render::render_rows(&snap);
+            let text = rows
+                .iter()
+                .find_map(|r| match r {
+                    Row::LagVerdict {
+                        hidden: false,
+                        text,
+                        ..
+                    } => Some(text.as_str()),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(text.contains(tr(Lang::En, advice)), "{reason:?} -> {text}");
+            assert!(
+                crate::objc::menu_text_width(text, crate::menu::FONT_SIZE)
+                    <= crate::layout::data_end(),
+                "英文结论超出菜单宽度：{text}"
+            );
+        }
     }
 }

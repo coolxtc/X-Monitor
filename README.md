@@ -9,7 +9,7 @@ English | [简体中文](README.zh-CN.md)
 [![License](https://img.shields.io/github/license/coolxtc/X-Monitor)](LICENSE)
 ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
 
-> Tracks current `master` · Last updated: 2026-12-23
+> Tracks current `master` · Last updated: 2026-12-24
 
 ![Status bar item](docs/screenshot-menubar.png)
 
@@ -42,12 +42,12 @@ English | [简体中文](README.zh-CN.md)
 - **Fixed-width status bar rotation**: the status item is pinned at 128pt so the menu bar never jumps. An identity-based queue holds at most 3 candidates (per-core CPU ≥ 5% and ≥ 1/4 of the top app, 2.5 pp hysteresis, 2-sample minimum hold), switching every 5 seconds by default. Each displayed app gets its own 11–13 pt font size; only names still too wide at 11 pt are truncated by measured width with "…".
 - **Load-driven breathing dot**: the leading `●` fades smoothly between opacity 1.0 and 0.15 at a pace driven by whole-machine CPU (≈ 2.8 s per cycle at 0%, ≈ 0.53 s at 100%), composited by Core Animation with no main-thread animation cost. `●` reflects system-wide load, not a specific app. Toggle **Settings › Dot Breathing Animation** off for a static dot if you prefer no pulsing animation (purely a visual preference, not a CPU-saving feature).
 - **Four status bar modes & tooltip**: App Rotation / Total CPU / Mem Pressure / Dot Only (28 pt). Hovering shows whole-machine CPU, memory used/total and pressure band, the current top app, the 1-minute peak app and the rotation candidate list (current item marked with `[ ]`).
-- **Lag Analysis**: a three-state machine over 10/60/300s CPU EMAs plus page-ins, disk I/O, thread surge, wait/stall and throttling attributes up to 2 suspects (empty slots hidden), highlighted in deep red in the ranking rows. Nothing is persisted and sampling cadence is unchanged.
-- **App ranking & summaries**: 14 fixed app slots, clickable CPU / Mem / Proc / Net / Disk headers for sorting and direction (persisted), followed by "User Apps Total", "System/Background" (expands to the top 20 processes without an `.app` bundle) and "Overall Load".
-- **App submenu**: top 3 CPU-burning processes (name + PID + CPU% + memory), Copy Details (plain text including the main process path), Quit (`SIGTERM`) and Force Quit (`SIGKILL`).
+- **Lag Analysis**: a three-state machine over 10/60/300s CPU EMAs plus page-ins, disk I/O, thread surge, wait/stall and throttling, attributing up to 2 suspects (empty slots hidden) highlighted in deep red in the ranking rows. A dedicated one-line verdict (`App — cause · suggested action`, derived from the top suspect with a generic reason-to-action mapping) and a 1 s `host_statistics`-only watch timer that escalates to 1 s sampling for 6 ticks when whole-machine CPU in a 1 s window is ≥35% and +20 pp, or when a new firing suspect appears with whole-machine CPU ≥35% or memory pressure at the absolute Warn/Critical band (≥2); 60 s cooldown, 6 s post-window peak recap. Nothing is persisted.
+- **App ranking & summaries**: 14 fixed app slots, clickable CPU / Mem / Proc / Net / Disk headers for sorting and direction (persisted). Columns can be selectively hidden under **Settings › Display & Appearance › Hidden Columns** (at least one data column stays visible); the panel width shrinks by 90.4pt per hidden column (760pt with all 5 columns, down to 398.4pt with 1), with the memory/battery/storage board scaled and truncated to fit, followed by "User Apps Total", "System/Background" (expands to the top 20 processes without an `.app` bundle) and "Overall Load".
+- **App submenu**: top 3 CPU-burning processes (name + PID + CPU% + memory), Copy Details (plain text including the main process path), Quit (`SIGTERM`) and Force Quit (`SIGKILL`) — single-click action with PID-reuse verification (cached snapshot plus live executable path check) and deferred signal delivery after menu tracking ends.
 - **System dashboards**: Memory (pressure band, physical/used/cached/swap, App/Wired/Compressed), Battery (charge, power source, max capacity, cycle count, temperature), Storage (capacity, free space, plus S.M.A.R.T. health, wear percentage and power-on hours), aligned with Activity Monitor definitions.
 - **Alerts & leak watch**: High-Load Alerts (off by default) run three independent channels — single-app CPU, whole-machine CPU, and memory pressure — with configurable duration, cooldown and repeat interval, naming the top app; the optional memory-leak watch (off by default) flags apps growing ≥512 MiB over 10 minutes using an in-memory window only.
-- **Settings & i18n**: graphical toggles for dashboards, status bar mode, rotation interval, icon style, alert rules, Launch at Login and UI language (English / 简体中文, **defaults to English**), persisted in `NSUserDefaults`. Idle sampling backs off from 5s to 10s; opening the menu never raises the cadence.
+- **Settings & i18n**: graphical toggles for dashboards, status bar mode, rotation interval, icon style, alert rules, Launch at Login and UI language (English / 简体中文, **defaults to English**), persisted in `NSUserDefaults`. Idle sampling backs off from 5s to 10s; opening the menu never raises the cadence (only the 1 s watch timer's detection — a 1 s CPU jump ≥35% & +20 pp, or a new firing suspect with CPU ≥35% or memory pressure ≥2 — temporarily escalates to 1 s for 6 ticks).
 
 ## Quick Start
 
@@ -97,7 +97,7 @@ cargo run --release
 ## Usage
 
 - Click the menu bar item to open the menu. Items update in place on each sample while open; while closed, only the status bar title updates. Refresh cadence stays at the 5s / 10s adaptive interval — opening the menu does not increase it.
-- Click the CPU / Mem / Proc / Net / Disk column headers to sort; click the same column again to toggle direction (arrow marks direction). The App column is not sortable.
+- Click the CPU / Mem / Proc / Net / Disk column headers to sort; click the same column again to toggle direction (arrow marks direction). The App column is not sortable; hidden columns are restored via Settings › Display & Appearance › Hidden Columns.
 - Click `›` on an app row for its top 3 processes, Copy Details, or Quit (`SIGTERM`) / Force Quit (`SIGKILL`) — only for processes the current user can signal.
 - Click the "System/Background" row to expand a read-only panel with the top 20 processes without an `.app` bundle, in CPU-descending order.
 - Settings submenu:
@@ -106,7 +106,8 @@ cargo run --release
 Settings
 ├ Display & Appearance ›
 │  ├ Show Battery / Show Storage / Show Totals / Show Lag Analysis / Show App Icons
-│  └ Icon Style: Color / Monochrome (disabled when app icons are off)
+│  ├ Icon Style: Color / Monochrome (disabled when app icons are off)
+│  └ Hidden Columns › Hide CPU / Memory / Processes / Network / Disk (at least one stays visible)
 ├ Status Bar ›
 │  ├ Status Bar Display: App Rotation / Total CPU / Mem Pressure / Dot Only
 │  ├ Rotation Interval: 5s / 8s / 12s
@@ -130,12 +131,23 @@ Settings take effect immediately (the menu is rebuilt outside AppKit menu tracki
 ### Self-tests
 
 ```bash
-cargo test                     # 175 unit tests
+cargo test                     # 199 unit tests
 cargo clippy --all-targets -- -D warnings
 cargo run -- --dump            # print one menu snapshot as text lines to stdout
 cargo run -- --selftest        # headless check: ObjC target, menu build and update
 ./X-Monitor.app/Contents/MacOS/x-monitor --notify-test   # notification test (.app only)
 ```
+
+### Self-overhead benchmark
+
+`--bench <secs>` runs the exact AppKit + `CFRunLoopTimer` path, prints per-tick `BENCH_TICK_JSON` lines and a final `BENCH_JSON` summary (`getrusage(RUSAGE_SELF)` single-core % and whole-machine %, plus `sample` / `menu` / `status` segment timings and physical footprint). `--bench-ctl <path>` is a sequence-tagged control file (line 1: monotonically increasing sequence; line 2: `0`/`1`) read at the end of each tick; the new `XMonDotBreath` state takes effect immediately via `update_breath`, without restarting or rebuilding the menu, and each `BENCH_TICK_JSON` line reports both the intended `flag` and the actually applied `breath` for phase cross-checking.
+
+```bash
+cargo build --release
+python3 scripts/bench.py --rounds 12 --label "A/B"   # single-process ABBA paired experiment, mean + 95% CI
+```
+
+`scripts/bench.py` samples external `WindowServer` CPU by differencing `ps` cumulative CPU time alongside the process's own `RUSAGE_SELF` increments — `--bench` itself cannot observe `WindowServer`. Always use paired alternating A/B rounds; unpaired "before vs after" deltas are dominated by compositor baseline noise.
 
 ## Configuration Reference
 
@@ -185,7 +197,7 @@ Launch at Login is managed by `SMAppService` and is not stored in `NSUserDefault
 | Whole-machine CPU | `host_statistics(HOST_CPU_LOAD_INFO)` | RunCat basis, averaged across cores and clamped to 0–99.9%; drives the breathing dot and "Overall Load" |
 | Whole-machine memory | `host_statistics64` (same `MemInfo` as the Memory dashboard) | Whole-machine "Memory Used" = anonymous + wired + compressed; only falls back to summing per-app footprints if unavailable (those include shared/compressed/swapped pages and can exceed physical RAM) |
 | 1-minute peak | In-memory rolling window (per-app CPU from the last 60 s of samples) | Highest value in the window (`-` below 1%); feeds the tooltip and Lag Analysis, no dedicated menu row |
-| Lag Analysis | 10/60/300s CPU EMAs + `PROC_PIDTASKINFO` / `getloadavg` | CPU sustained/spike, page-ins, disk I/O, thread surge, wait/stall and throttling (non-CPU reasons gated by system pressure); 2-sample confirmation, 3-sample hysteresis clear; 60 s cooldown only suppresses repeated reason refreshes; excludes X-Monitor and System/Background |
+| Lag Analysis | 10/60/300s CPU EMAs + `PROC_PIDTASKINFO` / `getloadavg` | CPU sustained/spike, page-ins, disk I/O, thread surge, wait/stall and throttling (non-CPU reasons gated by system pressure); 2-sample confirmation, 3-sample hysteresis clear; 60 s cooldown only suppresses repeated reason refreshes; excludes X-Monitor and System/Background; a one-line verdict shows the top suspect and a generic suggested action |
 | Memory-leak watch | In-memory 600 s growth window | Alerts on ≥480 s span, ≥512 MiB growth and ≤10% negative growth with ≥6 samples; 2 h per-app cooldown, nothing persisted |
 
 > Network and disk both show real-time rates (B/s) and sort on that basis; the Network/Disk cells of the three summary rows are sums of their group rates. Network and battery collection runs only while the menu is open and stops when it closes.
@@ -194,6 +206,8 @@ Launch at Login is managed by `SMAppService` and is not stored in `NSUserDefault
 
 ```text
 CFRunLoopTimer (main thread: 5s / 10s idle back-off; no speed-up while menu is open)
+  ├─ 1s host_statistics-only watch timer → 1s burst sampling on (u≥35% & +20pp) or
+  │    (new Firing && (u≥35% || mem_pressure≥2 Warn/Critical)); 60s cooldown, 6 ticks
   └─ Aggregator::sample()
        ├─ libproc: proc_listallpids + proc_pid_rusage (incl. PROC_PIDTASKINFO)
        ├─ appmeta / procinfo: localized names, icons and process attribution
@@ -208,7 +222,7 @@ CFRunLoopTimer (main thread: 5s / 10s idle back-off; no speed-up while menu is o
 
 | File | Responsibility |
 |---|---|
-| `src/main.rs` | CFRunLoop timer, adaptive interval, `AppState` (`thread_local` on main thread), alert/leak driving, `--dump` / `--selftest` / `--notify-test` |
+| `src/main.rs` | CFRunLoop timer, adaptive interval, 1 s watch timer & burst sampling, `AppState` (`thread_local` on main thread), alert/leak driving, `--dump` / `--selftest` / `--notify-test` / `--bench` |
 | `src/sampler.rs` | Process sampling & per-app aggregation, sorting, rotation queue, Lag Analysis, 1-minute peak window, `Row` model and text rendering, tooltip |
 | `src/alert.rs` | High-load alert pure state machine (three independent channels, duration + hysteresis, cooldown/repeat, gap protection) |
 | `src/leak.rs` | Memory-leak watch (600 s in-memory window, growth criteria and cooldown) |
@@ -266,7 +280,7 @@ A: 100% means one fully loaded core, so multi-core apps can exceed it. "Whole-ma
 - Network monitoring relies on the private `NetworkStatistics.framework` (same source as `nettop`/Activity Monitor); if a future macOS removes or renames its symbols, the Network column silently shows `-` (the shim logs one diagnostic line on failure).
 - Battery max-capacity parsing assumes the Apple Silicon `MaxCapacity` (percent) layout when `MaxCapacity <= 100`; verify on new hardware generations if the ioreg schema changes.
 - High-load alerts require system notification permission; once denied, no further prompt appears, but enabling permission later in System Settings takes effect without restarting the app.
-- The 1-minute peak and Lag Analysis only cover sample time (5s/10s cadence); spikes shorter than the sampling interval can be missed.
+- The 1-minute peak and Lag Analysis mainly cover sample time (5s/10s cadence); the 1 s watch timer escalates sampling for 6 ticks when a 1 s window has CPU ≥35% and +20 pp, or a new firing suspect appears with CPU ≥35% or memory pressure ≥2 (absolute Warn/Critical band; 60 s cooldown), targeting ≥2 s stalls. The 6 s post-window recap usually spans only one 5s/10s menu tick; sub-second spikes can still be missed.
 - "Quit App" is unavailable when the main process cannot be identified or the current user cannot signal it (no submenu is shown).
 - Ad-hoc signed local builds may be blocked by Gatekeeper; see [FAQ](#faq).
 

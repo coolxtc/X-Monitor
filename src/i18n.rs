@@ -75,6 +75,12 @@ define_msg!(
     ShowStorage,
     LaunchAtLogin,
     Language,
+    SettingsHiddenColumns,
+    HideCpu,
+    HideMem,
+    HideProc,
+    HideNet,
+    HideDisk,
     // 状态栏
     Sampling,
     // 内存看板
@@ -124,6 +130,12 @@ define_msg!(
     ExplainThreadStorm,
     ExplainBlocked,
     ExplainThrottled,
+    AdviceCpu,
+    AdviceMem,
+    AdviceDisk,
+    AdviceBackground,
+    BurstVerdict,
+    BurstVerdictTooltip,
     TopApp,
     StatusBarMode,
     StatusRotate,
@@ -196,6 +208,12 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             ShowStorage => "显示存储",
             LaunchAtLogin => "开机自启",
             Language => "语言",
+            SettingsHiddenColumns => "隐藏列",
+            HideCpu => "隐藏 CPU 列",
+            HideMem => "隐藏内存列",
+            HideProc => "隐藏进程数列",
+            HideNet => "隐藏网络列",
+            HideDisk => "隐藏磁盘列",
             Sampling => "采集中…",
             MemoryPressure => "内存压力",
             Normal => "正常",
@@ -240,6 +258,12 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             ExplainThreadStorm => "• 线程激增：线程数 {v} 但运行线程 ≤2，常见于线程风暴或锁争。",
             ExplainBlocked => "• 等待阻塞：上下文切换 {v} 次且 CPU 很低，线程可能在等锁或 I/O。",
             ExplainThrottled => "• 系统节流：macOS 因资源不足限制了该进程，通常为连带症状。",
+            AdviceCpu => "可尝试退出该应用",
+            AdviceMem => "内存紧张，考虑关闭高内存应用",
+            AdviceDisk => "等待磁盘任务完成",
+            AdviceBackground => "检查后台任务或系统限制",
+            BurstVerdict => "刚才 {s} 秒峰值：{app}（CPU {cpu}%）",
+            BurstVerdictTooltip => "1s 监听检测到 CPU 突增（≥35% 且 +20pp）或新 Firing（整机 CPU ≥35% / 内存压力 ≥2 Warn/Critical 绝对档位）后触发的 {s} 秒突发采样窗口 CPU 峰值；窗口结束后 6 秒内回看，随后恢复实时结论。",
             TopApp => "最高",
             StatusBarMode => "状态栏显示",
             StatusRotate => "应用轮播",
@@ -305,6 +329,12 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             ShowStorage => "Show Storage",
             LaunchAtLogin => "Launch at Login",
             Language => "Language",
+            SettingsHiddenColumns => "Hidden Columns",
+            HideCpu => "Hide CPU Column",
+            HideMem => "Hide Memory Column",
+            HideProc => "Hide Processes Column",
+            HideNet => "Hide Network Column",
+            HideDisk => "Hide Disk Column",
             Sampling => "Sampling…",
             MemoryPressure => "Mem Pressure",
             Normal => "Normal",
@@ -349,6 +379,12 @@ pub fn tr(lang: Lang, msg: Msg) -> &'static str {
             ExplainThreadStorm => "• Thread surge: {v} threads with ≤2 running, often thread storm or lock contention.",
             ExplainBlocked => "• Wait/stall: {v} context switches at low CPU, likely waiting on locks or I/O.",
             ExplainThrottled => "• Throttled: macOS limited this process due to resource starvation.",
+            AdviceCpu => "Try quitting the app",
+            AdviceMem => "Close a heavy app",
+            AdviceDisk => "Wait for disk tasks",
+            AdviceBackground => "Check background job",
+            BurstVerdict => "Peak in last {s}s: {app} (CPU {cpu}%)",
+            BurstVerdictTooltip => "CPU peak from the {s}s burst window triggered by a 1s watch CPU jump (≥35% & +20pp) or a new Firing (CPU ≥35% / mem pressure ≥2 Warn/Critical band); shown for 6s after the window ends, then live verdict resumes.",
             TopApp => "Top",
             StatusBarMode => "Status Bar",
             StatusRotate => "App Rotation",
@@ -411,6 +447,18 @@ mod tests {
         assert_eq!(tr(Lang::En, Sampling), "Sampling…");
         // CPU 缩写两种语言一致
         assert_eq!(tr(Lang::Zh, ColCpu), tr(Lang::En, ColCpu));
+        assert_eq!(tr(Lang::Zh, SettingsHiddenColumns), "隐藏列");
+        assert_eq!(tr(Lang::En, SettingsHiddenColumns), "Hidden Columns");
+        assert_eq!(tr(Lang::Zh, HideCpu), "隐藏 CPU 列");
+        assert_eq!(tr(Lang::En, HideCpu), "Hide CPU Column");
+        assert_eq!(tr(Lang::Zh, HideMem), "隐藏内存列");
+        assert_eq!(tr(Lang::En, HideMem), "Hide Memory Column");
+        assert_eq!(tr(Lang::Zh, HideProc), "隐藏进程数列");
+        assert_eq!(tr(Lang::En, HideProc), "Hide Processes Column");
+        assert_eq!(tr(Lang::Zh, HideNet), "隐藏网络列");
+        assert_eq!(tr(Lang::En, HideNet), "Hide Network Column");
+        assert_eq!(tr(Lang::Zh, HideDisk), "隐藏磁盘列");
+        assert_eq!(tr(Lang::En, HideDisk), "Hide Disk Column");
     }
 
     // 提取文案中 {...} 占位符名，用于中英文一致性校验
@@ -448,6 +496,10 @@ mod tests {
         assert!(placeholders(tr(Lang::En, AlertCpu)).contains("s"));
         assert!(Msg::ALL.contains(&ShowAppIcons));
         assert!(Msg::ALL.contains(&RotateSecondsOption));
+        assert!(Msg::ALL.contains(&SettingsHiddenColumns));
+        for msg in [HideCpu, HideMem, HideProc, HideNet, HideDisk] {
+            assert!(Msg::ALL.contains(&msg));
+        }
     }
 
     #[test]
@@ -463,5 +515,26 @@ mod tests {
             assert!(!desc.contains("512MB"));
             assert!(!desc.contains("512 MB"));
         }
+    }
+
+    #[test]
+    fn burst_verdict_tooltip_covers_both_trigger_branches() {
+        let zh = tr(Lang::Zh, Msg::BurstVerdictTooltip);
+        let en = tr(Lang::En, Msg::BurstVerdictTooltip);
+        for text in [zh, en] {
+            assert!(
+                placeholders(text).contains("s"),
+                "tooltip 缺少 {{s}} 占位符：{text}"
+            );
+            assert!(text.contains("35%"), "tooltip 缺少 CPU ≥35% 判据：{text}");
+            assert!(text.contains("20pp"), "tooltip 缺少 +20pp 判据：{text}");
+            assert!(text.contains("≥2"), "tooltip 缺少内存压力 ≥2 档位：{text}");
+            assert!(
+                text.contains("Warn/Critical"),
+                "tooltip 缺少 Warn/Critical 绝对档位说明：{text}"
+            );
+        }
+        assert!(zh.contains("新 Firing"));
+        assert!(en.contains("new Firing"));
     }
 }
