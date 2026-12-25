@@ -174,6 +174,30 @@ pub fn health() -> HealthInfo {
         .snapshot()
 }
 
+// 后台刷新守卫：无论正常完成还是 panic unwind 都释放 in_flight；
+// 异常退出按一次探测失败记短负 TTL，避免 probe_health 的 ObjC FFI panic 后永久短路
+struct RefreshGuard<'a> {
+    cell: &'a Mutex<HealthCache>,
+    finished: bool,
+}
+
+impl RefreshGuard<'_> {
+    fn finish(&mut self, result: Option<HealthInfo>, now: Instant) {
+        self.finished = true;
+        let mut guard = self.cell.lock().unwrap_or_else(|e| e.into_inner());
+        guard.finish_refresh(result, now);
+    }
+}
+
+impl Drop for RefreshGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut guard = self.cell.lock().unwrap_or_else(|e| e.into_inner());
+            guard.finish_refresh(None, Instant::now());
+        }
+    }
+}
+
 // 菜单展开/设置变更时调用；主线程只读缓存，TTL 过期时触发后台 stale-while-revalidate，
 // in_flight 合并并发请求防惊群
 pub fn refresh_health() {
@@ -189,10 +213,13 @@ pub fn refresh_health() {
     if !claimed {
         return;
     }
+    let mut guard = RefreshGuard {
+        cell,
+        finished: false,
+    };
     std::thread::spawn(move || {
         let result = probe_health();
-        let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
-        guard.finish_refresh(result, Instant::now());
+        guard.finish(result, Instant::now());
     });
 }
 
@@ -585,5 +612,25 @@ mod tests {
             || { Some(verified()) }
         ));
         assert_eq!(cell.lock().unwrap().snapshot(), verified());
+    }
+
+    #[test]
+    fn refresh_guard_releases_in_flight_on_unwind() {
+        let cell = Mutex::new(HealthCache::default());
+        {
+            let mut guard = cell.lock().unwrap();
+            assert!(guard.claim_refresh(false, Instant::now()));
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = RefreshGuard {
+                cell: &cell,
+                finished: false,
+            };
+            let _ = &mut guard;
+            panic!("simulated ObjC panic");
+        }));
+        let cache = cell.lock().unwrap();
+        assert!(!cache.in_flight);
+        assert!(cache.last_fail_at.is_some());
     }
 }

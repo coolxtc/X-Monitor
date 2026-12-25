@@ -69,10 +69,26 @@ static void *load_fn(void *handle, const char *name) {
     return dlsym(handle, name);
 }
 
-// 启动失败：回滚 g_started 并只打印一次原因。
+// 启动失败：释放 dlopen 句柄并清空已解析符号，回滚 g_started 并只打印一次原因。
 // Rust 侧（netinfo.rs:77）只在 refresher 线程首次运行时调用一次 start，失败后不会再重试，
 // 因此启动失败意味着网络速率在本进程生命周期内持续为空，此处回滚仅维持状态一致性。
-static void start_failed(const char *reason) {
+// 所有失败分支均在 g_queue 发布之前，清空符号不会与队列回调并发。
+static void start_failed(void *handle, const char *reason) {
+    if (handle) {
+        dlclose(handle);
+        g_key_pid = NULL;
+        g_key_rx_bytes = NULL;
+        g_key_tx_bytes = NULL;
+        p_manager_create = NULL;
+        p_manager_destroy = NULL;
+        p_manager_add_all_tcp = NULL;
+        p_manager_add_all_udp = NULL;
+        p_manager_query_all_updates = NULL;
+        p_source_query_description = NULL;
+        p_source_set_description_block = NULL;
+        p_source_set_counts_block = NULL;
+        p_source_set_removed_block = NULL;
+    }
     pthread_mutex_lock(&g_lock);
     g_started = false;
     pthread_mutex_unlock(&g_lock);
@@ -262,7 +278,7 @@ void xm_netstat_start(void) {
             RTLD_LAZY | RTLD_LOCAL);
     }
     if (!handle) {
-        start_failed("dlopen NetworkStatistics failed");
+        start_failed(NULL, "dlopen NetworkStatistics failed");
         return;
     }
 
@@ -286,10 +302,11 @@ void xm_netstat_start(void) {
         load_fn(handle, "NStatSourceSetRemovedBlock");
 
     if (!g_key_pid || !g_key_rx_bytes || !g_key_tx_bytes || !p_manager_create ||
-        !p_manager_add_all_tcp || !p_manager_add_all_udp || !p_manager_query_all_updates ||
-        !p_source_query_description || !p_source_set_description_block ||
-        !p_source_set_counts_block || !p_source_set_removed_block) {
-        start_failed("missing required symbols");
+        !p_manager_destroy || !p_manager_add_all_tcp || !p_manager_add_all_udp ||
+        !p_manager_query_all_updates || !p_source_query_description ||
+        !p_source_set_description_block || !p_source_set_counts_block ||
+        !p_source_set_removed_block) {
+        start_failed(handle, "missing required symbols");
         return;
     }
 
@@ -297,7 +314,7 @@ void xm_netstat_start(void) {
     // 菜单若已在启动期间展开，这里立即补一次激活（activate_on_queue 幂等）
     dispatch_queue_t queue = dispatch_queue_create("com.echo.x-monitor.netstat", DISPATCH_QUEUE_SERIAL);
     if (!queue) {
-        start_failed("dispatch_queue_create failed");
+        start_failed(handle, "dispatch_queue_create failed");
         return;
     }
     pthread_mutex_lock(&g_lock);

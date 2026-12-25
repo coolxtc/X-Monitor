@@ -7,15 +7,6 @@ use crate::sampler::{Row, RowAction, Snapshot, SuspectApp, SuspectReason};
 
 const NAME_W: usize = 21; // 名称列（193pt）扣除图标与间距（24pt）后的显示宽度
 
-// 数据列规范顺序（Cpu / Mem / Count / Net / Disk），与 layout::ALL_DATA_COLUMNS 一致
-const DATA_COLUMNS: [SortKey; 5] = [
-    SortKey::Cpu,
-    SortKey::Mem,
-    SortKey::Count,
-    SortKey::Net,
-    SortKey::Disk,
-];
-
 // 表头各列的显示文本（供自定义 view 的独立 label 更新，与数据列像素对齐）
 // 排序列在文案后加空格 + 方向箭头（macOS Finder 风格），不贴着文字
 pub fn header_labels(lang: Lang) -> Vec<String> {
@@ -26,14 +17,6 @@ pub fn header_labels(lang: Lang) -> Vec<String> {
             Some(key) if key == pref.key => format!("{} {}", tr(lang, col.title), pref.dir.arrow()),
             _ => tr(lang, col.title).to_string(),
         })
-        .collect()
-}
-
-fn visible_data_columns(hidden: &[SortKey]) -> Vec<SortKey> {
-    DATA_COLUMNS
-        .iter()
-        .copied()
-        .filter(|key| !hidden.contains(key))
         .collect()
 }
 
@@ -225,7 +208,7 @@ pub fn render_rows(snap: &Snapshot) -> Vec<Row> {
     let hidden = config::hidden_column_keys(snap.settings);
     // 表头与数据行共享同一份动态布局，避免外部直接调 render_rows 时表头停留在旧列集合
     layout::sync_table_tabs(&hidden);
-    let cols = visible_data_columns(&hidden);
+    let cols = layout::visible_data_columns(&hidden);
     let mut rows = Vec::new();
     rows.push(Row::Header(header_labels(lang).join("\t")));
     rows.push(Row::Sep);
@@ -432,8 +415,18 @@ mod tests {
     use crate::meminfo::MemInfo;
     use crate::sampler::{AppStat, RotationView, SuspectApp, SuspectReason};
 
-    fn test_guard() -> crate::layout::TestLayoutGuard {
-        crate::layout::test_layout_lock()
+    fn mem_info(gb: f64) -> MemInfo {
+        MemInfo {
+            pressure_free: 0,
+            pressure_state: 0,
+            physical_gb: gb,
+            used_gb: gb,
+            cached_gb: gb,
+            swap_used_gb: gb,
+            app_gb: gb,
+            wired_gb: gb,
+            compressed_gb: gb,
+        }
     }
 
     fn test_app(name: &str, cpu: f64, net_rate: f64) -> AppStat {
@@ -463,17 +456,7 @@ mod tests {
             peak: None,
             total_procs: 0,
             has_cpu: true,
-            mem: MemInfo {
-                pressure_free: 0,
-                pressure_state: 0,
-                physical_gb: 0.0,
-                used_gb: 0.0,
-                cached_gb: 0.0,
-                swap_used_gb: 0.0,
-                app_gb: 0.0,
-                wired_gb: 0.0,
-                compressed_gb: 0.0,
-            },
+            mem: mem_info(0.0),
             batt: Default::default(),
             storage: Default::default(),
             sys_cpu: 12.0,
@@ -523,7 +506,7 @@ mod tests {
 
     #[test]
     fn render_rows_full_columns_align_header_and_data() {
-        let _g = test_guard();
+        let _g = crate::layout::test_layout_lock();
         let settings = settings_with_hidden(&[]);
         layout::sync_table_tabs(&config::hidden_column_keys(settings));
         let snap = test_snap(settings, vec![test_app("Chrome", 25.0, 2048.0)]);
@@ -553,7 +536,7 @@ mod tests {
 
     #[test]
     fn render_rows_hidden_columns_keep_header_and_data_aligned() {
-        let _g = test_guard();
+        let _g = crate::layout::test_layout_lock();
         let hidden = [SortKey::Cpu, SortKey::Net];
         let settings = settings_with_hidden(&hidden);
         layout::sync_table_tabs(&config::hidden_column_keys(settings));
@@ -581,7 +564,7 @@ mod tests {
 
     #[test]
     fn render_rows_totals_match_visible_columns() {
-        let _g = test_guard();
+        let _g = crate::layout::test_layout_lock();
         let settings = settings_with_hidden(&[]);
         layout::sync_table_tabs(&config::hidden_column_keys(settings));
         let snap = test_snap(settings, vec![test_app("Chrome", 25.0, 2048.0)]);
@@ -614,7 +597,7 @@ mod tests {
 
     #[test]
     fn render_rows_board_lines_fit_dynamic_board_tabs() {
-        let _g = test_guard();
+        let _g = crate::layout::test_layout_lock();
         let combos: [(Lang, &[SortKey]); 3] = [
             (
                 Lang::En,
@@ -631,17 +614,7 @@ mod tests {
             settings.show_lag_analysis = true;
             let mut snap = test_snap(settings, Vec::new());
             // 超长数值 + 中英混合标签，确保各栏都能触发截断
-            snap.mem = MemInfo {
-                pressure_free: 0,
-                pressure_state: 0,
-                physical_gb: 1e12,
-                used_gb: 1e12,
-                cached_gb: 1e12,
-                swap_used_gb: 1e12,
-                app_gb: 1e12,
-                wired_gb: 1e12,
-                compressed_gb: 1e12,
-            };
+            snap.mem = mem_info(1e12);
             let rows = render_rows(&snap);
             let board: Vec<&str> = rows
                 .iter()
@@ -670,9 +643,39 @@ mod tests {
         }
     }
 
+    // 紧界校验：正文实测宽度不超预算，再多放一个源串字符加省略号必然超预算；
+    // 用真实 AppKit 宽度判定，可检出按字符数/显示宽度截断导致的欠填或溢出
+    fn assert_tight_truncation(src: &str, text: &str, max_width: f64) {
+        let font = crate::menu::FONT_SIZE;
+        assert!(
+            crate::objc::menu_text_width(text, font) <= max_width,
+            "正文超出预算：{text}"
+        );
+        assert!(text.ends_with('…'), "长文本应已被截断：{text}");
+        let prefix = text.strip_suffix('…').unwrap();
+        assert!(src.starts_with(prefix), "截断结果与源串不一致：{text}");
+        let next = src[prefix.len()..].chars().next().unwrap();
+        assert!(
+            crate::objc::menu_text_width(&format!("{prefix}{next}…"), font) > max_width,
+            "截断未用满预算：{text}"
+        );
+    }
+
+    fn assert_tight_verdict(src: &str, verdict: &str, budget: f64) {
+        let font = crate::menu::FONT_SIZE;
+        let mark = "  ⓘ";
+        let body_budget = budget - crate::objc::menu_text_width(mark, font) - 8.0;
+        assert!(verdict.ends_with(mark), "结论不应丢失提示标记：{verdict}");
+        assert!(
+            crate::objc::menu_text_width(verdict, font) <= budget,
+            "卡顿结论超出 data_end：{verdict}"
+        );
+        assert_tight_truncation(src, verdict.strip_suffix(mark).unwrap(), body_budget);
+    }
+
     #[test]
     fn render_rows_full_columns_verdict_uses_data_end_budget() {
-        let _g = test_guard();
+        let _g = crate::layout::test_layout_lock();
         let mut settings = settings_with_hidden(&[]);
         settings.lang = Lang::En;
         settings.show_lag_analysis = true;
@@ -701,40 +704,25 @@ mod tests {
             .unwrap();
         let budget = layout::data_end();
         assert_eq!(budget, layout::HEADER_WIDTH - layout::HEADER_RIGHT_PAD);
-        let mark = "  ⓘ";
-        let mark_w = crate::objc::menu_text_width(mark, crate::menu::FONT_SIZE);
         let (reason, _) = suspect_texts(&snap.suspects[0], snap.settings.lang);
         let advice = verdict_advice(SuspectReason::SustainedCpu, snap.settings.lang);
-        let body = crate::objc::truncate_menu_text(
-            &format!(
-                "{} — {} · {}",
-                truncate(&snap.suspects[0].display, 40),
-                reason,
-                advice
-            ),
-            (budget - mark_w - 8.0).max(0.0),
-            crate::menu::FONT_SIZE,
+        let src = format!(
+            "{} — {} · {}",
+            truncate(&snap.suspects[0].display, 40),
+            reason,
+            advice
         );
-        assert!(body.ends_with('…'), "长结论应已被截断：{body}");
-        let expected = format!("{body}{mark}");
-        assert_eq!(verdict, expected);
-        assert!(verdict.ends_with("  ⓘ"), "结论不应丢失提示标记：{verdict}");
-        assert!(
-            crate::objc::menu_text_width(verdict, crate::menu::FONT_SIZE) <= budget,
-            "卡顿结论超出 data_end：{verdict}"
-        );
+        assert_tight_verdict(&src, verdict, budget);
 
         // 隐藏列后，最终截断预算同样随 data_end() 收缩
         let hidden = [SortKey::Cpu, SortKey::Mem, SortKey::Count, SortKey::Net];
         let mut narrow = settings_with_hidden(&hidden);
         narrow.lang = Lang::En;
         narrow.show_lag_analysis = true;
+        let override_src =
+            "An extremely long verdict sentence that must be truncated to the narrow panel";
         let mut snap = test_snap(narrow, Vec::new());
-        snap.verdict_override = Some((
-            "An extremely long verdict sentence that must be truncated to the narrow panel"
-                .to_string(),
-            String::new(),
-        ));
+        snap.verdict_override = Some((override_src.to_string(), String::new()));
         let narrow_rows = render_rows(&snap);
         let narrow_verdict = narrow_rows
             .iter()
@@ -747,18 +735,50 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert!(narrow_verdict.ends_with('…'));
+        assert_tight_truncation(override_src, narrow_verdict, layout::data_end() - 8.0);
+
+        // 中英混合长名同样按真实 AppKit 宽度截断，不能退化成按字符数/显示宽度截断
+        let mut mixed_settings = settings_with_hidden(&hidden);
+        mixed_settings.lang = Lang::En;
+        mixed_settings.show_lag_analysis = true;
+        let mut mixed_snap = test_snap(mixed_settings, Vec::new());
+        let display = "超长中文应用名VeryLongEnglishSuffixForMixedScriptVerdictBudget";
+        mixed_snap.suspects.push(SuspectApp {
+            name: display.to_string(),
+            display: display.to_string(),
+            reasons: vec![
+                (SuspectReason::SustainedCpu, "150".to_string()),
+                (SuspectReason::PageThrash, "80".to_string()),
+                (SuspectReason::DiskIo, "300".to_string()),
+            ],
+        });
+        let (reason, _) = suspect_texts(&mixed_snap.suspects[0], Lang::En);
+        let advice = verdict_advice(SuspectReason::SustainedCpu, Lang::En);
+        let mixed_src = format!("{} — {} · {}", truncate(display, 40), reason, advice);
+        let mixed_rows = render_rows(&mixed_snap);
+        let mixed_verdict = mixed_rows
+            .iter()
+            .find_map(|r| match r {
+                Row::LagVerdict {
+                    hidden: false,
+                    text,
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap();
         assert!(
-            crate::objc::menu_text_width(narrow_verdict, crate::menu::FONT_SIZE)
-                <= layout::data_end()
+            mixed_verdict.starts_with("超长中文应用名"),
+            "中英混合名应保留中文前缀：{mixed_verdict}"
         );
+        assert_tight_verdict(&mixed_src, mixed_verdict, layout::data_end());
         layout::sync_table_tabs(&[]);
     }
 
     // 窄面板下嫌疑人槽位按真实 AppKit 宽度截断，并保住尾部 ⓘ 标记
     #[test]
     fn render_rows_suspect_slots_fit_narrow_panel_and_keep_mark() {
-        let _g = test_guard();
+        let _g = crate::layout::test_layout_lock();
         let hidden = [SortKey::Cpu, SortKey::Mem, SortKey::Count, SortKey::Net];
         let mut settings = settings_with_hidden(&hidden);
         settings.lang = Lang::En;
@@ -826,7 +846,7 @@ mod tests {
     // 窄面板下自动生成结论（非 verdict_override）保留 ⓘ 且不超 data_end()
     #[test]
     fn render_rows_narrow_auto_verdict_keeps_mark() {
-        let _g = test_guard();
+        let _g = crate::layout::test_layout_lock();
         let hidden = [SortKey::Cpu, SortKey::Mem, SortKey::Count, SortKey::Net];
         let mut settings = settings_with_hidden(&hidden);
         settings.lang = Lang::En;

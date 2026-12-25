@@ -4,7 +4,7 @@ A macOS menu-bar performance monitor that aggregates CPU, memory, process count,
 
 English | [简体中文](README.zh-CN.md)
 
-[![CI](https://github.com/coolxtc/X-Monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/coolxtc/X-Monitor/actions/workflows/ci.yml)
+[![CI](https://github.com/coolxtc/X-Monitor/actions/workflows/release.yml/badge.svg)](https://github.com/coolxtc/X-Monitor/actions/workflows/release.yml)
 [![Release](https://img.shields.io/github/v/release/coolxtc/X-Monitor)](https://github.com/coolxtc/X-Monitor/releases)
 [![License](https://img.shields.io/github/license/coolxtc/X-Monitor)](LICENSE)
 ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
@@ -131,7 +131,7 @@ Settings take effect immediately (the menu is rebuilt outside AppKit menu tracki
 ### Self-tests
 
 ```bash
-cargo test                     # 199 unit tests
+cargo test                     # 206 unit tests
 cargo clippy --all-targets -- -D warnings
 cargo run -- --dump            # print one menu snapshot as text lines to stdout
 cargo run -- --selftest        # headless check: ObjC target, menu build and update
@@ -144,10 +144,10 @@ cargo run -- --selftest        # headless check: ObjC target, menu build and upd
 
 ```bash
 cargo build --release
-python3 scripts/bench.py --rounds 12 --label "A/B"   # single-process ABBA paired experiment, mean + 95% CI
+python3 scripts/bench.py --rounds 12 --label "A/B"   # single-process ABBA paired experiment, mean + 95% CI + A-state guard
 ```
 
-`scripts/bench.py` samples external `WindowServer` CPU by differencing `ps` cumulative CPU time alongside the process's own `RUSAGE_SELF` increments — `--bench` itself cannot observe `WindowServer`. Always use paired alternating A/B rounds; unpaired "before vs after" deltas are dominated by compositor baseline noise.
+`scripts/bench.py` samples external `WindowServer` CPU by differencing `ps` cumulative CPU time alongside the process's own `RUSAGE_SELF` increments — `--bench` itself cannot observe `WindowServer`. Always use paired alternating A/B rounds; unpaired "before vs after" deltas are dominated by compositor baseline noise. After discarding the first 2 warmup ticks, it also enforces absolute ceilings on A-state mean `sample_ms ≤ 25`, `status_ms ≤ 10` and `self_core_pct ≤ 1.5`, exiting non-zero on violation (used as the 12-round guard in `release.yml` Checks).
 
 ## Configuration Reference
 
@@ -254,7 +254,7 @@ CFRunLoopTimer (main thread: 5s / 10s idle back-off; no speed-up while menu is o
 - **Child apps follow their parent**: a process is attributed to the outermost user application in its ppid chain, so helpers and sub-apps launched by an app aggregate into the parent; helper bundles are not used for names or icons.
 - **Background collection does not block the main thread**: network and battery collection run only while the menu is open and are served from background caches; the first battery read runs synchronously on menu open, all later reads are asynchronous.
 - **Single-threaded UI**: timer callbacks, menu actions and header clicks all run on the AppKit main thread; shared state uses `thread_local` with no locks.
-- **CI**: GitHub Actions runs `cargo fmt --check`, `cargo test`, `clippy -D warnings`, `--selftest`, `--dump` and a release build on `macos-latest`; the release workflow builds a universal DMG on `v*` tags and uploads it to GitHub Releases.
+- **CI**: The `Checks` step of `.github/workflows/release.yml` runs `cargo fmt --check`, `cargo test`, `clippy -D warnings`, `--selftest`, `--dump`, `cargo build --release` and the 12-round `scripts/bench.py --rounds 12` performance guard on `macos-latest`; the same workflow builds a universal DMG on `v*` tags and uploads it to GitHub Releases.
 
 ## FAQ
 

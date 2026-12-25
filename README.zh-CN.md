@@ -4,7 +4,7 @@
 
 [English](README.md) | 简体中文
 
-[![CI](https://github.com/coolxtc/X-Monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/coolxtc/X-Monitor/actions/workflows/ci.yml)
+[![CI](https://github.com/coolxtc/X-Monitor/actions/workflows/release.yml/badge.svg)](https://github.com/coolxtc/X-Monitor/actions/workflows/release.yml)
 [![Release](https://img.shields.io/github/v/release/coolxtc/X-Monitor)](https://github.com/coolxtc/X-Monitor/releases)
 [![License](https://img.shields.io/github/license/coolxtc/X-Monitor)](LICENSE)
 ![macOS](https://img.shields.io/badge/platform-macOS-lightgrey)
@@ -131,7 +131,7 @@ cargo run --release
 ### 自检与测试
 
 ```bash
-cargo test                     # 199 个单元测试
+cargo test                     # 206 个单元测试
 cargo clippy --all-targets -- -D warnings
 cargo run -- --dump            # stdout 打印一份菜单文本快照
 cargo run -- --selftest        # 无界面自检：ObjC target、菜单构建与更新
@@ -144,10 +144,10 @@ cargo run -- --selftest        # 无界面自检：ObjC target、菜单构建与
 
 ```bash
 cargo build --release
-python3 scripts/bench.py --rounds 12 --label "A/B"   # 单进程 ABBA 交替配对实验，输出均值与 95% CI
+python3 scripts/bench.py --rounds 12 --label "A/B"   # 单进程 ABBA 交替配对实验，输出均值、95% CI 与 A 态绝对上限护栏
 ```
 
-`scripts/bench.py` 通过差分外部 `WindowServer` 的 `ps` 累计 CPU 时间与本进程 `RUSAGE_SELF` 增量观测开销——`--bench` 自身看不到 `WindowServer`。必须用交替配对 A/B 轮次；非配对的「操作前后」差值会被合成器基线噪声淹没。
+`scripts/bench.py` 通过差分外部 `WindowServer` 的 `ps` 累计 CPU 时间与本进程 `RUSAGE_SELF` 增量观测开销——`--bench` 自身看不到 `WindowServer`。必须用交替配对 A/B 轮次；非配对的「操作前后」差值会被合成器基线噪声淹没。丢弃前 2 拍冷启动预热后，脚本还对 A 态有效样本均值施加绝对上限：`sample_ms ≤ 25`、`status_ms ≤ 10`、`self_core_pct ≤ 1.5`，超限返回非零（即 `release.yml` Checks 中的 12 轮基准护栏）。
 
 ## 配置参考
 
@@ -254,7 +254,7 @@ CFRunLoopTimer（主线程，5s / 10s 空闲降频；菜单展开不提频）
 - **子应用归属父应用**：进程沿 ppid 链归属到最外层用户应用，由某应用拉起的 Helper 与子 app 合并到父应用统计；Helper bundle 不用于名称和图标。
 - **后台采集不阻塞主线程**：网络与电池采集仅在菜单展开时启动并走后台缓存；首次电池读取在展开时同步执行，其余均为异步。
 - **事件都在主线程**：定时器回调、菜单 action 与表头点击均运行在 AppKit 主线程，共享状态用 `thread_local` 无需锁。
-- **CI**：GitHub Actions 在 `macos-latest` 上运行 `cargo fmt --check`、`cargo test`、`clippy -D warnings`、`--selftest`、`--dump` 与 `cargo build --release`；发布工作流在 `v*` tag 上生成 universal DMG 并上传到 Release。
+- **CI**：`.github/workflows/release.yml` 的 `Checks` 步骤在 `macos-latest` 上运行 `cargo fmt --check`、`cargo test`、`clippy -D warnings`、`--selftest`、`--dump`、`cargo build --release` 与 12 轮 `scripts/bench.py --rounds 12` 性能护栏；同一工作流在 `v*` tag 上生成 universal DMG 并上传到 Release。
 
 ## 常见问题
 

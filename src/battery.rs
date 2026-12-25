@@ -95,16 +95,25 @@ fn refresher_loop() {
             }
             ctrl.generation
         };
-        let info = read_fresh();
-        *cache().lock().unwrap() = info;
-        if !info.valid {
-            // 无电池/读取失败：仅当本轮激活仍有效时标记，避免吞掉期间的新激活请求；
-            // 随后回到 Condvar 等待下次激活/展开，避免台式机空转 fork
-            let mut ctrl = lock.lock().unwrap();
-            if ctrl.active && ctrl.generation == generation {
-                ctrl.no_battery = true;
+        match read_fresh() {
+            Some(info) => {
+                *cache().lock().unwrap() = info;
+                if !info.valid {
+                    // 解析完成但无电池：仅当本轮激活仍有效时标记，避免吞掉期间的新激活请求；
+                    // 随后回到 Condvar 等待下次激活/展开，避免台式机空转 fork
+                    let mut ctrl = lock.lock().unwrap();
+                    if ctrl.active && ctrl.generation == generation {
+                        ctrl.no_battery = true;
+                    }
+                    continue;
+                }
             }
-            continue;
+            // ioreg 执行失败是瞬时错误，不能当作无电池永久停刷；短退避后重试
+            None => {
+                *cache().lock().unwrap() = BatteryInfo::default();
+                wait_backoff(lock, cv, generation, RETRY_BACKOFF);
+                continue;
+            }
         }
         loop {
             let (ctrl, _) = cv
@@ -118,22 +127,49 @@ fn refresher_loop() {
             if stop {
                 break;
             }
-            let info = read_fresh();
-            *cache().lock().unwrap() = info;
-            if !info.valid {
-                let mut ctrl = lock.lock().unwrap();
-                if ctrl.active && ctrl.generation == generation {
-                    ctrl.no_battery = true;
+            match read_fresh() {
+                Some(info) => {
+                    *cache().lock().unwrap() = info;
+                    if !info.valid {
+                        let mut ctrl = lock.lock().unwrap();
+                        if ctrl.active && ctrl.generation == generation {
+                            ctrl.no_battery = true;
+                        }
+                        break;
+                    }
                 }
-                break;
+                None => {
+                    *cache().lock().unwrap() = BatteryInfo::default();
+                    if wait_backoff(lock, cv, generation, RETRY_BACKOFF) {
+                        break;
+                    }
+                }
             }
         }
     }
 }
 
-const IOREG_TIMEOUT: Duration = Duration::from_secs(2);
+// 短退避等待，期间若激活状态/代号改变则立即返回 true（需回到外层重新同步）；
+// 超时且状态未变返回 false（可重试）
+fn wait_backoff(
+    lock: &'static Mutex<Control>,
+    cv: &'static Condvar,
+    generation: u64,
+    backoff: Duration,
+) -> bool {
+    let (ctrl, _) = cv
+        .wait_timeout_while(lock.lock().unwrap(), backoff, |c| {
+            !c.should_wait() && c.generation == generation
+        })
+        .unwrap();
+    ctrl.should_wait() || ctrl.generation != generation
+}
 
-fn read_fresh() -> BatteryInfo {
+const IOREG_TIMEOUT: Duration = Duration::from_secs(2);
+const RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+// None = ioreg 执行失败（spawn/超时/读 stdout），Some(valid=false) = 正常执行但无电池
+fn read_fresh() -> Option<BatteryInfo> {
     let mut child = match Command::new("/usr/sbin/ioreg")
         .args(["-r", "-c", "AppleSmartBattery"])
         .stdin(Stdio::null())
@@ -142,7 +178,7 @@ fn read_fresh() -> BatteryInfo {
         .spawn()
     {
         Ok(c) => c,
-        Err(_) => return BatteryInfo::default(),
+        Err(_) => return None,
     };
     let deadline = Instant::now() + IOREG_TIMEOUT;
     loop {
@@ -154,31 +190,96 @@ fn read_fresh() -> BatteryInfo {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return BatteryInfo::default();
+                return None;
             }
         }
     }
     let mut out = String::new();
     if let Some(mut stdout) = child.stdout.take() {
         if stdout.read_to_string(&mut out).is_err() {
-            return BatteryInfo::default();
+            return None;
         }
     }
-    parse_ioreg(&out)
+    Some(parse_ioreg(&out))
+}
+
+fn field_u64(block: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{}\" = ", key);
+    let rest = block.find(&needle).map(|i| &block[i + needle.len()..])?;
+    let s = rest.trim_start();
+    let end = s.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(s.len());
+    s[..end].parse().ok()
+}
+
+// 按 `+-o AppleSmartBattery` 切分 ioreg 对象块，避免多电池实例时跨对象混拼字段；
+// 无对象头（单测夹具）时返回空列表，由调用方把整段视作单块
+fn battery_blocks(out: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut pos = 0usize;
+    let mut start: Option<usize> = None;
+    for part in out.split_inclusive('\n') {
+        let trimmed = part.trim_start();
+        if let Some(header) = trimmed.strip_prefix("+-o ") {
+            if let Some(s) = start.take() {
+                blocks.push(&out[s..pos]);
+            }
+            let is_battery = header
+                .trim_start()
+                .strip_prefix("AppleSmartBattery")
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace));
+            if is_battery {
+                start = Some(pos);
+            }
+        }
+        pos += part.len();
+    }
+    if let Some(s) = start {
+        blocks.push(&out[s..]);
+    }
+    blocks
+}
+
+// 块选择优先级：有有效字段 > BatteryInstalled = Yes > 字段更完整
+fn battery_block_score(block: &str) -> (bool, bool, usize) {
+    const NUMERIC_KEYS: [&str; 6] = [
+        "CurrentCapacity",
+        "MaxCapacity",
+        "DesignCapacity",
+        "AppleRawMaxCapacity",
+        "CycleCount",
+        "Temperature",
+    ];
+    let mut fields = NUMERIC_KEYS
+        .iter()
+        .filter(|k| field_u64(block, k).is_some())
+        .count();
+    if block.contains("\"ExternalConnected\" = ") {
+        fields += 1;
+    }
+    (
+        fields > 0,
+        block.contains("\"BatteryInstalled\" = Yes"),
+        fields,
+    )
 }
 
 // 从 ioreg 文本解析电池字段（单独拆出便于单测）
 fn parse_ioreg(out: &str) -> BatteryInfo {
-    let get = |key: &str| -> Option<u64> {
-        let needle = format!("\"{}\" = ", key);
-        let rest = out.find(&needle).map(|i| &out[i + needle.len()..])?;
-        let s = rest.trim_start();
-        let end = s.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(s.len());
-        s[..end].parse().ok()
-    };
-    let current = get("CurrentCapacity").unwrap_or(0);
-    let max = get("MaxCapacity").unwrap_or(0);
-    let design = get("DesignCapacity").unwrap_or(0);
+    let blocks = battery_blocks(out);
+    if blocks.is_empty() {
+        return parse_battery_block(out);
+    }
+    blocks
+        .into_iter()
+        .max_by_key(|block| battery_block_score(block))
+        .map(parse_battery_block)
+        .unwrap_or_default()
+}
+
+fn parse_battery_block(out: &str) -> BatteryInfo {
+    let current = field_u64(out, "CurrentCapacity").unwrap_or(0);
+    let max = field_u64(out, "MaxCapacity").unwrap_or(0);
+    let design = field_u64(out, "DesignCapacity").unwrap_or(0);
     let percent = current
         .saturating_mul(100)
         .checked_div(max)
@@ -186,16 +287,18 @@ fn parse_ioreg(out: &str) -> BatteryInfo {
         .min(100) as u32;
     // Apple Silicon 上 MaxCapacity 已是 0–100 的百分比（DesignCapacity 仍是 mAh），
     // 需改用 AppleRawMaxCapacity / DesignCapacity 计算最大容量；x86 沿用原公式
-    let raw = get("AppleRawMaxCapacity").unwrap_or(0);
+    let raw = field_u64(out, "AppleRawMaxCapacity").unwrap_or(0);
     let max_capacity = (if max <= 100 && raw > 0 && design > 0 {
         raw.saturating_mul(100) / design
     } else {
         max.saturating_mul(100).checked_div(design).unwrap_or(100)
     })
     .min(100) as u32;
-    let cycles = get("CycleCount").unwrap_or(0).min(u32::MAX as u64) as u32;
+    let cycles = field_u64(out, "CycleCount")
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
     // Temperature 单位是 1/100 °C；外部输出夹到 0..=200°C，避免异常值直接进菜单
-    let temp = get("Temperature").unwrap_or(0).min(20_000) as f64 / 100.0;
+    let temp = field_u64(out, "Temperature").unwrap_or(0).min(20_000) as f64 / 100.0;
     let external = out.contains("\"ExternalConnected\" = Yes");
     BatteryInfo {
         percent,
@@ -275,6 +378,38 @@ mod tests {
         assert_eq!(info.cycles, 780);
         assert_eq!(info.temp_c, 31.0);
         assert!(info.external);
+    }
+
+    #[test]
+    fn parse_ioreg_picks_installed_battery_block_without_mixing() {
+        let out = "\
++-o AppleSmartBattery  <class AppleSmartBattery, id 0x1>
+  | {
+  |   \"BatteryInstalled\" = No
+  |   \"MaxCapacity\" = 0
+  |   \"CurrentCapacity\" = 0
+  |   \"DesignCapacity\" = 5000
+  |   \"CycleCount\" = 999
+  |   \"Temperature\" = 2000
+  |   \"ExternalConnected\" = Yes
+  | }
++-o AppleSmartBattery  <class AppleSmartBattery, id 0x2>
+  | {
+  |   \"BatteryInstalled\" = Yes
+  |   \"MaxCapacity\" = 2810
+  |   \"CurrentCapacity\" = 1405
+  |   \"DesignCapacity\" = 5088
+  |   \"CycleCount\" = 780
+  |   \"Temperature\" = 3100
+  |   \"ExternalConnected\" = No
+  | }
+";
+        let info = parse_ioreg(out);
+        assert!(info.valid);
+        assert_eq!(info.percent, 50);
+        assert_eq!(info.cycles, 780);
+        assert_eq!(info.temp_c, 31.0);
+        assert!(!info.external);
     }
 
     // Apple Silicon 形态：MaxCapacity/CurrentCapacity 是百分比，DesignCapacity 是 mAh

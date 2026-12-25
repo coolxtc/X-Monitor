@@ -84,6 +84,13 @@ pub fn release(obj: Id) {
     }
 }
 
+// 为调用方取得一个 +0 autorelease 引用（调用方需处于 AutoreleasePool 内）：
+// 在缓存锁内调用可保证对象在池排空前不被并发释放，且无需调用方手动 release。
+pub fn retain_autorelease(obj: Id) -> Id {
+    let retained = call0(obj, sel_c(c"retain")); // +1
+    call0(retained, sel_c(c"autorelease")) // 交当前池，调用方 +0
+}
+
 pub fn sel(name: &str) -> Sel {
     let c = std::ffi::CString::new(name).unwrap();
     unsafe { sel_registerName(c.as_ptr()) }
@@ -1363,6 +1370,7 @@ mod tests {
     #[test]
     fn set_app_title_embeds_attachment() {
         let _g = crate::layout::test_layout_lock();
+        let _pool = AutoreleasePool::new();
         let _app = call0(class("NSApplication"), sel("sharedApplication"));
         let text = "▰▰▰▰▰\tActivity Monitor\t12.3%\t100M\t2p\t-\t-";
         let item = new_menu_item(text);

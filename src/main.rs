@@ -387,6 +387,11 @@ fn watch_burst_decision(show_lag_analysis: bool, s: &BurstSignal) -> (bool, f64)
     (should_start_burst(s), s.u)
 }
 
+// 网络列隐藏时不启动私有框架订阅与后台刷新，避免无展示价值的开销
+fn net_collection_enabled(settings: config::Settings) -> bool {
+    !config::is_column_hidden(settings, layout::SortKey::Net)
+}
+
 // 所有访问都发生在主线程（timer 回调、菜单点击/展开回调、main 初始化）
 thread_local! {
     static STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
@@ -462,12 +467,13 @@ unsafe extern "C" fn apply_menu_events_callback(timer: CFRunLoopTimerRef, _info:
                 netinfo::set_active(false);
                 battery::set_active(false);
             } else {
-                netinfo::set_active(true);
-                battery::set_active(config::settings().show_battery);
+                let settings = config::settings();
+                netinfo::set_active(net_collection_enabled(settings));
+                battery::set_active(settings.show_battery);
                 refresh_on_menu_open(state);
                 // 网络速率在展开约 1.2s 后出首帧，提前一次 tick 补齐菜单显示；
-                // 突发窗口期间不得覆盖 1s 节奏
-                if state.burst_ticks_left == 0 {
+                // 突发窗口期间不得覆盖 1s 节奏；网络列隐藏时无需补采
+                if net_collection_enabled(settings) && state.burst_ticks_left == 0 {
                     schedule_next_fire(state, 1.2);
                 }
             }
@@ -749,8 +755,9 @@ fn apply_settings() {
         {
             state.agg.clear_suspect_tracks();
         }
-        // 菜单保持展开时切换「显示电池」也要立即同步采集状态
+        // 菜单保持展开时切换「显示电池」或隐藏列也要立即同步采集状态
         battery::set_active(state.menu_open && settings.show_battery);
+        netinfo::set_active(state.menu_open && net_collection_enabled(settings));
         let snap = match state.last_snap.as_mut() {
             Some(s) => s,
             None => return,
@@ -1496,7 +1503,10 @@ mod tests {
         );
         assert!(text.starts_with("Chrome  CPU 12.3%  Mem 2.00G  Proc 5p  Net 2K  Disk -  PID 4321"));
         assert!(text.contains("\n  /Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
-        assert!(text.contains("\n  Chrome Helper  PID 9876  50.0%  "));
+        assert_eq!(
+            text.lines().last(),
+            Some("  Chrome Helper  PID 9876  50.0%  100M")
+        );
         // 无主进程（main_pid=0）时不写 PID 行
         let no_pid = sampler::AppStat {
             main_pid: 0,
@@ -1783,5 +1793,17 @@ mod tests {
                 "{lang:?} {rendered}"
             );
         }
+    }
+
+    #[test]
+    fn net_collection_disabled_only_when_net_column_hidden() {
+        let mut s = config::settings();
+        s.hidden_columns = 0;
+        assert!(net_collection_enabled(s));
+        // ALL_DATA_COLUMNS[3] = SortKey::Net
+        s.hidden_columns = 1 << 3;
+        assert!(!net_collection_enabled(s));
+        s.hidden_columns = (1 << 0) | (1 << 4); // Cpu + Disk 隐藏，Net 仍可见
+        assert!(net_collection_enabled(s));
     }
 }

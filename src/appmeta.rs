@@ -19,7 +19,7 @@ const ZH_LPROJS: &[&str] = &[
     "zh_TW",
     "zh",
 ];
-const EN_LPROJS: &[&str] = &["en", "Base", "en_US"];
+const EN_LPROJS: &[&str] = &["en", "en_US", "Base"];
 
 // 中文模式下优先取含汉字的显示名，避免某些应用把英文填在 zh-Hant.lproj 里
 fn has_cjk(s: &str) -> bool {
@@ -48,13 +48,34 @@ impl NameSlots {
     }
 }
 
+// 图标槽位状态：Failed 为该 mtime 下的负缓存，避免解析失败时反复预热；随条目失效/淘汰清除
+#[derive(Clone, Copy)]
+enum IconSlot {
+    Untried,
+    Failed,
+    Loaded(usize),
+}
+
+impl IconSlot {
+    fn ptr(self) -> Option<usize> {
+        match self {
+            IconSlot::Loaded(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    fn is_tried(self) -> bool {
+        !matches!(self, IconSlot::Untried)
+    }
+}
+
 struct IconSlots {
-    color: Option<usize>,
-    mono: Option<usize>,
+    color: IconSlot,
+    mono: IconSlot,
 }
 
 impl IconSlots {
-    fn get(&self, style: IconStyle) -> Option<usize> {
+    fn get(&self, style: IconStyle) -> IconSlot {
         match style {
             IconStyle::Color => self.color,
             IconStyle::Mono => self.mono,
@@ -62,18 +83,23 @@ impl IconSlots {
     }
 
     fn set(&mut self, style: IconStyle, ptr: usize) {
+        let slot = IconSlot::Loaded(ptr);
         match style {
-            IconStyle::Color => self.color = Some(ptr),
-            IconStyle::Mono => self.mono = Some(ptr),
+            IconStyle::Color => self.color = slot,
+            IconStyle::Mono => self.mono = slot,
+        }
+    }
+
+    fn mark_failed(&mut self, style: IconStyle) {
+        match style {
+            IconStyle::Color => self.color = IconSlot::Failed,
+            IconStyle::Mono => self.mono = IconSlot::Failed,
         }
     }
 
     // 释放缓存持有的 +1 NSImage（彩色/黑白两个槽位）
     fn release(&self) {
-        if let Some(p) = self.color {
-            objc::release(p as Id);
-        }
-        if let Some(p) = self.mono {
+        for p in [self.color.ptr(), self.mono.ptr()].into_iter().flatten() {
             objc::release(p as Id);
         }
     }
@@ -111,15 +137,27 @@ fn bundle_mtime(bundle_path: &str) -> Option<SystemTime> {
     }
 }
 
+// 由 bundle_path 派生的确定性错峰量（0~30s），把同批条目的首次 mtime 校验分散到不同帧
+fn freshness_jitter(bundle_path: &str) -> Duration {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bundle_path.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    Duration::from_secs(h % 31)
+}
+
 fn new_entry(bundle_path: &str, now: Instant) -> BundleEntry {
     BundleEntry {
         names: NameSlots { zh: None, en: None },
         icons: IconSlots {
-            color: None,
-            mono: None,
+            color: IconSlot::Untried,
+            mono: IconSlot::Untried,
         },
         mtime: bundle_mtime(bundle_path),
-        last_checked: now,
+        last_checked: now
+            .checked_sub(freshness_jitter(bundle_path))
+            .unwrap_or(now),
         last_used: now,
     }
 }
@@ -295,16 +333,34 @@ fn cached_display_name(bundle_path: &str, lang: Lang) -> Option<String> {
     entry.names.get(lang).cloned()
 }
 
-fn cached_icon(bundle_path: &str, style: IconStyle) -> Option<usize> {
+// 在 CACHE 锁内读取图标槽位；闭包仍在锁内执行，便于安全地对指针 retain/autorelease
+fn with_icon_slot<R>(bundle_path: &str, style: IconStyle, f: impl FnOnce(IconSlot) -> R) -> R {
     if bundle_path.is_empty() {
-        return None;
+        return f(IconSlot::Untried);
     }
     let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     check_entry_freshness(&mut guard, bundle_path, now);
-    let entry = guard.get_mut(bundle_path)?;
-    entry.last_used = now;
-    entry.icons.get(style)
+    let slot = guard
+        .get_mut(bundle_path)
+        .map(|e| {
+            e.last_used = now;
+            e.icons.get(style)
+        })
+        .unwrap_or(IconSlot::Untried);
+    f(slot)
+}
+
+// 供预热队列判断是否需要尝试（不触碰 ObjC）
+fn cached_icon_slot(bundle_path: &str, style: IconStyle) -> IconSlot {
+    with_icon_slot(bundle_path, style, |s| s)
+}
+
+// 为调用方加一个 +0 autorelease 引用，避免后台预热并发 release 造成 UAF
+fn cached_icon(bundle_path: &str, style: IconStyle) -> Option<Id> {
+    with_icon_slot(bundle_path, style, |s| {
+        s.ptr().map(|p| objc::retain_autorelease(p as Id))
+    })
 }
 
 // 中文模式优先返回 InfoPlist.strings 的本地化名；无本地化时回退英文名/bundle 名
@@ -350,16 +406,28 @@ fn display_name_uncapped(bundle_path: &str, lang: Lang, fallback: &str) -> Strin
     name
 }
 
-// 返回缓存的 16x16 NSImage（彩色或黑白，由缓存长期持有，调用方不要 release）
+// 返回缓存的 16x16 NSImage 的 +0 autorelease 引用（调用方需处于 AutoreleasePool 内，不要 release）
 // 冷项同样受同步预算约束，避免一次展开菜单触发十几次图标读取与位图处理
 pub fn icon_for_bundle(bundle_path: &str, style: IconStyle) -> Option<Id> {
     if let Some(p) = cached_icon(bundle_path, style) {
-        return Some(p as Id);
+        return Some(p);
     }
     if !take_budget(&COLD_ICON_BUDGET) {
         return None;
     }
     icon_for_bundle_uncapped(bundle_path, style)
+}
+
+// 当前 mtime 下解析失败：写负缓存，避免后台预热反复重试同一失败图标
+fn mark_icon_failed(bundle_path: &str, style: IconStyle) {
+    if bundle_path.is_empty() {
+        return;
+    }
+    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = insert_entry(&mut guard, bundle_path, Instant::now());
+    if entry.icons.get(style).ptr().is_none() {
+        entry.icons.mark_failed(style);
+    }
 }
 
 fn icon_for_bundle_uncapped(bundle_path: &str, style: IconStyle) -> Option<Id> {
@@ -372,37 +440,49 @@ fn icon_for_bundle_uncapped(bundle_path: &str, style: IconStyle) -> Option<Id> {
         check_entry_freshness(&mut guard, bundle_path, now);
         if let Some(p) = guard.get_mut(bundle_path).and_then(|e| {
             e.last_used = now;
-            e.icons.get(style)
+            e.icons.get(style).ptr()
         }) {
-            return Some(p as Id);
+            return Some(objc::retain_autorelease(p as Id));
         }
     }
-    let _pool = AutoreleasePool::new();
-    let ws = call0(class("NSWorkspace"), sel("sharedWorkspace"));
-    if ws.is_null() {
+    // 局部池仅覆盖 NSWorkspace 取图与预处理；shim 返回 +1 图像，池排空后仍有效，
+    // 后续 retain_autorelease 才会把借用引用挂到调用方外层池，避免返回即失效
+    let image = {
+        let _pool = AutoreleasePool::new();
+        let ws = call0(class("NSWorkspace"), sel("sharedWorkspace"));
+        if ws.is_null() {
+            None
+        } else {
+            let image = call1(ws, sel("iconForFile:"), objc::str_to_ns(bundle_path));
+            if image.is_null() {
+                None
+            } else {
+                // 统一裁掉图标自带投影并套圆角；黑白模式顺带去饱和（shim 返回 +1，不动原图）
+                objc::prepare_icon(
+                    image,
+                    crate::layout::APP_ICON_SIZE,
+                    style == IconStyle::Mono,
+                )
+            }
+        }
+    };
+    let Some(image) = image else {
+        mark_icon_failed(bundle_path, style);
         return None;
-    }
-    let image = call1(ws, sel("iconForFile:"), objc::str_to_ns(bundle_path));
-    if image.is_null() {
-        return None;
-    }
-    // 统一裁掉图标自带投影并套圆角；黑白模式顺带去饱和（shim 返回 +1，不动原图）
-    let image = objc::prepare_icon(
-        image,
-        crate::layout::APP_ICON_SIZE,
-        style == IconStyle::Mono,
-    )?;
+    };
     let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
     let entry = insert_entry(&mut guard, bundle_path, Instant::now());
-    if let Some(existing) = entry.icons.get(style) {
+    if let Some(existing) = entry.icons.get(style).ptr() {
         // 后台预热与主线程并发解析同一 bundle：释放本次新建的 +1 图像，避免覆盖泄漏
+        let borrowed = objc::retain_autorelease(existing as Id);
         drop(guard);
         objc::release(image);
-        return Some(existing as Id);
+        return Some(borrowed);
     }
     entry.icons.set(style, image as usize);
+    let borrowed = objc::retain_autorelease(image);
     drop(guard);
-    Some(image)
+    Some(borrowed)
 }
 
 // 后台逐项预热名称与图标缓存；重复调用合入同一队列，单线程避免并发 AppKit 访问
@@ -419,7 +499,7 @@ pub fn schedule_warm(bundles: &[String], lang: Lang, style: IconStyle, with_icon
                 continue;
             }
             let need_name = cached_display_name(b, lang).is_none();
-            let need_icon = with_icons && cached_icon(b, style).is_none();
+            let need_icon = with_icons && !cached_icon_slot(b, style).is_tried();
             if need_name || need_icon {
                 q.push((b.clone(), lang, style, with_icons));
                 added = true;
@@ -633,5 +713,60 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn freshness_jitter_spreads_initial_mtime_checks() {
+        let now = Instant::now();
+        let paths: Vec<String> = (0..64)
+            .map(|i| format!("/Applications/App{i}.app"))
+            .collect();
+        let entries: Vec<_> = paths.iter().map(|p| new_entry(p, now)).collect();
+        let offsets: std::collections::HashSet<_> = entries
+            .iter()
+            .map(|e| now.saturating_duration_since(e.last_checked).as_secs())
+            .collect();
+        assert!(offsets.len() > 8, "jitter 应打散同批条目: {:?}", offsets);
+        assert!(offsets.iter().all(|s| *s <= 30));
+    }
+
+    #[test]
+    fn display_name_en_prefers_en_us_over_chinese_base() {
+        let root = std::env::temp_dir().join(format!("xmon-en-base-test-{}", std::process::id()));
+        for (lproj, name) in [("Base", "中文应用"), ("en_US", "English App")] {
+            let dir = root
+                .join("Contents/Resources")
+                .join(format!("{lproj}.lproj"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("InfoPlist.strings"),
+                format!("{{\n  CFBundleDisplayName = \"{name}\";\n}}\n"),
+            )
+            .unwrap();
+        }
+        let bundle = root.to_string_lossy().to_string();
+        assert_eq!(
+            display_name(&bundle, Lang::En, "English App"),
+            "English App"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn icon_failure_is_cached_until_entry_invalidated() {
+        let mut entries = HashMap::new();
+        let path = "/Applications/Missing.app";
+        let t0 = Instant::now();
+        insert_entry(&mut entries, path, t0)
+            .icons
+            .mark_failed(IconStyle::Color);
+        assert!(entries[path].icons.get(IconStyle::Color).is_tried());
+        assert_eq!(entries[path].icons.get(IconStyle::Color).ptr(), None);
+        assert!(!entries[path].icons.get(IconStyle::Mono).is_tried());
+        entries.remove(path);
+        assert!(!insert_entry(&mut entries, path, t0)
+            .icons
+            .get(IconStyle::Color)
+            .is_tried());
     }
 }

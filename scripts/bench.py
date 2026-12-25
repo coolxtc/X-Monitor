@@ -4,7 +4,8 @@
 启动一个 --bench <secs> 进程，其主 runloop 每 tick 读一次 --bench-ctl 文件，
 进程内切换 XMonDotBreath（不重启、不重建菜单、不引入启动噪声）。
 本脚本按 ABBA 序列交替写控制文件，逐 tick 从 stdout 读取自身 RUSAGE_SELF
-增量，并同步采集外部 WindowServer 累计 CPU 时间差分，输出 B-A 配对均值与 95% CI。
+增量，并同步采集外部 WindowServer 累计 CPU 时间差分，输出 B-A 配对均值与 95% CI，
+并对预热后的 A 态有效样本做绝对开销上限断言（性能回归护栏）。
 
 禁止「操作前 N 秒 vs 操作后 M 秒」非配对差值：WindowServer 基线波动可达
 ±10~20pp，非配对差值会把噪声当成因果。
@@ -36,6 +37,11 @@ T_CRIT = [
 
 # ABBA 块重复：A=0（呼吸关）B=1（呼吸开），相邻配对 B - A
 PATTERN = (0, 1, 1, 0)
+
+# A 态绝对开销护栏（仅对预热后的有效样本均值判定，留足机器与 CI 抖动余量）
+GUARD_SAMPLE_MS = 25.0
+GUARD_STATUS_MS = 10.0
+GUARD_SELF_CORE_PCT = 1.5
 
 
 def parse_ps_time(s: str) -> float:
@@ -227,6 +233,23 @@ def main() -> int:
         f"status={avg(b_rows, 'status_ms'):.3f}ms"
     )
     print("  说明：--bench 自身 CPU 不含 WindowServer；WindowServer 由外部 ps 累计时间差分采集。")
+    guards = [
+        ("A sample_ms", avg(a_rows, "sample_ms"), GUARD_SAMPLE_MS, "ms"),
+        ("A status_ms", avg(a_rows, "status_ms"), GUARD_STATUS_MS, "ms"),
+        ("A self_core_pct", avg(a_rows, "self_core_pct"), GUARD_SELF_CORE_PCT, "%"),
+    ]
+    violated = [
+        f"{name}={actual:.3f}{unit} > {limit:.3f}{unit}"
+        for name, actual, limit, unit in guards
+        if actual > limit
+    ]
+    if violated:
+        print("[bench] 性能回归护栏失败：" + "; ".join(violated), file=sys.stderr)
+        return 1
+    print(
+        f"[bench] 性能回归护栏通过（A 态有效样本均值上限：sample≤{GUARD_SAMPLE_MS:.1f}ms, "
+        f"status≤{GUARD_STATUS_MS:.1f}ms, self_core≤{GUARD_SELF_CORE_PCT:.1f}%）"
+    )
     return 0
 
 

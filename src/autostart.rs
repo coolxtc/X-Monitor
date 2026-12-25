@@ -109,6 +109,17 @@ fn raw_is_enabled() -> bool {
     enabled_from_status(raw_status())
 }
 
+// in_flight 的 RAII 守卫：后台线程在 ObjC/XPC 中 panic 时也能释放占位，避免永久短路刷新
+struct InFlightGuard;
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        *refresh_in_flight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = false;
+    }
+}
+
 // 后台异步探测登录项状态；TTL 内已有缓存或在途刷新时合并请求，结果写回缓存
 pub fn refresh_async() {
     {
@@ -131,14 +142,13 @@ pub fn refresh_async() {
         }
         *in_flight = true;
     }
-    std::thread::spawn(|| {
+    let guard = InFlightGuard;
+    std::thread::spawn(move || {
+        let _guard = guard;
         let _pool = objc::AutoreleasePool::new();
         let _serial = XPC_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let enabled = raw_is_enabled();
         update_cache(enabled);
-        *refresh_in_flight()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = false;
     });
 }
 
@@ -237,5 +247,22 @@ mod tests {
             now + Duration::from_secs(20),
             REFRESH_TTL
         ));
+    }
+
+    #[test]
+    fn in_flight_guard_releases_on_unwind() {
+        {
+            let mut in_flight = refresh_in_flight()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *in_flight = true;
+        }
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = InFlightGuard;
+            panic!("simulated ObjC panic");
+        });
+        assert!(!*refresh_in_flight()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()));
     }
 }

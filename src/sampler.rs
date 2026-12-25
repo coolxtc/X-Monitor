@@ -260,6 +260,7 @@ impl PeakWindow {
         }
         self.frames.push_back((now, frame));
         // 用 saturating_duration_since 避免时钟回拨/异常时 Instant 减法 panic
+        let mut evicted = false;
         while self
             .frames
             .front()
@@ -268,6 +269,7 @@ impl PeakWindow {
             let Some((_, expired)) = self.frames.pop_front() else {
                 break;
             };
+            evicted = true;
             // 仅当被淘汰帧恰好持有该键的最大值时才需重算，其余键不受影响
             let dirty: Vec<Arc<str>> = expired
                 .iter()
@@ -293,14 +295,16 @@ impl PeakWindow {
                 }
             }
         }
-        // 淘汰帧后回收不再被任何帧/峰值引用的 bundle 路径 Arc，避免更名/卸载应用的旧路径常驻
-        let used: HashSet<&str> = self
-            .frames
-            .iter()
-            .flat_map(|(_, f)| f.iter().map(|s| s.icon_path.as_ref()))
-            .chain(self.best.values().map(|s| s.icon_path.as_ref()))
-            .collect();
-        self.paths.retain(|p| used.contains(p.as_ref()));
+        // 仅在真正淘汰旧帧后回收不再被任何帧/峰值引用的 bundle 路径 Arc，避免更名/卸载应用的旧路径常驻
+        if evicted {
+            let used: HashSet<&str> = self
+                .frames
+                .iter()
+                .flat_map(|(_, f)| f.iter().map(|s| s.icon_path.as_ref()))
+                .chain(self.best.values().map(|s| s.icon_path.as_ref()))
+                .collect();
+            self.paths.retain(|p| used.contains(p.as_ref()));
+        }
         self.best
             .values()
             .max_by(|a, b| {
@@ -1086,23 +1090,24 @@ impl Aggregator {
         // 卡顿分析辅助信号只服务非系统应用（evaluate_suspects 跳过系统/后台与 X-Monitor），
         // 因此仅对归因候选 pid 读取 TASKINFO/节流标志，省去约 700 个系统进程的重复 syscall
         let mut scratch: Vec<i32> = Vec::new();
+        // 本轮每个 pid 的归属只解析一次，供 taskinfo 筛选与聚合循环共享
+        let mut resolved_apps: HashMap<i32, &str> = HashMap::with_capacity(samples.len());
+        for &pid in samples.keys() {
+            resolved_apps.insert(pid, Self::resolve_app_with(&self.meta, pid, &mut scratch));
+        }
         if collect_task {
             let eligible: Vec<i32> = samples
                 .iter()
-                .filter(|(&pid, s)| {
-                    should_collect_task(
-                        pid,
-                        s,
-                        &carried,
-                        Self::resolve_app_with(&self.meta, pid, &mut scratch),
-                    )
-                })
+                .filter(|(&pid, s)| should_collect_task(pid, s, &carried, resolved_apps[&pid]))
                 .map(|(&pid, _)| pid)
                 .collect();
             for pid in eligible {
                 if let Some(s) = samples.get_mut(&pid) {
                     s.task = crate::procinfo::read_task_info(pid);
-                    s.bsd = crate::procinfo::read_bsd_info(pid);
+                    // 新解析 meta 时本轮已读过 bsd，避免同 pid 重复 syscall
+                    if s.bsd.is_none() {
+                        s.bsd = crate::procinfo::read_bsd_info(pid);
+                    }
                     s.task_collected = true;
                 }
             }
@@ -1159,7 +1164,7 @@ impl Aggregator {
                 ..
                 // start_abstime 仅用于上一轮基线比较，聚合阶段不使用
             } = *sample;
-            let app = Self::resolve_app_with(&self.meta, pid, &mut scratch);
+            let app = resolved_apps[&pid];
             let is_system = app == SYSTEM_APP;
             let g = groups.entry(app).or_insert_with(|| {
                 let (main_pid, bundle) = main_pids.get(app).copied().unwrap_or((0, ""));
@@ -2071,15 +2076,19 @@ mod tests {
                 _ => None,
             })
             .expect("缺少整机负载行");
-        assert!(row.contains("43.7%"));
-        assert!(row.contains("12.00G")); // 整机已使用内存（mem.used_gb），不是各行 footprint 之和
-        assert!(row.contains("2p"));
-        assert_eq!(row.matches('\t').count(), 6); // 与表格其余行同样 7 列
+        // 整机已使用内存（mem.used_gb），不是各行 footprint 之和；逐列校验防止前缀/单位错配
+        assert_eq!(
+            row.split('\t').collect::<Vec<_>>(),
+            ["", "整机负载", "43.7%", "12.00G", "2p", "-", "-"]
+        );
         snap.settings.lang = Lang::En;
         let rows = crate::render::render_rows(&snap);
-        assert!(rows.iter().any(
-            |r| matches!(r, Row::Totals(t) if t.contains("Overall Load") && t.contains("43.7%"))
-        ));
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            Row::Totals(t)
+                if t.split('\t').collect::<Vec<_>>()
+                    == ["", "Overall Load", "43.7%", "12.00G", "2p", "-", "-"]
+        )));
     }
 
     #[test]

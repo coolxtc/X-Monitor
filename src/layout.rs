@@ -348,13 +348,9 @@ pub fn app_column(show_app_icons: bool) -> (f64, f64) {
 mod tests {
     use super::*;
 
-    fn test_guard() -> TestLayoutGuard {
-        test_layout_lock()
-    }
-
     #[test]
     fn header_columns_fit_within_header_width() {
-        let _g = test_guard();
+        let _g = test_layout_lock();
         sync_table_tabs(&[]);
         let cols = columns();
         let tabs = table_tabs();
@@ -388,7 +384,7 @@ mod tests {
 
     #[test]
     fn column_widths_derive_from_tabs() {
-        let _g = test_guard();
+        let _g = test_layout_lock();
         sync_table_tabs(&[]);
         let cols = columns();
         let tabs = table_tabs();

@@ -1790,9 +1790,18 @@ mod tests {
 
     #[test]
     fn top_text_truncates_long_process_names() {
-        let text = top_text("com.apple.SiriTTSService.TrialProxy", 47633, 0.2, 3 * 1024);
-        assert!(text.ends_with("…\t47633\t0.2%\t3M"), "{}", text);
-        assert_eq!(text.matches('\t').count(), 3);
+        let _g = layout::test_layout_lock();
+        for name in [
+            "com.apple.SiriTTSService.TrialProxy",
+            "超级长的中文进程名称测试应用后台服务代理程序",
+        ] {
+            let text = top_text(name, 47633, 0.2, 3 * 1024);
+            let trunc = text.split('\t').next().unwrap();
+            assert!(trunc.ends_with('…'), "{}", text);
+            assert_eq!(text.matches('\t').count(), 3);
+            let w = objc::menu_text_width(trunc, FONT_SIZE);
+            assert!(w <= layout::SUB_NAME_MAX_W, "{}: width {w}", trunc);
+        }
     }
 
     #[test]
